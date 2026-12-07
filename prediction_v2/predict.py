@@ -253,7 +253,7 @@ def format_report(rec):
     lines = [
         "%s %s  截至 %s  ·  看未来 %d %s" % (rec.symbol, rec.name, rec.as_of,
                                             rec.horizon, rec.unit),
-        "  点预测 %+.1f%%（上涨概率 %.0f%%）· 80%% 区间 %.1f ~ %.1f%% · 5%% 尾部 %+.1f%%"
+        "  点预测 %+.1f%%（模型概率 %.0f%%，未通过样本外检验，仅调试用）· 80%% 区间 %.1f ~ %.1f%% · 5%% 尾部 %+.1f%%"
         % (rec.predicted_return, rec.up_probability * 100,
            rec.quantiles.get("p10", 0), rec.quantiles.get("p90", 0),
            rec.downside_risk),
