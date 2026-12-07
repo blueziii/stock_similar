@@ -277,7 +277,7 @@ class Engine:
 
     # ---------- 主分析 ----------
     def analog(self, period, code, i0, i1, thr=0.85, w=None, top_draw=200, multi=True,
-               as_of=None):
+               as_of=None, raw=0):
         """相似片段 + 后续收益统计。
 
         as_of：预测时点（时间边界的最终期）。None = 数据最后一期（线上实时预测）。
@@ -612,6 +612,16 @@ class Engine:
                 neg = sum(1 for v in vals if v < 0)
                 cons = "bull" if pos == len(vals) else ("bear" if neg == len(vals) else "split")
 
+        # ---- 原始候选列表（未做展示去重）：给 prediction_v2 做收益分解用 ----
+        # 只在 raw>0 时返回，避免给前端增加体积。按综合相似度降序。
+        cands = []
+        if raw:
+            for k in range(min(len(ci), int(raw))):
+                cands.append({"code": d.codes[int(ci[k])],
+                              "ci": int(ci[k]), "si": int(si[k]),
+                              "end": d.dates[int(si[k])],
+                              "corr": round(float(co[k]), 4)})
+
         px = float(np.exp(d.Lg[i1, j0]))
         QP = {k: [round(px * float(np.exp(v)), 2) for v in arr] for k, arr in Q.items()}
         # ---- 信号强度：只描述「多尺度是否同向」，**不再声称方向命中率** ----
@@ -672,6 +682,7 @@ class Engine:
             "expanded": bool(cap_used > TOP_N), "matches": paths, "cases": cases,
             "percentiles": Q, "forecast": QP, "stats": stats,
             "predpath": predpath, "fan": fan,
+            "cands": cands,
             "channels": used_ch,
             "weights": {k: round(float(v), 3) for k, v in w.items() if v > 0},
             "scales": scales,
