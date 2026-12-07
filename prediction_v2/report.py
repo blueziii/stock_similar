@@ -22,6 +22,7 @@ sys.path.insert(0, os.path.join(ROOT, "web"))
 
 from prediction_v2.analog import find_analogs  # noqa: E402
 from prediction_v2.predict import predict  # noqa: E402
+from prediction_v2.baseline import risk_baseline  # noqa: E402
 from prediction_v2 import MODEL_VERSION  # noqa: E402
 
 CAL_PATH = os.path.join(ROOT, "data", "calibration_v2.json")
@@ -154,6 +155,19 @@ def build_report(p2, code, as_of=None, W=None, top=30, cal_override=None, tmpl_l
     vq = rec.vol_quantiles or {}
     br = rec.base_risk or {}
 
+    # 正式的风险估计：EWMA 波动 + 个股自身历史分布（V2.5 起产品用这一套）
+    j_idx = int(d.idx[code])
+    i_now = max(0, int(rec.as_of_index) - 1)
+    br_all = risk_baseline(d, j_idx, i_now, W)
+    ids = [e for e in (rec.analog_ends or []) if e]
+    if ids:
+        br_all["span"] = [min(ids), max(ids)]
+    # 个股自身历史的区间跨度（用于「统计时间范围」）
+    own_span_end = d.dates[i_now]
+    own_span_start = d.dates[max(0, i_now - W * br_all.get("n_windows", 0))] \
+        if br_all.get("n_windows") else d.dates[0]
+    br_all["own_span"] = [own_span_start, own_span_end]
+
     # 概率是否值得展示：只有样本外 BSS 为正、且 bootstrap 置信区间下界 > 0 才算通过
     prob_ok, bss = False, None
     if cal and cal.get("hold"):
@@ -198,12 +212,12 @@ def build_report(p2, code, as_of=None, W=None, top=30, cal_override=None, tmpl_l
                   "value": "未纳入",
                   "note": "V2.1 严格口径复验后归零（同向/背离两组都 46~57%），不参与",
                   "grade": "无"})
-    basis.append({"name": "概率（本档位）",
-                  "value": ("通过（BSS %+.3f，下界 %+.3f）" % (bss["bss"], bss["bss_lo"]))
-                           if prob_ok else "未通过，按基础概率展示",
-                  "note": "判定标准：样本外 Brier Skill > 0 且按时点区块 bootstrap 的 95% 下界 > 0"
-                          if not prob_ok else "样本外稳定优于「直接给基础概率」",
-                  "grade": "可用" if prob_ok else "降级"})
+    basis.append({"name": "上涨频率（本档位）",
+                  "value": ("BSS %+.3f，95%% CI [%+.3f, %+.3f]" % (bss["bss"], bss["bss_lo"], bss["bss_hi"]))
+                           if bss else "无校准数据",
+                  "note": "判定标准：样本外 Brier Skill > 0 且按时点区块 bootstrap 的 95% 下界 > 0；"
+                          "未通过 → 只展示历史频率，不当概率用",
+                  "grade": "降级"})
 
     return {
         "model": MODEL_VERSION,
@@ -213,22 +227,20 @@ def build_report(p2, code, as_of=None, W=None, top=30, cal_override=None, tmpl_l
         "price": round(float(np.exp(d.Lg[int(rec.as_of_index), j])), 2),
         # A：历史相似案例
         "cases": _cases(p2, code, int(rec.as_of_index), W, L=L),
-        # B：风险（波动 + 两种回撤），本系统的新重点
-        "risk": {
-            "vol": {"analog": vq.get("p50"), "analog_p90": vq.get("p90"),
-                    "own": br.get("own_vol"), "ewma": br.get("ewma_vol"),
-                    "note": "样本外 analog 的误差比 own / ewma 都大，波动预测请用 ewma"},
-            "mdd1": {"analog": m1.get("p50"), "p10": m1.get("p10"), "p90": m1.get("p90"),
-                     "own": br.get("own_mdd1"),
-                     "note": "起点→期内最低点；与 own 基准基本打平（互有胜负）"},
-            "mdd2": {"analog": m50, "lo": mdd_lo, "hi": mdd_hi, "own": br.get("own_mdd2"),
-                     "note": "峰谷回撤（期内最高→其后最低）；与 own 基准基本打平"},
+        # B：基础风险估计（正式使用）—— EWMA 波动 + 个股自身历史分布
+        "base": br_all,
+        # 相似案例的风险数字：只作对照，不参与预测（V2.4 验收：没有增量信息）
+        "analog_risk": {
+            "vol": vq.get("p50"), "mdd1": m1.get("p50"), "mdd2": m50,
+            "note": "仅对照：MAE 不优于上面的基础估计",
         },
-        # C：收益概率（只在通过样本外检验时展示校准值）
-        "prob": {"ok": prob_ok, "calibrated": round(up, 3),
-                 "base_rate": None if base_up is None else round(float(base_up), 3),
-                 "show": round(up, 3) if prob_ok else (None if base_up is None else round(float(base_up), 3)),
-                 "bss": bss},
+        # C：历史上涨频率（不是概率预测）
+        "freq": {
+            "up": br_all.get("up_freq"),
+            "n": br_all.get("n_ret"),
+            "span": br_all.get("span"),
+            "note": "历史基础频率，未通过预测能力检验（BSS 95% CI 含 0），不代表未来上涨概率",
+        },
         # 收益区间（不提供点预测作为目标价）
         "range": {"point": round(cen, 1), "p10": round(p10, 1), "p90": round(p90, 1),
                   "es5": rec.downside_risk, "k": k, "f": round(f, 2)},
@@ -243,7 +255,8 @@ def build_report(p2, code, as_of=None, W=None, top=30, cal_override=None, tmpl_l
         "cal": {"k": k, "f": round(f, 2), "lam": lam, "g": g, "applied": bool(cal)},
         "notes": [
             "收益点预测不提供：它在这个档位收缩后与「永远猜 0」持平，当目标价用会误导。",
-            "有样本外价值的是区间与回撤幅度；但注意回撤/波动相对「个股自身历史」基准只是打平。",
-            "概率只在通过 Brier Skill + 区块 bootstrap 检验的档位展示校准值，其余给基础概率。",
+            "风险估计用的是 EWMA 波动 + 个股自身历史分布；历史相似案例的风险数字只作对照"
+            "（V2.4 验收：相似案例不优于这两个基准）。",
+            "上涨频率是历史统计，不是概率预测：本档位 Brier Skill 的 95% 置信区间含 0。",
         ],
     }
