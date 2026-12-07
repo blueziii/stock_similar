@@ -131,13 +131,15 @@ def build_report(p2, code, as_of=None, W=None, top=30, cal_override=None, tmpl_l
     L = int(tmpl_len or TMPL_LEN.get(d.period, 52))
     j = int(d.idx[code])
 
+    # V2.5.1：正式报告**不再**读 data/calibration_v2.json 的区间系数。
+    # 依据（V2.2 固定系数 / V2.5.1 滚动系数）在两段验收里都不稳定，产品决定用**原始分位**。
     cal, _ = load_cal(d.period, W)
     cal = cal_override or cal
     z = float((rec.vol_state or {}).get("z") or 0.0)
-    k = float(cal.get("k", 1.0)) if cal else 1.0
-    lam = float(cal.get("lam", 1.0)) if cal else 1.0
-    f = _group_f(cal, z) if cal else 1.0
-    g = float((cal or {}).get("mdd", {}).get("g", 1.0))
+    k = 1.0          # 不做点预测收缩（点预测本来就不展示）
+    lam = 1.0        # 不做概率校准（未通过检验）
+    f = 1.0          # 区间用原始 p10/p90
+    g = 1.0          # 回撤区间也用原始分位
 
     p = rec.predicted_return
     cen = k * p
@@ -157,7 +159,7 @@ def build_report(p2, code, as_of=None, W=None, top=30, cal_override=None, tmpl_l
 
     # 正式的风险估计：EWMA 波动 + 个股自身历史分布（V2.5 起产品用这一套）
     j_idx = int(d.idx[code])
-    i_now = max(0, int(rec.as_of_index) - 1)
+    i_now = int(rec.as_of_index)   # 与页面现价用同一根 K 线（快照里的状态特征当初用的是 as_of-1，偏保守）
     br_all = risk_baseline(d, j_idx, i_now, W)
     ids = [e for e in (rec.analog_ends or []) if e]
     if ids:
@@ -243,7 +245,8 @@ def build_report(p2, code, as_of=None, W=None, top=30, cal_override=None, tmpl_l
         },
         # 收益区间（不提供点预测作为目标价）
         "range": {"point": round(cen, 1), "p10": round(p10, 1), "p90": round(p90, 1),
-                  "es5": rec.downside_risk, "k": k, "f": round(f, 2)},
+                  "es5": rec.downside_risk, "k": k, "f": round(f, 2),
+                  "version": "raw"},   # raw = 相似片段结局的原始 p10/p90，不做校准缩放
         "parts": {"market": rec.pred_market, "industry": rec.pred_industry,
                   "stock": rec.pred_stock, "beta": rec.beta, "gamma": rec.gamma,
                   "industry_source": rec.industry_source},

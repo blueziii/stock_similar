@@ -1,0 +1,186 @@
+# -*- coding: utf-8 -*-
+"""趋势引擎的验收：严格时间顺序样本外 + Purge + 分组消融 + 时间块 bootstrap。
+
+验收口径（沿用前面几轮定下的规矩）：
+  - 折间 Purge：训练样本的标签必须在测试段开始前成熟（`didx + H <= test_start`）；
+  - 只报 Macro-F1 / Balanced Acc / MCC / Brier / LogLoss，不报"总体准确率"；
+  - 每次消融用**同一批测试样本**，特征组只增不减（A ⊂ B ⊂ C）；
+  - 置信区间用**连续时点块** bootstrap（同一时点股票相关、相邻时点标签重叠）。
+
+用法：
+    python -m trend.validate --period w --H 13 --stride 2 --folds 3 --model lgbm
+    python -m trend.validate --smoke          # 小样本快速冒烟
+"""
+import os
+import sys
+import json
+import time
+import argparse
+
+import numpy as np
+from sklearn.metrics import f1_score, balanced_accuracy_score, matthews_corrcoef, log_loss
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+
+from trend.data import TrendData, CLS_NAMES, FEATURE_GROUP  # noqa: E402
+from trend.model import fit_predict, HAS_LGB  # noqa: E402
+from trend import ENGINE_VERSION  # noqa: E402
+
+OUT = os.path.join(ROOT, "data", "trend")
+ABLATIONS = {"A": ("A",), "AB": ("A", "B"), "ABC": ("A", "B", "C")}
+
+
+def brier_multi(p, y):
+    one = np.zeros_like(p)
+    one[np.arange(len(y)), y] = 1.0
+    return float(np.mean(np.sum((p - one) ** 2, axis=1) / p.shape[1] * p.shape[1] / 3.0))
+
+
+def evaluate(p, y):
+    pred = p.argmax(axis=1)
+    return dict(
+        macro_f1=float(f1_score(y, pred, average="macro")),
+        bal_acc=float(balanced_accuracy_score(y, pred)),
+        mcc=float(matthews_corrcoef(y, pred)),
+        brier=float(np.mean(np.sum((p - np.eye(3)[y]) ** 2, axis=1))),
+        logloss=float(log_loss(y, p, labels=[0, 1, 2])),
+        n=int(len(y)),
+        dist={CLS_NAMES[k]: round(float(np.mean(y == k)), 3) for k in (0, 1, 2)},
+        pred_dist={CLS_NAMES[k]: round(float(np.mean(pred == k)), 3) for k in (0, 1, 2)},
+    )
+
+
+def block_boot_ci(metric_fn, y, p1, p0, didx, L=2, n_boot=200, seed=7):
+    """连续时点块 bootstrap：p1 相对 p0 的指标差（正=更好）的 95% 区间。"""
+    uniq = sorted(set(didx.tolist()))
+    nb = len(uniq)
+    if nb < 5:
+        return np.nan, np.nan, np.nan
+    rng = np.random.default_rng(seed)
+    vals = []
+    for _ in range(n_boot):
+        picks = []
+        while len(picks) < nb:
+            st = int(rng.integers(0, nb))
+            picks += [uniq[(st + k) % nb] for k in range(L)]
+        sel = np.isin(didx, picks[:nb])
+        if sel.sum() < 200:
+            continue
+        try:
+            vals.append(metric_fn(y[sel], p1[sel]) - metric_fn(y[sel], p0[sel]))
+        except Exception:
+            continue
+    if not vals:
+        return np.nan, np.nan, np.nan
+    v = np.array(vals)
+    return float(np.mean(v)), float(np.percentile(v, 2.5)), float(np.percentile(v, 97.5))
+
+
+def macro_f1_of(y, p):
+    return float(f1_score(y, p.argmax(axis=1), average="macro"))
+
+
+def run(period="w", H=13, stride=2, folds=3, model="lgbm", tau_c=0.5,
+        min_train_dates=8, seed=0, smoke=False, save=True):
+    t0 = time.time()
+    td = TrendData(period)
+    print(f"[{ENGINE_VERSION}] {period} 周期，目标 {H} 期，stride {stride}，模型 {model}")
+    P = td.panel(H=H, stride=stride, tau_c=tau_c)
+    X, y, dates, didx = P["X"], P["y"], P["dates"], P["didx"]
+    feats = P["features"]
+    udates = sorted(set(dates.tolist()))
+    print(f"面板：{X.shape[0]} 行 × {X.shape[1]} 特征，{len(udates)} 个时点"
+          f"（{udates[0]} ~ {udates[-1]}）　类别占比 "
+          + " ".join(f"{CLS_NAMES[k]}={np.mean(y == k):.2f}" for k in (0, 1, 2))
+          + f"　构建 {time.time()-t0:.0f}s")
+
+    # ---- 折划分：按时间顺序，测试段逐折后移 ----
+    n = len(udates)
+    test_size = max(3, int(round(n / (folds + 1))))
+    res = {"engine": ENGINE_VERSION, "period": period, "H": H, "stride": stride,
+           "model": model, "tau_c": tau_c, "n_rows": int(X.shape[0]),
+           "n_dates": n, "folds": []}
+
+    for f in range(folds):
+        te_start = n - (folds - f) * test_size
+        te_end = te_start + test_size
+        if te_start < min_train_dates:
+            continue
+        te_dates = udates[te_start:te_end]
+        te_mask = np.isin(dates, te_dates)
+        te_start_i = int(didx[te_mask].min())
+        # Purge：训练标签必须在测试段开始前成熟
+        tr_mask = (didx + H <= te_start_i)
+        if tr_mask.sum() < 3000:
+            continue
+        yte = y[te_mask]
+        prior = np.bincount(y[tr_mask], minlength=3) / max(1, tr_mask.sum())
+        p_prior = np.tile(prior, (len(yte), 1))
+        trivial = evaluate(p_prior, yte)
+        line = [f"折 {f+1}: 训练 {int(tr_mask.sum())} 行 / 测试 {int(te_mask.sum())} 行"
+                f"（测试 {te_dates[0]} ~ {te_dates[-1]}）"]
+        fold = {"fold": f + 1, "train_rows": int(tr_mask.sum()), "test_rows": int(te_mask.sum()),
+                "test_dates": [te_dates[0], te_dates[-1]],
+                "trivial_prior": trivial, "ablations": {}}
+        prev_p = None
+        for ab, groups in ABLATIONS.items():
+            cols = [i for i, fn in enumerate(feats) if FEATURE_GROUP[fn] in groups]
+            m, p = fit_predict(model, X[tr_mask][:, cols], y[tr_mask], X[te_mask][:, cols],
+                               seed=seed)
+            met = evaluate(p, y[te_mask])
+            fold["ablations"][ab] = met
+            line.append(f"    {ab:<3} feats={len(cols):<3} macroF1={met['macro_f1']:.3f} "
+                        f"balAcc={met['bal_acc']:.3f} MCC={met['mcc']:.3f} Brier={met['brier']:.3f}")
+            if ab == "A":
+                fold["_pA"] = p
+            if ab == "ABC":
+                fold["_test_p"] = p
+        # 相对 A 组的 CI（ABC 的增量价值）
+        gm, lo, hi = block_boot_ci(macro_f1_of, y[te_mask], fold["_test_p"], fold["_pA"],
+                                   didx[te_mask], L=2)
+        fold["gain_ABC_vs_A"] = dict(mean=gm, lo=lo, hi=hi)
+        line.append(f"    基准（只用训练集类别先验）macroF1={trivial['macro_f1']:.3f} "
+                    f"MCC={trivial['mcc']:.3f} Brier={trivial['brier']:.3f}")
+        line.append(f"    ABC − A 的 Macro-F1 增量 {gm:+.4f}  95%CI [{lo:+.4f}, {hi:+.4f}]")
+        fold.pop("_test_p", None); fold.pop("_pA", None)
+        res["folds"].append(fold)
+        print("\n".join(line), flush=True)
+
+    # ---- 汇总结论 ----
+    print("\n=== 汇总（各折的 ABC 组） ===")
+    f1s = [fd["ablations"]["ABC"]["macro_f1"] for fd in res["folds"]]
+    gains = [fd["gain_ABC_vs_A"] for fd in res["folds"]]
+    if f1s:
+        print("Macro-F1 各折：" + "  ".join(f"{x:.3f}" for x in f1s)
+              + f"　均值 {np.mean(f1s):.3f}")
+        print("ABC−A 增量：" + "  ".join(f"{g['mean']:+.4f}[{g['lo']:+.4f},{g['hi']:+.4f}]"
+                                        for g in gains))
+    res["summary"] = dict(macro_f1_mean=float(np.mean(f1s)) if f1s else None,
+                          gains=gains)
+    if save:
+        os.makedirs(OUT, exist_ok=True)
+        fp = os.path.join(OUT, f"validate_{period}_H{H}_{model}.json")
+        with open(fp, "w", encoding="utf-8") as fh:
+            json.dump(res, fh, ensure_ascii=False, indent=1, default=float)
+        print(f"\n结果已写入 {fp}")
+    print(f"总用时 {time.time()-t0:.0f}s")
+    return res
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--period", default="w")
+    ap.add_argument("--H", type=int, default=13)
+    ap.add_argument("--stride", type=int, default=2)
+    ap.add_argument("--folds", type=int, default=3)
+    ap.add_argument("--model", default="lgbm")
+    ap.add_argument("--tau-c", type=float, default=0.5)
+    ap.add_argument("--smoke", action="store_true")
+    a = ap.parse_args()
+    if a.smoke:
+        run(period="w", H=13, stride=6, folds=2, model="logit", min_train_dates=6, save=False)
+    else:
+        run(period=a.period, H=a.H, stride=a.stride, folds=a.folds, model=a.model,
+            tau_c=a.tau_c)

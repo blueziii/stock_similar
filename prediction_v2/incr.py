@@ -1,24 +1,21 @@
 # -*- coding: utf-8 -*-
-"""V2.5 P3：相似案例到底有没有「增量信息」——五组对照实验。
+"""V2.5.1 P3：相似案例的增量信息（修正版：统一样本 + 时间块 bootstrap + Purge）。
 
-用户要求回答的问题不是"相似案例准不准"，而是：
-**在已经有「个股自身历史」和「市场 EWMA」这两类基础统计之后，历史相似案例还能再加什么？**
+上一版两个问题，这里修掉：
 
-五组输入（越往后信息越多）：
+1. **样本集合不一致**：C 允许 A 或 B 单独有效时退化，D 却要求三者齐全，
+   于是 C→D 的变化可能只是"换了样本"。现在统一要求 A、B、相似案例三者都有效，
+   A/B/C/D 全部在同一批样本上比较，并单独报被排除的样本数。
+2. **bootstrap 单位不对**：按日期聚类重抽样只保留了"同一时点股票之间"的相关性，
+   没有保留"相邻时点之间"的相关性（13/26 周的预测窗口大面积重叠）。
+   现在用**连续时间块**（移动块 bootstrap，块长 L = 1/2/3 个相邻时点）并给出不同块长下的置信区间。
 
-| 组 | 输入 | 说明 |
-|---|---|---|
-| A | 仅个股自身历史 | 过去 n_win 个不重叠窗口的波动/回撤中位、以及收益分位 |
-| B | 市场 EWMA + 基础风险统计 | EWMA 波动；回撤由「EWMA 波动 → 回撤」的映射给出（映射只用训练段拟合） |
-| C | A + B | 两组等权平均 |
-| D | A + B + 历史相似案例 | 三组等权平均（相似案例来自快照里的 analog 分位） |
-| E | A + B + 新信息源 | 基本面/公告事件/行业景气/资金行为——**目前没有数据，不计算**，只留接口说明 |
+另外补上 Purge：三段（训练/验证/测试）按 `as_of_index` 切，且要求
+训练段标签在验证段开始前成熟、验证段标签在测试段开始前成熟。
 
-时间段按时间顺序切三段：训练（前 50%，拟合 B 的回撤映射）／验证（25%，不选参数，只做稳定性观察）／
-**测试（后 25%，只用来出一次最终数字）**。
-
-每个目标量（未来波动、起点回撤、峰谷回撤）报：MAE、以及「相对上一组」的改进 +
-按时点区块 bootstrap 的 95% 置信区间（同一时点共享大盘，必须以时点为重抽样单位）。
+五组输入：
+    A 个股自身历史 | B 市场 EWMA（回撤用训练段拟合的 vol→mdd 映射）
+    C = A+B | D = A+B+相似案例 | E = +基本面/公告/行业景气/资金（暂无数据）
 
 用法：
     python -m prediction_v2.incr
@@ -40,6 +37,7 @@ PRED_DIR = os.path.join(ROOT, "data", "predictions")
 OUT = os.path.join(ROOT, "data", "incr_v2.json")
 TARGETS = {"vol": "actual_vol", "mdd1": "actual_mdd1", "mdd2": "actual_mdd"}
 GROUPS = ("A", "B", "C", "D")
+BLOCK_LENGTHS = (1, 2, 3)
 
 
 def _f(x):
@@ -54,16 +52,15 @@ def load(path):
     recs = [r for r in read_jsonl(path) if r.actual_return is not None]
     if len(recs) < 150:
         return None
-    o = dict(path=os.path.basename(path), n=len(recs))
+    o = dict(path=os.path.basename(path), n=len(recs), W=int(recs[0].horizon))
     o["dates"] = np.array([r.as_of for r in recs])
+    o["idx"] = np.array([int(r.as_of_index) for r in recs])
     o["act"] = {t: np.array([_f(getattr(r, f)) for r in recs]) for t, f in TARGETS.items()}
-    # 相似案例（D 组新增的信息）
     o["analog"] = {
         "vol": np.array([_f(r.vol_quantiles.get("p50")) for r in recs]),
         "mdd1": np.array([_f(r.mdd1_quantiles.get("p50")) for r in recs]),
         "mdd2": np.array([_f(r.mdd_quantiles.get("p50")) for r in recs]),
     }
-    # 个股自身历史（A 组）
     o["own"] = {
         "vol": np.array([_f(r.base_risk.get("own_vol")) for r in recs]),
         "mdd1": np.array([_f(r.base_risk.get("own_mdd1")) for r in recs]),
@@ -73,14 +70,15 @@ def load(path):
     return o
 
 
-def split3(dates, frac=(0.5, 0.25, 0.25)):
-    ds = sorted(set(dates.tolist()))
-    n = len(ds)
-    k1 = max(3, int(round(n * frac[0])))
-    k2 = max(k1 + 2, int(round(n * (frac[0] + frac[1]))))
-    tr, va, te = set(ds[:k1]), set(ds[k1:k2]), set(ds[k2:])
-    m = lambda S: np.isin(dates, list(S))
-    return m(tr), m(va), m(te), sorted(tr), sorted(va), sorted(te)
+def split3_purged(d, frac=(0.5, 0.25, 0.25)):
+    idx, W = d["idx"], d["W"]
+    s = np.sort(idx)
+    cut1 = int(s[max(1, int(round(len(s) * frac[0]))) - 1])
+    cut2 = int(s[max(2, int(round(len(s) * (frac[0] + frac[1])))) - 1])
+    tr = idx + W <= cut1
+    va = (idx >= cut1) & (idx + W <= cut2)
+    te = idx >= cut2
+    return tr, va, te, cut1, cut2
 
 
 def mae(p, a):
@@ -88,92 +86,99 @@ def mae(p, a):
     return float(np.mean(np.abs(p[ok] - a[ok]))) if ok.sum() >= 20 else np.nan
 
 
-def boot_diff(p1, p0, a, dates, n_boot=300, seed=11):
-    """两组预测的 MAE 差（p1 相对 p0 的改进，正=更好）的区块 bootstrap 区间。"""
-    ok = (np.isfinite(p1) & np.isfinite(p0) & np.isfinite(a)
-          & np.isfinite(np.array([1.0])) )
-    if ok.sum() < 60:
+def block_boot(e1, e0, idx, L=2, n_boot=300, seed=11):
+    """移动块 bootstrap（块长 L 个相邻时点，循环取样）估计 MAE 差（e0−e1，正=更好）。"""
+    uniq = sorted(set(idx.tolist()))
+    nb = len(uniq)
+    if nb < 4:
         return np.nan, np.nan, np.nan
-    e1 = np.abs(p1[ok] - a[ok])
-    e0 = np.abs(p0[ok] - a[ok])
-    dd = np.asarray(dates)[ok]
-    uni = np.unique(dd)
     rng = np.random.default_rng(seed)
     vals = []
     for _ in range(n_boot):
-        pick = rng.choice(uni, len(uni), replace=True)
-        idx = np.concatenate([np.where(dd == u)[0] for u in pick])
-        vals.append(float(np.mean(e0[idx]) - np.mean(e1[idx])))
-    vals = np.array(vals, dtype=float)
-    return (float(np.mean(e0) - np.mean(e1)),
-            float(np.percentile(vals, 2.5)), float(np.percentile(vals, 97.5)))
+        picks = []
+        while len(picks) < nb:
+            st = int(rng.integers(0, nb))
+            picks += [uniq[(st + k) % nb] for k in range(L)]
+        sel = np.isin(idx, picks[:nb])
+        if sel.sum() < 30:
+            continue
+        vals.append(float(np.mean(e0[sel]) - np.mean(e1[sel])))
+    if not vals:
+        return np.nan, np.nan, np.nan
+    v = np.array(vals)
+    return float(np.mean(e0) - np.mean(e1)), float(np.percentile(v, 2.5)), float(np.percentile(v, 97.5))
 
 
 def run_file(path, verbose=True):
-    o = load(path)
-    if o is None:
+    d = load(path)
+    if d is None:
         return None
-    fit, val, test, dt_tr, dt_va, dt_te = split3(o["dates"])
+    W = d["W"]
+    fit, val, test, cut1, cut2 = split3_purged(d)
+    res = {"n": d["n"], "W": W, "cut1": cut1, "cut2": cut2,
+           "n_fit": int(fit.sum()), "n_val": int(val.sum()), "n_test": int(test.sum()),
+           "targets": {}}
     if verbose:
-        print(f"\n=== {o['path']}  n={o['n']}  训练 {fit.sum()} / 验证 {val.sum()} / 测试 {test.sum()}"
-              f"（时点 {len(dt_tr)}/{len(dt_va)}/{len(dt_te)}）===")
-    res = {"n": o["n"], "segments": {"train": dt_tr[-1], "val": dt_va[-1] if dt_va else None,
-                                     "test": dt_te}, "targets": {}}
+        print(f"\n=== {d['path']}  n={d['n']}　训练 {fit.sum()} / 验证 {val.sum()} / 测试 {test.sum()}"
+              f"（Purge：训练标签成熟于 {cut1} 之前）===")
 
-    for t, field in TARGETS.items():
-        act = o["act"][t]
-        A = o["own"][t].copy()
+    for t in TARGETS:
+        act = d["act"][t]
+        A0 = d["own"][t]
         if t == "vol":
-            B = o["ewma"].copy()
+            B0 = d["ewma"].copy()
         else:
-            # 回撤：用「EWMA 波动 → 回撤」的线性映射，映射只在训练段拟合
-            okf = fit & np.isfinite(o["ewma"]) & np.isfinite(act)
+            okf = fit & np.isfinite(d["ewma"]) & np.isfinite(act)
             if okf.sum() < 30:
-                B = np.full_like(act, np.nan)
+                B0 = np.full_like(act, np.nan)
             else:
-                X = np.column_stack([np.ones(okf.sum()), o["ewma"][okf]])
+                X = np.column_stack([np.ones(okf.sum()), d["ewma"][okf]])
                 coef, *_ = np.linalg.lstsq(X, act[okf], rcond=None)
-                B = coef[0] + coef[1] * o["ewma"]
-        C = np.where(np.isfinite(A) & np.isfinite(B), (A + B) / 2.0,
-                     np.where(np.isfinite(A), A, B))
-        An = o["analog"][t]
-        D = np.where(np.isfinite(C) & np.isfinite(An), (A + B + An) / 3.0, C)
+                B0 = coef[0] + coef[1] * d["ewma"]
+        An = d["analog"][t]
 
+        # ---- 统一有效样本：A / B / 相似案例 三者都有效 ----
+        common = (np.isfinite(A0) & np.isfinite(B0) & np.isfinite(An) & np.isfinite(act))
+        dropped = int((np.isfinite(act) & ~common).sum())
+        A, B, An2, a = A0[common], B0[common], An[common], act[common]
+        idx = d["idx"][common]
+        fit_c = fit[common]
+        test_c = test[common]
+        C = (A + B) / 2.0
+        D = (A + B + An2) / 3.0
         preds = {"A": A, "B": B, "C": C, "D": D}
-        rows = {}
-        prev = None
+
         if verbose:
-            print(f"\n[{t}]  测试段 MAE（越低越好）")
-            print(f"{'组':<4}{'MAE测试':>9}{'MAE全段':>9}{'相对上一组':>11}{'95% CI':>22}{'分年份更好的占比':>16}")
+            print(f"\n[{t}] 统一样本 {int(common.sum())} 条（因缺失排除 {dropped} 条）")
+            print(f"{'组':<4}{'MAE测试':>9}{'MAE全段':>9}{'相对上一组':>11}"
+                  f"{'块长1':>20}{'块长2':>20}{'块长3':>20}")
+        rows, prev = {}, None
         for g in GROUPS:
             p = preds[g]
-            m_te = mae(p[test], act[test])
-            m_all = mae(p, act)
-            d, lo, hi = (np.nan, np.nan, np.nan)
+            row = {"mae_test": mae(p[test_c], a[test_c]), "mae_all": mae(p, a)}
             if prev is not None:
-                d, lo, hi = boot_diff(p, preds[prev], act, o["dates"])
-            # 分年份：测试段内按年看两组谁更好
-            better = np.nan
-            if prev is not None:
-                yrs = np.array([x[:4] for x in o["dates"]])
-                flags = []
-                for y in sorted(set(yrs[test])):
-                    s = test & (yrs == y)
-                    if s.sum() < 30:
-                        continue
-                    flags.append(mae(p[s], act[s]) < mae(preds[prev][s], act[s]))
-                better = float(np.mean(flags)) if flags else np.nan
-            rows[g] = dict(mae_test=m_te, mae_all=m_all, gain_vs_prev=d,
-                           gain_lo=lo, gain_hi=hi, years_better=better)
+                e1 = np.abs(p - a)
+                e0 = np.abs(preds[prev] - a)
+                for L in BLOCK_LENGTHS:
+                    dlt, lo, hi = block_boot(e1, e0, idx, L=L)
+                    row["gain_L%d" % L] = dlt
+                    row["ci_L%d" % L] = [lo, hi]
+            rows[g] = row
             if verbose:
-                ci = (f"[{lo:+.2f}, {hi:+.2f}]" if np.isfinite(lo) else "—")
-                print(f"{g:<4}{m_te:>9.2f}{m_all:>9.2f}"
-                      f"{(('%+.2f' % d) if np.isfinite(d) else '—'):>11}{ci:>22}"
-                      f"{((('%.0f%%' % (better * 100)) if np.isfinite(better) else '—')):>16}")
+                if prev is None:
+                    print(f"{g:<4}{row['mae_test']:>9.2f}{row['mae_all']:>9.2f}{'—':>11}"
+                          f"{'—':>20}{'—':>20}{'—':>20}")
+                else:
+                    cells = ""
+                    for L in BLOCK_LENGTHS:
+                        lo, hi = row["ci_L%d" % L]
+                        cells += f"{row['gain_L%d' % L]:+.2f}[{lo:+.2f},{hi:+.2f}]".rjust(20)
+                    print(f"{g:<4}{row['mae_test']:>9.2f}{row['mae_all']:>9.2f}"
+                          f"{row['gain_L1']:>+11.2f}{cells}")
             prev = g
-        res["targets"][t] = rows
+        res["targets"][t] = dict(rows=rows, n_common=int(common.sum()), n_dropped=dropped)
     if verbose:
-        print("\nE 组（新增基本面/公告事件/行业景气/资金行为）目前没有数据，未计算。")
+        print("\nE 组（基本面/公告事件/行业景气/资金行为）目前没有数据，未计算。")
     return res
 
 
