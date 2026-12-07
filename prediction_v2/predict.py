@@ -45,6 +45,16 @@ def _pct(logret):
     return float(np.expm1(logret) * 100.0)
 
 
+def _mdd(path_log):
+    """路径内最大回撤（%）。path_log 是窗口起点的对数价格序列（含终点）。"""
+    a = np.asarray(path_log, dtype=np.float64)
+    if a.size < 3 or not np.isfinite(a).all():
+        return np.nan
+    px = np.exp(a)
+    peak = np.maximum.accumulate(px)
+    return float(np.min(px / peak - 1.0) * 100.0)
+
+
 def predict(p2, code, as_of=None, W=None, top=30, wmode="heavy",
             rng=None, save_path=None):
     """对 (period, code, as_of) 出一次预测，返回 PredictionRecord。"""
@@ -66,6 +76,7 @@ def predict(p2, code, as_of=None, W=None, top=30, wmode="heavy",
     k_t = int(p2.k_of[j])
 
     rs, ms, ss, cs, es = [], [], [], [], []
+    mdds = []
     for c in cands:
         si, ci = int(c["si"]), int(c["ci"])
         if si + W > as_of:                     # 双保险：engine 已经截断过
@@ -85,6 +96,7 @@ def predict(p2, code, as_of=None, W=None, top=30, wmode="heavy",
         ss.append(s_i)
         cs.append(c["code"])
         es.append(c["end"])
+        mdds.append(_mdd(d.Lg[si:si + W + 1, ci]))
     if len(rs) < 10:
         raise ValueError("候选片段不足（严格口径下需要更多历史）")
 
@@ -106,11 +118,18 @@ def predict(p2, code, as_of=None, W=None, top=30, wmode="heavy",
 
     pred = beta * m_hat + gamma * s_hat + e_hat
 
-    # ---- 区间 / 概率 / 风险：三个分量独立重抽样 ----
-    mm = rng.choice(ms, N_BOOT, replace=True)
-    sm = rng.choice(s_pool, N_BOOT, replace=True)
-    ee = rng.choice(eps, N_BOOT, replace=True)
-    tot = beta * mm + gamma * sm + ee
+    # ---- 区间 / 概率 / 风险 ----
+    # 关键：按**同一条候选片段**把三段加起来（联合抽样），而不是三个分量各自独立抽。
+    # 独立抽样等于假设市场/行业/个股不相关，方差被系统性低估，
+    # 实测（v2.2 前一版）日线 60 天的 p10~p90 只覆盖 69%，而标称是 80%。
+    tot_j = beta * ms + gamma * ss + eps
+    if len(tot_j) >= 10:
+        mm = rng.choice(tot_j, N_BOOT, replace=True)
+    else:                                   # 退化路径：分量独立抽
+        mm = (beta * rng.choice(ms, N_BOOT, replace=True)
+              + gamma * rng.choice(s_pool, N_BOOT, replace=True)
+              + rng.choice(eps, N_BOOT, replace=True))
+    tot = mm
     # 中心对齐：三段各自的中位相加 = 点预测，但「和的中位」不等于「中位之和」（分量右偏），
     # 直接把联合分布的区间挂在点预测上，避免出现「点预测 +9.7% 但区间中位 +16%」这种自相矛盾。
     tot = tot - float(np.median(tot)) + pred
@@ -119,6 +138,13 @@ def predict(p2, code, as_of=None, W=None, top=30, wmode="heavy",
     p5 = float(np.percentile(tot, 5))
     tail = tot[tot <= p5]
     es5 = float(tail.mean()) if len(tail) else p5
+
+    # ---- 最大回撤：候选片段在同一个 W 期内的最深回撤（负数，越深越负）----
+    mdd = np.array([x for x in mdds if np.isfinite(x)], dtype=np.float64)
+    if len(mdd) >= 10:
+        mq = {("p%d" % p): round(float(np.percentile(mdd, p)), 2) for p in (10, 50, 90)}
+    else:
+        mq = {}
 
     # ---- 置信度（未校准，只用于分档；V2.2 再标定） ----
     eff_n = int(r.get("effN", 0))
@@ -152,6 +178,7 @@ def predict(p2, code, as_of=None, W=None, top=30, wmode="heavy",
         predicted_return=round(float(pred), 2),
         up_probability=round(up, 3), down_probability=round(1.0 - up, 3),
         quantiles=q, downside_risk=round(es5, 2),
+        mdd_quantiles=mq, pred_mdd=mq.get("p50", 0.0),
         confidence=round(float(conf), 3), model_version=MODEL_VERSION,
     )
     if save_path:

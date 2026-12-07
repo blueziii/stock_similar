@@ -13,4 +13,4 @@
 3. 验收只看严格样本外，不调参追准确率。
 """
 
-MODEL_VERSION = "v2.1-decomp-2026-12"
+MODEL_VERSION = "v2.2b-joint-2026-12"

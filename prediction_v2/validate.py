@@ -103,6 +103,35 @@ def actuals(p2, rec):
     return act, mk, ind
 
 
+def fill_actuals(path, p2):
+    """把事后真值回填进快照（含期内最大回撤），供校准/复盘直接读取。
+
+    推理阶段留下的输入快照一个字不改，只追加 actual_* 与 evaluated 标记。
+    """
+    from prediction_v2.predict import _mdd
+    recs = read_jsonl(path)
+    n = 0
+    for r in recs:
+        a = actuals(p2, r)
+        if a is None:
+            continue
+        act, mk, ind = a
+        j = int(p2.d.idx[r.symbol])
+        i, W = int(r.as_of_index), int(r.horizon)
+        amdd = _mdd(p2.d.Lg[i:i + W + 1, j])
+        r.actual_return = round(float(act), 3)
+        r.actual_market = round(float(mk), 3)
+        r.actual_industry = round(float(ind), 3)
+        r.actual_mdd = (round(float(amdd), 2) if np.isfinite(amdd) else None)
+        r.evaluated = True
+        n += 1
+    if n:
+        with open(path, "w", encoding="utf-8") as f:
+            for r in recs:
+                f.write(r.to_json() + "\n")
+    return n
+
+
 def evaluate(recs, p2, tag=""):
     """把记录按「预测档位」汇总，逐变体报 MAE / 命中 / 相关。"""
     rows = []
@@ -261,7 +290,22 @@ def evaluate(recs, p2, tag=""):
     return out
 
 
-def run(n_dates=8, n_stocks=120, period="w", W=None, seed=2024, reuse=True):
+def _run_chunk(args):
+    """多进程 worker：一个 chunk 内的 (as_of, code) 全部预测一遍，返回 JSON 行。"""
+    period, W, tasks, top, wmode, seed = args
+    p2 = P2Data(period)                      # 每个进程各建一次（周线约 3~4s）
+    out = []
+    rng = np.random.default_rng(seed)
+    for (as_of, code) in tasks:
+        try:
+            rec = predict(p2, code, as_of=as_of, W=W, top=top, wmode=wmode, rng=rng)
+            out.append(rec.to_json())
+        except Exception:
+            continue
+    return out
+
+
+def run(n_dates=8, n_stocks=120, period="w", W=None, seed=2024, reuse=True, jobs=1):
     t0 = time.time()
     p2 = P2Data(period)
     W = int(W or MAIN_H[period])
@@ -277,8 +321,9 @@ def run(n_dates=8, n_stocks=120, period="w", W=None, seed=2024, reuse=True):
 
     rng = np.random.default_rng(seed)
     codes = [c for c in p2.d.codes if not c.startswith("bj")]
-    done, fail = 0, 0
-    for di, i in enumerate(dates):
+    # ---- 先把所有待预测任务摊平，再按 jobs 切片（多进程时 CPU 能吃满）----
+    tasks = []
+    for i in dates:
         if i + W >= p2.T:
             continue
         d = p2.d
@@ -295,15 +340,34 @@ def run(n_dates=8, n_stocks=120, period="w", W=None, seed=2024, reuse=True):
         for c in pool[:n_stocks]:
             if (c, d.dates[i]) in have:
                 continue
-            try:
-                rec = predict(p2, c, as_of=i, W=W, save_path=path)
-                have.add((rec.symbol, rec.as_of))
-                done += 1
-            except Exception:
-                fail += 1
-        print(f"  {d.dates[i]}  新增 {done} 条，失败 {fail} 条，"
-              f"累计 {time.time()-t0:.0f}s", flush=True)
+            tasks.append((i, c))
+    print(f"待预测 {len(tasks)} 条，jobs={jobs}，累计 {time.time()-t0:.0f}s", flush=True)
 
+    if not tasks:
+        outs = []
+    else:
+        nch = max(1, int(jobs))
+        size = int(np.ceil(len(tasks) / nch))
+        chunks = [tasks[k:k + size] for k in range(0, len(tasks), size)]
+        args = [(period, W, ch, 30, "heavy", seed + k) for k, ch in enumerate(chunks)]
+        if jobs <= 1 or len(chunks) == 1:
+            outs = [_run_chunk(a_) for a_ in args]
+        else:
+            import multiprocessing as mp
+            with mp.Pool(min(jobs, len(chunks))) as pool_:
+                outs = pool_.map(_run_chunk, args)
+
+    done = 0
+    with open(path, "a", encoding="utf-8") as f:
+        for k, lines in enumerate(outs):
+            for s in lines:
+                f.write(s + "\n")
+            done += len(lines)
+            print(f"  分片 {k+1}/{len(outs)} 写入 {len(lines)} 条，"
+                  f"累计 {time.time()-t0:.0f}s", flush=True)
+    fail = len(tasks) - done
+    nfill = fill_actuals(path, p2)
+    print(f"回填真值 {nfill} 条 → 快照可直接用于校准（python -m prediction_v2.calibrate）")
     recs = read_jsonl(path)
     keep = {p2.d.dates[i] for i in dates}
     use = [r for r in recs if r.horizon == W and r.as_of in keep]
@@ -316,4 +380,5 @@ if __name__ == "__main__":
         int(a[1]) if len(a) > 1 else 120,
         a[2] if len(a) > 2 else "w",
         int(a[3]) if len(a) > 3 else None,
-        int(a[4]) if len(a) > 4 else 2024)
+        int(a[4]) if len(a) > 4 else 2024,
+        jobs=int(a[5]) if len(a) > 5 else max(1, (os.cpu_count() or 2) - 2))
