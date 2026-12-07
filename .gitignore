@@ -1,0 +1,16 @@
+# 数据文件（几百 MB ~ 1GB 级，不进仓库；跑 scripts/update_data.py 自己生成）
+data/
+output/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 运行产物
+*.log
+_srv.log
+_srv.err
+*.swp
+.DS_Store

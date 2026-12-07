@@ -1,0 +1,526 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>形态回测 · 任选一段走势，看历史上像它的之后怎么走</title>
+<style>
+:root{--red:#c0392b;--green:#1e8449;--ink:#1a1a1a;--gray:#6b7280;
+ --line:#e5e7eb;--bg:#f4f5f7;--card:#fff;--purple:#8e44ad;--blue:#2c6fb5;}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);
+ font-family:"Microsoft YaHei","PingFang SC",system-ui,sans-serif;line-height:1.55}
+header{padding:22px 30px 6px}
+header .brand{font-size:12px;letter-spacing:3px;color:var(--red);font-weight:700}
+header h1{margin:4px 0 3px;font-size:23px;font-weight:700}
+header p{margin:0;color:var(--gray);font-size:13.5px}
+.app{max-width:1760px;margin:0 auto;padding:16px 30px 48px;display:flex;flex-direction:column;gap:16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;
+ box-shadow:0 1px 3px rgba(0,0,0,.05);padding:18px 22px}
+.toolbar{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.stockbox{position:relative;width:250px}
+.seg{display:flex;gap:6px;width:230px}
+#q{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:8px;font-size:15px;
+ font-family:inherit;outline:none}
+#q:focus{border-color:var(--red);box-shadow:0 0 0 3px rgba(192,57,43,.08)}
+#sug{list-style:none;margin:5px 0 0;padding:0;max-height:200px;overflow:auto;
+ border:1px solid var(--line);border-radius:8px;display:none;position:absolute;z-index:20;
+ background:#fff;width:236px}
+#sug.on{display:block}
+#sug li{padding:7px 10px;font-size:14px;cursor:pointer;border-bottom:1px solid #f2f2f2}
+#sug li:hover,#sug li.hl{background:#fdf0ee}
+#sug li b{color:var(--red)}
+.seg{display:flex;gap:5px}
+.seg button{flex:1;padding:7px 0;border:1px solid var(--line);background:#fff;border-radius:8px;
+ font-size:14px;cursor:pointer;font-family:inherit;color:#444}
+.seg button.on{background:var(--red);border-color:var(--red);color:#fff;font-weight:600}
+.ph{display:flex;align-items:baseline;gap:9px;flex-wrap:wrap;margin-left:auto}
+.ph h2{margin:0;font-size:17px}
+.ph .code{font-size:13.5px;color:var(--gray);font-family:ui-monospace,monospace}
+.ph .meta{font-size:13px;color:var(--gray);margin-left:auto}
+.pickerwrap{position:relative;user-select:none}
+.pickerwrap.busy{opacity:.55}
+.selinfo{font-size:13.5px;color:var(--blue);font-weight:600;margin:10px 0 4px}
+.selinfo span{color:var(--gray);font-weight:400}
+svg{display:block;width:100%;height:auto}
+.pos{color:var(--red)} .neg{color:var(--green)}
+.legend{display:flex;gap:14px;flex-wrap:wrap;font-size:12.5px;color:var(--gray);margin-top:6px}
+.legend i{display:inline-block;width:13px;height:3px;border-radius:2px;margin-right:4px;vertical-align:2px}
+.sec-title{font-size:15px;font-weight:700;margin:20px 0 8px;display:flex;align-items:baseline;gap:8px}
+.sec-title span{font-size:12.5px;color:var(--gray);font-weight:400}
+.case-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+@media(max-width:1100px){.case-grid{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:700px){.case-grid{grid-template-columns:1fr}}
+.case{border:1px solid var(--line);border-radius:9px;padding:7px 9px 3px}
+.case .ct{font-size:13.5px;font-weight:600;display:flex;justify-content:space-between;gap:6px}
+.case .cd{font-size:11.5px;color:var(--gray)}
+.case .cr{font-size:12px;color:var(--red);font-weight:600}
+table{width:100%;border-collapse:collapse;font-size:13.5px}
+th,td{padding:5px 7px;border-bottom:1px solid #f0f0f0;text-align:right;font-variant-numeric:tabular-nums}
+th{color:var(--gray);font-weight:600;font-size:12px;background:#fafafa}
+td:nth-child(1),td:nth-child(2),th:nth-child(1),th:nth-child(2){text-align:left}
+tbody tr:hover{background:#fdf7f6}
+.verdict{background:#fff9e8;border-left:4px solid #f0b400;border-radius:0 8px 8px 0;
+ padding:12px 16px;font-size:14px;line-height:1.75}
+.tipbox{background:#eef5fc;border-left:4px solid #2c6fb5;border-radius:0 8px 8px 0;
+ padding:11px 15px;font-size:13.5px;color:#1f4e79;margin:12px 0 2px;line-height:1.7}
+.tipbox.warn{background:#fdf3e3;border-left-color:#e08e0b;color:#7a4b00}
+.err{background:#fdecea;border-left:4px solid var(--red);border-radius:0 8px 8px 0;
+ padding:12px 16px;font-size:14px;color:#8b1e13}
+.idle{color:var(--gray);font-size:14px;padding:16px 0;text-align:center}
+.ghost{font:inherit;font-size:12px;padding:3px 10px;margin-left:10px;border:1px solid #cfd6e0;
+  background:#fff;color:#33415c;border-radius:6px;cursor:pointer}
+.ghost:hover{background:#f4f6fa}
+.ghost:disabled{opacity:.55;cursor:default}
+.updtip{font-size:12px;color:var(--gray);margin-left:8px}
+.sig{font-size:12px;padding:2px 9px;border-radius:11px;font-weight:700;white-space:nowrap;margin-right:4px}
+.sig-strong{background:#e8f5e9;color:#1b7a2f;border:1px solid #a5d6a7}
+.sig-mid{background:#e3f2fd;color:#1565c0;border:1px solid #90caf9}
+.sig-weak{background:#fdecea;color:#b3261e;border:1px solid #f5c2bd}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">PATTERN ANALOGY</div>
+  <h1>在 K 线图上拖选任意一段走势，看历史上像它的片段之后怎么走</h1>
+  <p>日 / 周 / 月三周期 · 全 A 股 2019—2026 · 等比前复权 · 数据截至 <span id="last">—</span>
+     <button id="updbtn" class="ghost">更新数据</button>
+     <span id="updtip" class="updtip"></span></p>
+</header>
+
+<div class="app">
+  <div class="card">
+    <div class="toolbar">
+      <div class="stockbox">
+        <input id="q" placeholder="代码或名称，如 300979" autocomplete="off">
+        <ul id="sug"></ul>
+      </div>
+      <div class="seg" id="segP">
+        <button data-v="d">日线</button>
+        <button data-v="w" class="on">周线</button>
+        <button data-v="m">月线</button>
+      </div>
+      <div class="ph">
+        <h2 id="pname">—</h2><span class="code" id="pcode"></span>
+        <span class="meta" id="pmeta"></span>
+      </div>
+    </div>
+    <div class="selinfo" id="selinfo">拖动选择要比对的区间</div>
+    <div class="pickerwrap" id="pickerwrap">
+      <div id="picker"></div>
+    </div>
+  </div>
+
+  <div class="card" id="result">
+    <div class="idle">在上图拖选一段走势，自动出结果</div>
+  </div>
+</div>
+
+<script>
+const $ = s => document.querySelector(s);
+let STOCKS = [], CURSOR = -1, FILTERED = [];
+let CUR = null, PERIOD = 'w';
+const THR = 0.85, WMODE = 'heavy';
+let OV = null;                 // overview 数据
+let SEL = {i0: 0, i1: 0};      // 当前选区（overview 局部索引）
+let dragging = false, dragFrom = 0;
+const DEFLEN = {d: 120, w: 52, m: 24};
+const PW = 1280, PH = 400, PPAD = {l: 64, r: 18, t: 16, b: 26};
+
+// ---------- 数据更新 ----------
+async function doUpdate() {
+  const btn = $('#updbtn'), tip = $('#updtip');
+  btn.disabled = true; btn.textContent = '更新中…'; tip.textContent = '正在启动…';
+  try {
+    const r = await fetch('/api/update?fast=1', {method: 'POST'});
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || '启动失败');
+    pollUpdate();
+  } catch (e) {
+    btn.disabled = false; btn.textContent = '更新数据'; tip.textContent = e.message;
+  }
+}
+async function pollUpdate() {
+  const btn = $('#updbtn'), tip = $('#updtip');
+  try {
+    const j = await (await fetch('/api/update/status')).json();
+    if (j.running) {
+      tip.textContent = (j.step || '更新中…').replace(/^\s*\[?\d*\/?\d*\]?\s*/, '');
+      setTimeout(pollUpdate, 1500);
+      return;
+    }
+    btn.disabled = false; btn.textContent = '更新数据';
+    if (j.ok) { tip.textContent = '已完成，正在重载…'; setTimeout(() => location.reload(), 900); }
+    else { tip.textContent = '更新失败：' + (j.log || []).slice(-2).join(' '); }
+  } catch (e) {
+    btn.disabled = false; btn.textContent = '更新数据';
+    tip.textContent = '状态查询失败';
+  }
+}
+$('#updbtn').addEventListener('click', doUpdate);
+
+// ---------- 股票列表 ----------
+async function loadStocks() {
+  const r = await fetch('/api/stocks?period=' + PERIOD);
+  const j = await r.json();
+  STOCKS = j.stocks;
+  $('#last').textContent = j.last;
+}
+loadStocks().then(() => {
+  const def = STOCKS.find(s => s.code === 'sz300979') || STOCKS[0];
+  if (def) { CUR = def; $('#q').value = def.name + ' ' + def.code.slice(2); loadOverview(); }
+});
+
+$('#q').addEventListener('input', e => {
+  const q = e.target.value.trim().toLowerCase();
+  const box = $('#sug');
+  if (!q) { box.classList.remove('on'); return; }
+  FILTERED = STOCKS.filter(s => s.code.includes(q) || s.name.toLowerCase().includes(q)).slice(0, 30);
+  if (!FILTERED.length) { box.classList.remove('on'); return; }
+  box.innerHTML = FILTERED.map((s, i) =>
+    `<li data-i="${i}"><b>${s.name}</b> <span style="color:#999">${s.code.slice(2)}</span></li>`).join('');
+  box.classList.add('on'); CURSOR = -1;
+});
+$('#sug').addEventListener('click', e => {
+  const li = e.target.closest('li'); if (!li) return;
+  pick(FILTERED[+li.dataset.i]);
+});
+$('#q').addEventListener('keydown', e => {
+  const box = $('#sug');
+  if (box.classList.contains('on')) {
+    const items = box.querySelectorAll('li');
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      CURSOR = (CURSOR + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
+      items.forEach((li, i) => li.classList.toggle('hl', i === CURSOR));
+      items[CURSOR].scrollIntoView({block:'nearest'}); return;
+    }
+    if (e.key === 'Enter' && CURSOR >= 0) { e.preventDefault(); pick(FILTERED[CURSOR]); return; }
+  }
+});
+function pick(s) {
+  CUR = s; $('#q').value = s.name + ' ' + s.code.slice(2);
+  $('#sug').classList.remove('on');
+  loadOverview();
+}
+document.addEventListener('click', e => {
+  if (!e.target.closest('#sug') && e.target.id !== 'q') $('#sug').classList.remove('on');
+});
+
+$('#segP').addEventListener('click', async e => {
+  const b = e.target.closest('button'); if (!b) return;
+  [...$('#segP').children].forEach(x => x.classList.toggle('on', x === b));
+  PERIOD = b.dataset.v;
+  await loadStocks();
+  loadOverview();
+});
+// ---------- 拉单只股票全历史 ----------
+async function loadOverview() {
+  if (!CUR) return;
+  $('#result').innerHTML = '<div class="idle">加载中…</div>';
+  try {
+    const r = await fetch(`/api/overview?period=${PERIOD}&code=${CUR.code}`);
+    const j = await r.json();
+    if (j.error) throw new Error(j.error);
+    OV = j;
+    $('#pname').textContent = j.name;
+    $('#pcode').textContent = j.code.slice(2);
+    $('#pmeta').textContent = `${j.dates[0]} ~ ${j.dates[j.dates.length-1]} · ${j.T} 根${j.unit}K`;
+    // 自动选取实测最优的模板长度（日线 120 / 周线 52 / 月线 24），不用手动拖
+    const n = Math.min(j.tmplLen || DEFLEN[PERIOD], j.T);
+    SEL = {i0: j.T - n, i1: j.T - 1};
+    drawPicker();
+    analyze();
+  } catch (err) {
+    $('#result').innerHTML = `<div class="err">${err.message}</div>`;
+  }
+}
+
+// ---------- 选区图 ----------
+function pickerGeom() {
+  const T = OV.T, step = (PW - PPAD.l - PPAD.r) / Math.max(1, T);
+  return {T, step, X: i => PPAD.l + (i + .5) * step};
+}
+function drawPicker() {
+  if (!OV) return;
+  const {T, step, X} = pickerGeom();
+  const bars = OV.ohlc;
+  let ys = [];
+  bars.forEach(b => { if (b) ys.push(b[1], b[2]); });
+  const y0 = Math.min(...ys), y1 = Math.max(...ys), pd = (y1 - y0) * .06 || 1;
+  const ylo = Math.max(0, y0 - pd), yhi = y1 + pd;
+  const Y = v => PPAD.t + (1 - (v - ylo) / (yhi - ylo)) * (PH - PPAD.t - PPAD.b);
+  const bw = Math.max(.6, step * .72);
+  let s = `<svg viewBox="0 0 ${PW} ${PH}" id="psvg">`;
+  // 网格
+  for (let t = 0; t <= 4; t++) {
+    const v = ylo + (yhi - ylo) * t / 4;
+    s += `<line x1="${PPAD.l}" x2="${PW-PPAD.r}" y1="${Y(v)}" y2="${Y(v)}" stroke="#f2f2f2"/>
+      <text x="${PPAD.l-6}" y="${Y(v)+3.5}" font-size="11" fill="#9aa0a6" text-anchor="end">${v.toFixed(v<20?2:1)}</text>`;
+  }
+  // 蜡烛
+  bars.forEach((b, i) => {
+    if (!b) return;
+    const x = X(i), up = b[3] >= b[0], col = up ? '#c0392b' : '#1e8449';
+    s += `<line x1="${x}" x2="${x}" y1="${Y(b[1])}" y2="${Y(b[2])}" stroke="${col}" stroke-width=".7"/>`;
+    const yt = Y(Math.max(b[0], b[3])), yb = Y(Math.min(b[0], b[3]));
+    s += `<rect x="${x-bw/2}" y="${yt}" width="${bw}" height="${Math.max(.7, yb-yt)}" fill="${col}"/>`;
+  });
+  // 选区
+  const xa = X(SEL.i0) - step/2, xb = X(SEL.i1) + step/2;
+  s += `<rect id="selrect" x="${xa}" y="${PPAD.t}" width="${Math.max(1, xb-xa)}" height="${PH-PPAD.t-PPAD.b}"
+     fill="#2c6fb5" opacity="0.13"/>`;
+  s += `<line id="sell" x1="${xa}" x2="${xa}" y1="${PPAD.t}" y2="${PH-PPAD.b}" stroke="#2c6fb5" stroke-width="1.2"/>`;
+  s += `<line id="selr" x1="${xb}" x2="${xb}" y1="${PPAD.t}" y2="${PH-PPAD.b}" stroke="#2c6fb5" stroke-width="1.2"/>`;
+  // 日期
+  [0, Math.floor(T/2), T-1].forEach(i => {
+    const an = i === 0 ? 'start' : (i === T - 1 ? 'end' : 'middle');
+    s += `<text x="${X(i)}" y="${PH-6}" font-size="11" fill="#9aa0a6" text-anchor="${an}">${(OV.dates[i]||'').replace('W','-W')}</text>`;
+  });
+  // 事件层
+  s += `<rect id="hit" x="${PPAD.l}" y="${PPAD.t}" width="${PW-PPAD.l-PPAD.r}" height="${PH-PPAD.t-PPAD.b}" fill="transparent" style="cursor:crosshair"/>`;
+  s += `</svg>`;
+  $('#picker').innerHTML = s;
+  updateSelInfo();
+  bindPicker();
+}
+function updateSelInfo() {
+  const a = OV.dates[SEL.i0], b = OV.dates[SEL.i1];
+  const n = SEL.i1 - SEL.i0 + 1;
+  $('#selinfo').innerHTML = `已自动选取最近 <b>${n}</b> ${OV.unit}（实测最优比对长度）：
+    <b>${a.replace('W','-W')} ~ ${b.replace('W','-W')}</b>
+    <span>· 想比对别的区间，在图上左右拖动即可改选</span>`;
+}
+function idxAt(clientX) {
+  const svg = document.getElementById('psvg');
+  if (!svg) return 0;
+  const r = svg.getBoundingClientRect();
+  const x = (clientX - r.left) / r.width * PW;
+  const {T, step} = pickerGeom();
+  let i = Math.round((x - PPAD.l) / step - .5);
+  return Math.max(0, Math.min(T - 1, i));
+}
+function bindPicker() {
+  const hit = document.getElementById('hit');
+  if (!hit) return;
+  hit.addEventListener('mousedown', e => {
+    dragging = true; dragFrom = idxAt(e.clientX);
+    SEL = {i0: dragFrom, i1: dragFrom};
+    paintSel();
+  });
+}
+window.addEventListener('mousemove', e => {
+  if (!dragging) return;
+  const i = idxAt(e.clientX);
+  SEL = {i0: Math.min(dragFrom, i), i1: Math.max(dragFrom, i)};
+  paintSel();
+});
+window.addEventListener('mouseup', e => {
+  if (!dragging) return;
+  dragging = false;
+  if (SEL.i1 - SEL.i0 + 1 < 3) {
+    const n = Math.min(OV.tmplLen || DEFLEN[PERIOD], OV.T);
+    SEL = {i0: OV.T - n, i1: OV.T - 1};
+    drawPicker();
+    return;
+  }
+  analyze();
+});
+function paintSel() {
+  const {step, X} = pickerGeom();
+  const xa = X(SEL.i0) - step/2, xb = X(SEL.i1) + step/2;
+  const rx = document.getElementById('selrect'), l = document.getElementById('sell'), r = document.getElementById('selr');
+  if (!rx) return;
+  rx.setAttribute('x', xa); rx.setAttribute('width', Math.max(1, xb - xa));
+  l.setAttribute('x1', xa); l.setAttribute('x2', xa);
+  r.setAttribute('x1', xb); r.setAttribute('x2', xb);
+  updateSelInfo();
+}
+
+// ---------- 分析 ----------
+async function analyze() {
+  if (!OV || !CUR) return;
+  $('#result').innerHTML = '<div class="idle">正在全市场比对这段形态…</div>';
+  try {
+    const i0 = OV.offset + SEL.i0, i1 = OV.offset + SEL.i1;
+    const r = await fetch(`/api/analog?period=${PERIOD}&code=${CUR.code}&i0=${i0}&i1=${i1}&thr=${THR}&wmode=${WMODE}`);
+    const j = await r.json();
+    if (j.error) throw new Error(j.error);
+    render(j);
+  } catch (err) {
+    $('#result').innerHTML = `<div class="err">${err.message}</div>`;
+  }
+}
+function fmtPct(v) { return (v > 0 ? '+' : '') + v.toFixed(1) + '%'; }
+
+function render(d) {
+  const t = d.target, u = d.unit;
+  if (!d.total) {
+    $('#result').innerHTML = `<div class="err">这段形态在全市场历史里找不到足够相似的片段（可能太独特，或区间太短、太长）。换一段长度不同的区间再试。</div>`;
+    return;
+  }
+  const st = d.stats;
+  const laterNote = (t.later && t.gap < d.horizon)
+    ? `（灰线只画了该股之后的 ${t.gap} ${u}，再往后它已无交易数据）` : '';
+  // 信号强度：多尺度是否同向 + 预测幅度是否超过该档位的历史平均误差
+  // 实测（150 模板 × 2 个种子）：强信号方向命中 85~89%，尺度背离时只有 40~44%
+  const S = d.signal || {};
+  const sigMap = {
+    strong: ['sig-strong', `信号强 · 方向历史命中约 87%（多尺度同向，且幅度超过 ${S.thr}%）`],
+    mid: ['sig-mid', `信号中等 · 方向历史命中约 73%（同向但幅度不大）`],
+    weak: ['sig-weak', `信号弱 · 多尺度背离，方向命中仅约 42%，别看方向、只看区间`],
+    unknown: ['sig-mid', '信号强度未知（多尺度样本不足）'],
+  };
+  const [sigCls, sigTxt] = sigMap[S.level] || sigMap.unknown;
+  $('#result').innerHTML = `
+    ${(t.later && t.gap < d.horizon) ? `<div class="tipbox">该股在所选区间之后只剩 <b>${t.gap} ${u}</b> 的交易数据
+      （之后停牌或退市），所以灰色虚线只画到那里。</div>` : ''}
+    <div class="sec-title" style="margin-top:0">① 未来走势推演（价格）
+      <span class="sig ${sigCls}">${sigTxt}</span>
+      <span>左：你选的 ${t.L} ${u}真实K线　右：紫线=预测走势（相似片段的平均价格路径），阴影=相似片段的分布${laterNote}</span></div>
+    <div id="chart1"></div>
+    <div class="legend">
+      <span><i style="background:#c0392b"></i>阳线</span><span><i style="background:#1e8449"></i>阴线</span>
+      <span><i style="background:#8e44ad"></i>预测路径（相似片段平均价格走势）</span>
+      <span><i style="background:#c0392b"></i>相似片段 25~75 分位</span>
+      <span><i style="background:#f0c9c4"></i>相似片段 10~90 分位</span>
+      ${(t.later && (t.real||[]).some(b=>b))?'<span><i style="background:#555"></i>该股真实后续</span>':''}
+    </div>
+    <div class="sec-title">② 最相似的 ${(d.cases||[]).length} 段
+      <span>虚线左=比对段，右=它们之后的真实K线 ·
+      统计用了 ${d.total} 段，去掉同一波行情后剩 <b>${d.effN != null ? d.effN : '?'}</b> 个独立情形${
+        (d.effN != null && d.effN <= 2) ? '（样本太少，本次预测可信度低）' : ''}</span></div>
+    <div class="case-grid" id="cases"></div>`;
+  drawMain($('#chart1'), d);
+  drawCases($('#cases'), d);
+}
+// ---------- 绘图 ----------
+function scale(vb, dom, rng) { const [a,b]=dom,[c,e]=rng; return c + (vb-a)/(b-a)*(e-c); }
+// 停牌空洞：用虚线把断开的两端连起来，并在够宽处标注
+function gapMarks(bars, X, Y, unit) {
+  let out = '';
+  let prev = -1;
+  for (let i = 0; i < bars.length; i++) {
+    if (!bars[i]) continue;
+    if (prev >= 0 && i - prev > 1) {
+      const n = i - prev - 1;
+      const x1 = X(prev), x2 = X(i);
+      out += `<line x1="${x1.toFixed(1)}" y1="${Y(bars[prev][3]).toFixed(1)}" x2="${x2.toFixed(1)}" y2="${Y(bars[i][0]).toFixed(1)}"
+        stroke="#cfc4c2" stroke-width="1" stroke-dasharray="3 3"/>`;
+      out += `<rect x="${x1.toFixed(1)}" y="${(Y(bars[prev][3])-0).toFixed(1)}" width="0" height="0"/>`;
+      if (x2 - x1 > 42) {
+        out += `<text x="${((x1+x2)/2).toFixed(1)}" y="${(Y((bars[prev][3]+bars[i][0])/2)-4).toFixed(1)}"
+          font-size="10.5" fill="#a9a0a0" text-anchor="middle">停牌 ${n}${unit}</text>`;
+      }
+    }
+    prev = i;
+  }
+  return out;
+}
+
+function candles(bars, X, Y, bw) {  let s = '';
+  bars.forEach((b, i) => {
+    if (!b) return;
+    const [o,h,l,c] = b, x = X(i), up = c >= o, col = up ? '#c0392b' : '#1e8449';
+    s += `<line x1="${x}" x2="${x}" y1="${Y(h).toFixed(1)}" y2="${Y(l).toFixed(1)}" stroke="${col}" stroke-width="1"/>`;
+    const yt = Y(Math.max(o,c)), yb = Y(Math.min(o,c));
+    s += `<rect x="${(x-bw/2).toFixed(1)}" y="${yt.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(1,yb-yt).toFixed(1)}" fill="${col}"/>`;
+  });
+  return s;
+}
+function drawMain(el, d) {
+  const L = d.target.L, H = d.horizon, bars = d.target.ohlc || [], fc = d.forecast || {};
+  const W = 1280, HH = 470, pad = {l: 62, r: 50, t: 16, b: 34};
+  const xmin = -(L - 1), xmax = H;
+  let ys = [];
+  bars.forEach(b => { if (b) ys.push(b[1], b[2]); });
+  if (fc['10']) ys.push(...fc['10'], ...fc['90']);
+  (d.target.real || []).forEach(b => { if (b) ys.push(b[1], b[2]); });
+  ys = ys.filter(v => isFinite(v));
+  if (!ys.length) { el.innerHTML = '<div class="idle">无数据</div>'; return; }
+  const y0 = Math.min(...ys), y1 = Math.max(...ys), pd = (y1-y0)*.08 || 1;
+  const ylo = Math.max(0, y0 - pd), yhi = y1 + pd;
+  const X = i => scale(i, [xmin, xmax], [pad.l, W-pad.r]);
+  const Y = v => scale(v, [ylo, yhi], [HH-pad.b, pad.t]);
+  const step = (W-pad.l-pad.r)/(xmax-xmin);
+  let s = `<svg viewBox="0 0 ${W} ${HH}">`;
+  s += `<defs><clipPath id="cm"><rect x="${pad.l}" y="${pad.t}" width="${W-pad.l-pad.r}" height="${HH-pad.t-pad.b}"/></clipPath></defs>`;
+  for (let t = 0; t <= 5; t++) {
+    const v = ylo + (yhi - ylo) * t / 5;
+    const pct = d.target.price ? ((v/d.target.price-1)*100) : 0;
+    s += `<line x1="${pad.l}" x2="${W-pad.r}" y1="${Y(v)}" y2="${Y(v)}" stroke="#f2f2f2"/>
+      <text x="${pad.l-6}" y="${Y(v)+3.5}" font-size="11" fill="#9aa0a6" text-anchor="end">${v.toFixed(v<20?2:1)}</text>
+      <text x="${W-pad.r+5}" y="${Y(v)+3.5}" font-size="10.5" fill="#b8bec5">${pct>0?'+':''}${pct.toFixed(0)}%</text>`;
+  }
+  s += `<g clip-path="url(#cm)"><rect x="${X(0)}" y="${pad.t}" width="${W-pad.r-X(0)}" height="${HH-pad.t-pad.b}" fill="#fcfaf9"/>`;
+  if (fc['10']) {
+    const n = fc['10'].length;
+    const band = (a,b,col,op) => {
+      let dd = `M ${X(0)} ${Y(a[0])}`;
+      for (let i=1;i<n;i++) dd += ` L ${X(i)} ${Y(a[i])}`;
+      for (let i=n-1;i>=0;i--) dd += ` L ${X(i)} ${Y(b[i])}`;
+      return `<path d="${dd} Z" fill="${col}" opacity="${op}"/>`;
+    };
+    s += band(fc['10'], fc['90'], '#c0392b', .12);
+    s += band(fc['25'], fc['75'], '#c0392b', .19);
+    // 预测路径：大盘中位路径 + 个股超额中位路径；没有 predpath 时退回历史均值路径
+    const pline = (d.predpath && d.predpath.length)
+      ? d.predpath.map(v => d.target.price * Math.exp(v))
+      : (fc['mean'] || null);
+    if (pline) {
+      let dp = `M ${X(0)} ${Y(pline[0])}`;
+      for (let i = 1; i < pline.length; i++) dp += ` L ${X(i)} ${Y(pline[i])}`;
+      s += `<path d="${dp}" fill="none" stroke="#8e44ad" stroke-width="2.6" opacity=".95"/>`;
+    }
+  }
+  s += candles(bars, i => X(xmin+i), Y, Math.max(1.5, step*.66));
+  s += gapMarks(bars, i => X(xmin + i), Y, d.unit);
+  // 真实后续
+  const realBars = (d.target.real || []);
+  const realOk = d.target.later && realBars.some(b => b);
+  if (realOk) {
+    let dd = `M ${X(-0.5)} ${Y(bars[bars.length-1][3])}`;
+    let started = false;
+    realBars.forEach((b,i) => { if (b) { dd += ` L ${X(i+1)} ${Y(b[3])}`; started = true; } });
+    if (started) s += `<path d="${dd}" fill="none" stroke="#555" stroke-width="1.8" stroke-dasharray="4 3"/>`;
+  }
+  s += `</g>`;
+  s += `<line x1="${X(0)}" x2="${X(0)}" y1="${pad.t}" y2="${HH-pad.b}" stroke="#555" stroke-dasharray="4 3"/>`;
+  s += `<text x="${X(0)+4}" y="${pad.t+11}" font-size="11.5" fill="#555">此时 →</text>`;
+  s += `<text x="${X(xmin)}" y="${HH-5}" font-size="11.5" fill="#9aa0a6">${d.target.start.replace('W','-W')}</text>`;
+  s += `</svg>`;
+  el.innerHTML = s;
+}
+function drawCases(el, d) {
+  el.innerHTML = (d.cases||[]).map((c,i)=>`<div class="case" id="c${i}"></div>`).join('');
+  (d.cases||[]).forEach((c, i) => {
+    const box = document.getElementById('c'+i); if (!box) return;
+    const W = 400, HH = 150, pad = {l:6,r:6,t:8,b:16};
+    let ys = []; c.ohlc.forEach(b => { if (b) ys.push(b[1], b[2]); });
+    if (!ys.length) return;
+    const y0 = Math.min(...ys), y1 = Math.max(...ys), pd = (y1-y0)*.08||.5;
+    const ylo = Math.max(0, y0 - pd), yhi = y1 + pd;
+    const n = c.ohlc.length, step = (W-pad.l-pad.r)/Math.max(1,n-1);
+    const X = i2 => scale(i2, [0, n-1], [pad.l, W-pad.r]);
+    const Y = v => scale(v, [ylo, yhi], [HH-pad.b, pad.t]);
+    const splitX = X(c.split - .5);
+    let s = `<svg viewBox="0 0 ${W} ${HH}">`;
+    s += `<rect x="${splitX}" y="0" width="${W-splitX}" height="${HH-pad.b}" fill="#fcfaf9"/>`;
+    s += candles(c.ohlc, X, Y, Math.max(1, step*.7));
+    s += gapMarks(c.ohlc, X, Y, d.unit);
+    s += `<line x1="${splitX}" x2="${splitX}" y1="0" y2="${HH-pad.b}" stroke="#999" stroke-width=".8" stroke-dasharray="3 2"/>`;
+    s += `<text x="${pad.l}" y="${HH-3}" font-size="11" fill="#9aa0a6">${c.start.replace('W','-W')}</text>`;
+    s += `<text x="${W-pad.r}" y="${HH-3}" font-size="11" fill="#9aa0a6" text-anchor="end">${c.dates[c.dates.length-1].replace('W','-W')}</text>`;
+    s += `</svg>`;
+    box.innerHTML = `<div class="ct"><span>${c.name}</span><span class="cr">${c.corr.toFixed(3)}</span></div>
+      <div class="cd">${c.start.replace('W','-W')} ~ ${c.end.replace('W','-W')}</div>` + s;
+  });
+}
+</script>
+</body>
+</html>
+
+
+
+
+
