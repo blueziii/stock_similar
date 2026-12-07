@@ -11,6 +11,18 @@ app = Flask(__name__, static_folder=os.path.join(HERE, "static"), static_url_pat
 E = Engine("w")
 print("engine ready:", [(p, s.T, s.N) for p, s in E.sets.items()], flush=True)
 
+# ---- prediction_v2（独立预测/验证引擎，见 README「V2.1」~「V2.3」）----
+sys.path.insert(0, os.path.join(HERE, ".."))
+_P2 = {}
+
+
+def _p2(period):
+    """按周期惰性构建 prediction_v2 的数据视图（行业指数等），复用同一个 Engine。"""
+    if period not in _P2:
+        from prediction_v2.data import P2Data
+        _P2[period] = P2Data(period, engine=E)
+    return _P2[period]
+
 # ---- 数据更新 ----
 UPD = {"running": False, "step": "", "log": [], "ok": None,
        "started": None, "finished": None}
@@ -33,6 +45,7 @@ def _run_update(fast):
     E.sets.clear()
     E.cur = None
     _DK.clear()
+    _P2.clear()
     _calc.cache_clear()
     gc.collect()
     try:
@@ -301,6 +314,37 @@ def analog():
                        "wt": round(x["wt"] / sw, 3)} for x in parts],
         }
     return jsonify(r)
+
+
+@app.get("/api/v2/report")
+def v2_report():
+    """V2 报告：三段分解 + 校准后的区间/概率 + 风险（波动、两种回撤）+ 可信度。
+
+    与 /api/analog 用同一套选区：可选传 i0/i1（拖选的历史区间），
+    不传就用最新一根 + 默认模板长度。
+    """
+    period = request.args.get("period", "w")
+    code = request.args.get("code", "").strip()
+    wv = request.args.get("W", "").strip()
+    try:
+        from prediction_v2.report import build_report
+        p2 = _p2(period)
+        d = p2.d
+        as_of = tmpl = None
+        if request.args.get("i1"):
+            i1 = int(request.args.get("i1"))
+            i1 = max(0, min(i1, d.T - 1))
+            as_of = i1
+            if request.args.get("i0"):
+                i0 = max(0, min(int(request.args.get("i0")), i1))
+                tmpl = i1 - i0 + 1
+        r = build_report(p2, code, as_of=as_of, W=int(wv) if wv else None,
+                         tmpl_len=tmpl)
+        return jsonify(r)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:
+        return jsonify({"error": "计算失败：%s" % e}), 500
 
 
 if __name__ == "__main__":

@@ -205,6 +205,6 @@ class P2Data:
             coef, *_ = np.linalg.lstsq(X, y, rcond=None)
         except np.linalg.LinAlgError:
             return 1.0, 1.0, 0
-        beta = float(np.clip(coef[1], -0.5, 2.5))
+        beta = float(np.clip(coef[1], 0.2, 2.5))   # 股票的市场 beta 不该是负的
         gamma = float(np.clip(coef[2], -0.5, 2.5))
         return beta, gamma, len(ys)

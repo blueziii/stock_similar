@@ -52,7 +52,10 @@ class PredictionRecord:
     down_probability: float = 0.5
     quantiles: dict = field(default_factory=dict)   # p5..p95（%）
     downside_risk: float = 0.0         # 5% 条件期望（ES5，负值）
-    mdd_quantiles: dict = field(default_factory=dict)   # 期内最大回撤的 p10/p50/p90（负值）
+    mdd_quantiles: dict = field(default_factory=dict)   # 峰谷回撤 p10/p50/p90（负值）
+    mdd1_quantiles: dict = field(default_factory=dict)  # 起点→最低点回撤 p10/p50/p90
+    vol_quantiles: dict = field(default_factory=dict)   # 同期已实现波动 p50/p90
+    base_risk: dict = field(default_factory=dict)       # 基准：EWMA 波动、自身历史波动/回撤
     pred_mdd: float = 0.0              # 典型回撤（中位）
     confidence: float = 0.5
     model_version: str = ""
@@ -61,7 +64,9 @@ class PredictionRecord:
     actual_return: float = None
     actual_market: float = None
     actual_industry: float = None
-    actual_mdd: float = None
+    actual_mdd: float = None           # 峰谷回撤
+    actual_mdd1: float = None          # 起点→最低点
+    actual_vol: float = None
     evaluated: bool = False
 
     def to_json(self):

@@ -46,7 +46,7 @@ def _pct(logret):
 
 
 def _mdd(path_log):
-    """路径内最大回撤（%）。path_log 是窗口起点的对数价格序列（含终点）。"""
+    """峰谷回撤（%）：期内最高点 → 其后的最低点。风险管理里常用这个。"""
     a = np.asarray(path_log, dtype=np.float64)
     if a.size < 3 or not np.isfinite(a).all():
         return np.nan
@@ -55,8 +55,58 @@ def _mdd(path_log):
     return float(np.min(px / peak - 1.0) * 100.0)
 
 
+def _mdd_from_start(path_log):
+    """从预测起点算起的最大不利幅度（%）：起点价格 → 期内最低点。"""
+    a = np.asarray(path_log, dtype=np.float64)
+    if a.size < 3 or not np.isfinite(a).all():
+        return np.nan
+    px = np.exp(a)
+    return float(np.min(px / px[0] - 1.0) * 100.0)
+
+
+def _win_vol(path_log, W):
+    """窗口内的已实现波动（%，按 W 期尺度年化到同一口径：σ_单期 × sqrt(W)）。"""
+    a = np.asarray(path_log, dtype=np.float64)
+    if a.size < 4 or not np.isfinite(a).all():
+        return np.nan
+    r = np.diff(a)
+    return float(np.std(r) * np.sqrt(W) * 100.0)
+
+
+def own_history_risk(d, j, i, W, n_win=20):
+    """个股自身历史的基准：过去 n_win 个不重叠窗口的波动与两种回撤。只用 <= i 的数据。"""
+    vols, m1, m2 = [], [], []
+    t = i
+    while t - W >= 0 and len(vols) < n_win:
+        seg = d.Lg[t - W:t + 1, j]
+        if np.isfinite(seg).all():
+            vols.append(_win_vol(seg, W))
+            m1.append(_mdd_from_start(seg))
+            m2.append(_mdd(seg))
+        t -= W
+    if len(vols) < 5:
+        return {}
+    return {"own_vol": float(np.nanmedian(vols)),
+            "own_mdd1": float(np.nanmedian(m1)),
+            "own_mdd2": float(np.nanmedian(m2)),
+            "n_own": len(vols)}
+
+
+def ewma_vol(d, j, i, W, lam=0.94, look=250):
+    """EWMA 波动率基准（λ=0.94，RiskMetrics 口径），折算到 W 期尺度。"""
+    seg = d.Lg[max(0, i - look):i + 1, j].astype(np.float64)
+    r = np.diff(seg)
+    r = r[np.isfinite(r)]
+    if len(r) < 30:
+        return np.nan
+    var = float(np.var(r[:20]))
+    for x in r[20:]:
+        var = lam * var + (1 - lam) * float(x) ** 2
+    return float(np.sqrt(var) * np.sqrt(W) * 100.0)
+
+
 def predict(p2, code, as_of=None, W=None, top=30, wmode="heavy",
-            rng=None, save_path=None):
+            rng=None, save_path=None, tmpl_len=None):
     """对 (period, code, as_of) 出一次预测，返回 PredictionRecord。"""
     d = p2.d
     if code not in d.idx:
@@ -71,12 +121,13 @@ def predict(p2, code, as_of=None, W=None, top=30, wmode="heavy",
     W = int(W or MAIN_H[d.period])
     rng = rng or np.random.default_rng(0)
 
-    r, cands = find_analogs(p2.E, d.period, code, as_of, top=top, wmode=wmode)
+    r, cands = find_analogs(p2.E, d.period, code, as_of, top=top, wmode=wmode,
+                            tmpl_len=tmpl_len)
     base = d.base_at(W)
     k_t = int(p2.k_of[j])
 
     rs, ms, ss, cs, es = [], [], [], [], []
-    mdds = []
+    mdds, mdd1s, vols = [], [], []
     for c in cands:
         si, ci = int(c["si"]), int(c["ci"])
         if si + W > as_of:                     # 双保险：engine 已经截断过
@@ -96,7 +147,10 @@ def predict(p2, code, as_of=None, W=None, top=30, wmode="heavy",
         ss.append(s_i)
         cs.append(c["code"])
         es.append(c["end"])
-        mdds.append(_mdd(d.Lg[si:si + W + 1, ci]))
+        seg = d.Lg[si:si + W + 1, ci]
+        mdds.append(_mdd(seg))
+        mdd1s.append(_mdd_from_start(seg))
+        vols.append(_win_vol(seg, W))
     if len(rs) < 10:
         raise ValueError("候选片段不足（严格口径下需要更多历史）")
 
@@ -139,12 +193,19 @@ def predict(p2, code, as_of=None, W=None, top=30, wmode="heavy",
     tail = tot[tot <= p5]
     es5 = float(tail.mean()) if len(tail) else p5
 
-    # ---- 最大回撤：候选片段在同一个 W 期内的最深回撤（负数，越深越负）----
+    # ---- 风险：两种最大回撤 + 未来波动（都是"候选片段同期发生过的"）----
     mdd = np.array([x for x in mdds if np.isfinite(x)], dtype=np.float64)
+    m1 = np.array([x for x in mdd1s if np.isfinite(x)], dtype=np.float64)
+    vv = np.array([x for x in vols if np.isfinite(x)], dtype=np.float64)
+    mq = mq1 = vq = {}
     if len(mdd) >= 10:
         mq = {("p%d" % p): round(float(np.percentile(mdd, p)), 2) for p in (10, 50, 90)}
-    else:
-        mq = {}
+    if len(m1) >= 10:
+        mq1 = {("p%d" % p): round(float(np.percentile(m1, p)), 2) for p in (10, 50, 90)}
+    if len(vv) >= 10:
+        vq = {"p50": round(float(np.median(vv)), 2), "p90": round(float(np.percentile(vv, 90)), 2)}
+    base_risk = own_history_risk(d, j, as_of, W)
+    base_risk["ewma_vol"] = round(ewma_vol(d, j, as_of, W), 2)
 
     # ---- 置信度（未校准，只用于分档；V2.2 再标定） ----
     eff_n = int(r.get("effN", 0))
@@ -179,6 +240,7 @@ def predict(p2, code, as_of=None, W=None, top=30, wmode="heavy",
         up_probability=round(up, 3), down_probability=round(1.0 - up, 3),
         quantiles=q, downside_risk=round(es5, 2),
         mdd_quantiles=mq, pred_mdd=mq.get("p50", 0.0),
+        mdd1_quantiles=mq1, vol_quantiles=vq, base_risk=base_risk,
         confidence=round(float(conf), 3), model_version=MODEL_VERSION,
     )
     if save_path:

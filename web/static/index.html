@@ -48,6 +48,23 @@ svg{display:block;width:100%;height:auto}
 .legend i{display:inline-block;width:13px;height:3px;border-radius:2px;margin-right:4px;vertical-align:2px}
 .sec-title{font-size:15px;font-weight:700;margin:20px 0 8px;display:flex;align-items:baseline;gap:8px}
 .sec-title span{font-size:12.5px;color:var(--gray);font-weight:400}
+.sec-title select{font:inherit;font-size:12.5px;font-weight:400;padding:3px 8px;
+ border:1px solid #cfd6e0;border-radius:6px;background:#fff;color:#33415c;cursor:pointer}
+/* ---- V2 报告（沿用页面既有排版、配色与字号） ---- */
+.v2kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:10px 0 2px}
+.v2kpi{border:1px solid var(--line);border-radius:9px;padding:9px 12px}
+.v2kpi .v{font-size:19px;font-weight:700;letter-spacing:-.3px;font-variant-numeric:tabular-nums}
+.v2kpi .l{color:var(--gray);font-size:12.5px;margin-top:1px}
+.v2kpi .s{color:var(--gray);font-size:11.5px;margin-top:3px;line-height:1.45}
+.v2tab{width:100%;border-collapse:collapse;font-size:13.5px}
+.v2tab th,.v2tab td{padding:6px 8px;border-bottom:1px solid #f0f0f0;text-align:left;
+ font-variant-numeric:tabular-nums}
+.v2tab th{color:var(--gray);font-weight:600;font-size:12px;background:#fafafa}
+.v2tab tbody tr:hover,.v2tab tr:hover{background:#fdf7f6}
+.v2tab .num{text-align:right}
+.v2note{color:var(--gray);font-size:12.5px}
+.v2notes{margin:12px 0 0;padding:11px 15px 11px 30px;border:1px solid var(--line);
+ border-radius:9px;color:var(--gray);font-size:12.5px}
 .case-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
 @media(max-width:1100px){.case-grid{grid-template-columns:repeat(2,1fr)}}
 @media(max-width:700px){.case-grid{grid-template-columns:1fr}}
@@ -55,6 +72,8 @@ svg{display:block;width:100%;height:auto}
 .case .ct{font-size:13.5px;font-weight:600;display:flex;justify-content:space-between;gap:6px}
 .case .cd{font-size:11.5px;color:var(--gray)}
 .case .cr{font-size:12px;color:var(--red);font-weight:600}
+.case .cr.pos{color:var(--red)}
+.case .cr.neg{color:var(--green)}
 table{width:100%;border-collapse:collapse;font-size:13.5px}
 th,td{padding:5px 7px;border-bottom:1px solid #f0f0f0;text-align:right;font-variant-numeric:tabular-nums}
 th{color:var(--gray);font-weight:600;font-size:12px;background:#fafafa}
@@ -86,9 +105,10 @@ tbody tr:hover{background:#fdf7f6}
   <p>日 / 周 / 月三周期 · 全 A 股 2019—2026 · 等比前复权 · 数据截至 <span id="last">—</span>
      <button id="updbtn" class="ghost">更新数据</button>
      <span id="updtip" class="updtip"></span></p>
-  <p class="updtip">这是一个<b>案例浏览器</b>：展示历史上相似片段之后的真实走势与分布。
-     严格样本外检验（候选片段的后续收益全部早于预测时点）下，<b>点预测与方向都没有超出抛硬币的准确度</b>，
-     请把它当研究参考，不要当买卖信号。</p>
+  <p class="updtip">这是一个<b>案例浏览器 + 风险报告</b>：展示历史上相似片段之后的真实走势，
+     并给出波动 / 回撤区间。严格样本外检验（候选片段的后续收益全部早于预测时点）下，
+     <b>收益方向没有超出抛硬币的准确度</b>，所以报告里不提供收益点预测；
+     请当研究参考，不要当买卖信号。</p>
 </header>
 
 <div class="app">
@@ -388,13 +408,106 @@ function render(d) {
       <span><i style="background:#f0c9c4"></i>相似片段 10~90 分位</span>
       ${(t.later && (t.real||[]).some(b=>b))?'<span><i style="background:#555"></i>该股真实后续</span>':''}
     </div>
-    <div class="sec-title">② 最相似的 ${(d.cases||[]).length} 段
-      <span>虚线左=比对段，右=它们之后的真实K线 ·
-      统计用了 ${d.total} 段，去掉同一波行情后剩 <b>${d.effN != null ? d.effN : '?'}</b> 个独立情形${
-        (d.effN != null && d.effN <= 2) ? '（样本太少，本次预测可信度低）' : ''}</span></div>
-    <div class="case-grid" id="cases"></div>`;
+    <div class="sec-title">② V2 报告（风险 · 区间 · 可信度）
+      <span>波动与两种回撤会和「个股自身历史」「EWMA」两个基准对照；收益点预测不提供</span>
+      <select id="v2w" style="margin-left:8px">${
+        (V2W[PERIOD]||[26]).map(w=>`<option value="${w}"${w===d.mainW?' selected':''}>看未来 ${w} ${u}</option>`).join('')
+      }</select></div>
+    <div id="v2box"><div class="idle">正在算 V2 报告…</div></div>`;
   drawMain($('#chart1'), d);
-  drawCases($('#cases'), d);
+  $('#v2w').onchange = loadV2;
+  loadV2();
+}
+
+// ---------- V2 报告（模块 A/B/C + 可信度） ----------
+const V2W = {w: [4, 13, 26, 52], d: [5, 20, 60, 120], m: [1, 3, 6, 12]};
+const v2f = (x, n = 1) => (x == null || isNaN(x)) ? '—' : (x > 0 ? '+' : '') + Number(x).toFixed(n);
+async function loadV2() {
+  const box = $('#v2box');
+  if (!box || !OV || !CUR) return;
+  const W = $('#v2w') ? $('#v2w').value : '';
+  box.innerHTML = '<div class="idle">正在算 V2 报告…</div>';
+  try {
+    const i0 = OV.offset + SEL.i0, i1 = OV.offset + SEL.i1;
+    const r = await fetch(`/api/v2/report?period=${PERIOD}&code=${CUR.code}&W=${W}&i0=${i0}&i1=${i1}`);
+    const j = await r.json();
+    if (j.error) throw new Error(j.error);
+    box.innerHTML = v2html(j);
+  } catch (e) {
+    box.innerHTML = `<div class="err">V2 报告失败：${e.message}</div>`;
+  }
+}
+function v2spark(path, split) {
+  const W = 240, HH = 62, pad = 4;
+  const lo = Math.min(...path), hi = Math.max(...path), rng = (hi - lo) || 1;
+  const X = i => pad + i / (path.length - 1) * (W - 2 * pad);
+  const Y = v2 => HH - pad - (v2 - lo) / rng * (HH - 2 * pad);
+  let dd = '';
+  path.forEach((v2, i) => { dd += (i ? 'L' : 'M') + X(i).toFixed(1) + ',' + Y(v2).toFixed(1); });
+  const sp = split != null ? X(split - 1) : null;
+  return `<svg viewBox="0 0 ${W} ${HH}" preserveAspectRatio="none" style="width:100%;height:62px;display:block">
+    ${sp != null ? `<line x1="${sp}" y1="0" x2="${sp}" y2="${HH}" stroke="var(--gray)" stroke-opacity=".45" stroke-dasharray="3 3"/>` : ''}
+    <line x1="0" y1="${Y(0)}" x2="${W}" y2="${Y(0)}" stroke="var(--line)"/>
+    <path d="${dd}" fill="none" stroke="var(--blue)" stroke-width="1.4"/></svg>`;
+}
+function v2html(d) {
+  const R = d.risk, T = d.trust || {}, rg = d.range, pr = d.prob;
+  const sd = x => x > 0 ? 'pos' : (x < 0 ? 'neg' : '');
+  const tr = (a, b, c, e, note) => `<tr><td>${a}</td><td class="num">${b}</td>
+      <td class="num">${c}</td><td class="num">${e || '—'}</td>
+      <td class="v2note">${note || ''}</td></tr>`;
+  const mod = t => `<div class="sec-title" style="margin-top:18px;font-size:14px">${t}</div>`;
+  return `
+  ${mod('模块 A · 历史相似案例')}
+  <div class="v2kpis">
+    <div class="v2kpi"><div class="v">${T.effN ?? d.raw.effN}</div><div class="l">独立历史案例</div>
+      <div class="s">候选 ${d.raw.n} 段去重叠后</div></div>
+    <div class="v2kpi"><div class="v" style="font-size:14.5px">${T.span ? T.span[0] + ' → ' + T.span[1] : '—'}</div>
+      <div class="l">有效历史时间跨度</div><div class="s">相似片段最早 / 最晚结束</div></div>
+    <div class="v2kpi"><div class="v"><span class="neg">${v2f(rg.p10)}%</span> ~ <span class="pos">${v2f(rg.p90)}%</span></div>
+      <div class="l">收益 10%~90% 分位</div>
+      <div class="s">宽度系数 f = ${d.cal.f}</div></div>
+    <div class="v2kpi"><div class="v">${pr.show != null ? (pr.show * 100).toFixed(0) + '%' : '—'}</div>
+      <div class="l">${pr.ok ? '上涨概率（校准）' : '上涨概率（基础概率）'}</div>
+      <div class="s">${pr.ok ? '通过样本外检验' : '未通过检验，只给基础概率'}</div></div>
+    <div class="v2kpi"><div class="v neg">${v2f(rg.es5)}%</div><div class="l">5% 尾部期望（ES5）</div>
+      <div class="s">极端情形的平均跌幅</div></div>
+  </div>
+  <div class="case-grid" style="margin-top:12px">
+    ${(d.cases || []).map(c => `<div class="case">
+      <div class="ct"><span>${c.name}</span>
+        <span class="cr ${sd(c.ret)}">之后 ${v2f(c.ret)}%</span></div>
+      <div class="cd">${c.start.replace('W', '-W')} ~ ${c.end.replace('W', '-W')}</div>
+      ${v2spark(c.path, c.path.length - d.horizon)}</div>`).join('')}
+  </div>
+  ${mod('模块 B · 风险预测与基准对照')}
+  <table class="v2tab">
+    <tr><th style="width:150px">项目</th><th class="num">相似案例</th><th class="num">个股自身历史</th>
+        <th class="num">EWMA</th><th>说明</th></tr>
+    ${tr('未来波动（%）', v2f(R.vol.analog), v2f(R.vol.own), v2f(R.vol.ewma), R.vol.note)}
+    ${tr('起点→最低点回撤', v2f(R.mdd1.analog) + '%', v2f(R.mdd1.own) + '%', '', '两种定义别混用')}
+    ${tr('峰谷回撤', v2f(R.mdd2.analog) + '%', v2f(R.mdd2.own) + '%', '',
+        R.mdd2.lo != null ? `校准区间 ${v2f(R.mdd2.lo)}% ~ ${v2f(R.mdd2.hi)}%` : '')}
+  </table>
+  ${mod('预测可信度')}
+  <table class="v2tab">
+    <tr><th style="width:200px">项目</th><th>取值</th></tr>
+    <tr><td>独立历史案例数</td><td>${T.effN ?? d.raw.effN} 个（候选 ${d.raw.n} 段）</td></tr>
+    <tr><td>案例间分歧（收益 IQR）</td><td>${T.disp_iqr != null ? v2f(T.disp_iqr) + 'pt（' + v2f(T.disp_min) + '% ~ ' + v2f(T.disp_max) + '%）' : '—'}</td></tr>
+    <tr><td>当前波动位置（z）</td><td>${T.vol_z != null ? v2f(T.vol_z, 2) : '—'}${
+        T.mae_same_vol != null ? '　同波动区间历史误差 ' + v2f(T.mae_same_vol) + 'pt（' + T.n_same_vol + ' 条）' : ''}</td></tr>
+    <tr><td>该档位历史平均误差</td><td>${T.mae_all != null ? v2f(T.mae_all) + 'pt' : '—'}</td></tr>
+    <tr><td>最近两个样本外窗口</td><td>${T.mae_recent != null ? v2f(T.mae_recent) + 'pt（' + (T.recent_dates || []).join(' / ') + '）' : '—'}</td></tr>
+  </table>
+  ${mod('预测依据')}
+  <table class="v2tab">
+    <tr><th style="width:140px">依据</th><th>取值</th><th>说明</th><th style="width:60px">评级</th></tr>
+    ${d.basis.map(b => `<tr><td>${b.name}</td><td>${b.value}</td>
+      <td class="v2note">${b.note}</td><td>${b.grade}</td></tr>`).join('')}
+  </table>
+  <ul class="v2notes">${d.notes.map(n => `<li>${n}</li>`).join('')}</ul>
+  <div class="tipbox warn" style="margin-top:12px">量化研究工具，不是投资建议。严格样本外：收益方向不可预测（与抛硬币无异）；
+    区间与回撤幅度有信息，但相对「个股自身历史」这个简单基准只是打平；概率仅通过检验的档位展示校准值。</div>`;
 }
 // ---------- 绘图 ----------
 function scale(vb, dom, rng) { const [a,b]=dom,[c,e]=rng; return c + (vb-a)/(b-a)*(e-c); }
@@ -492,31 +605,6 @@ function drawMain(el, d) {
   s += `<text x="${X(xmin)}" y="${HH-5}" font-size="11.5" fill="#9aa0a6">${d.target.start.replace('W','-W')}</text>`;
   s += `</svg>`;
   el.innerHTML = s;
-}
-function drawCases(el, d) {
-  el.innerHTML = (d.cases||[]).map((c,i)=>`<div class="case" id="c${i}"></div>`).join('');
-  (d.cases||[]).forEach((c, i) => {
-    const box = document.getElementById('c'+i); if (!box) return;
-    const W = 400, HH = 150, pad = {l:6,r:6,t:8,b:16};
-    let ys = []; c.ohlc.forEach(b => { if (b) ys.push(b[1], b[2]); });
-    if (!ys.length) return;
-    const y0 = Math.min(...ys), y1 = Math.max(...ys), pd = (y1-y0)*.08||.5;
-    const ylo = Math.max(0, y0 - pd), yhi = y1 + pd;
-    const n = c.ohlc.length, step = (W-pad.l-pad.r)/Math.max(1,n-1);
-    const X = i2 => scale(i2, [0, n-1], [pad.l, W-pad.r]);
-    const Y = v => scale(v, [ylo, yhi], [HH-pad.b, pad.t]);
-    const splitX = X(c.split - .5);
-    let s = `<svg viewBox="0 0 ${W} ${HH}">`;
-    s += `<rect x="${splitX}" y="0" width="${W-splitX}" height="${HH-pad.b}" fill="#fcfaf9"/>`;
-    s += candles(c.ohlc, X, Y, Math.max(1, step*.7));
-    s += gapMarks(c.ohlc, X, Y, d.unit);
-    s += `<line x1="${splitX}" x2="${splitX}" y1="0" y2="${HH-pad.b}" stroke="#999" stroke-width=".8" stroke-dasharray="3 2"/>`;
-    s += `<text x="${pad.l}" y="${HH-3}" font-size="11" fill="#9aa0a6">${c.start.replace('W','-W')}</text>`;
-    s += `<text x="${W-pad.r}" y="${HH-3}" font-size="11" fill="#9aa0a6" text-anchor="end">${c.dates[c.dates.length-1].replace('W','-W')}</text>`;
-    s += `</svg>`;
-    box.innerHTML = `<div class="ct"><span>${c.name}</span><span class="cr">${c.corr.toFixed(3)}</span></div>
-      <div class="cd">${c.start.replace('W','-W')} ~ ${c.end.replace('W','-W')}</div>` + s;
-  });
 }
 </script>
 </body>

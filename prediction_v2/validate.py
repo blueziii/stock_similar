@@ -108,7 +108,7 @@ def fill_actuals(path, p2):
 
     推理阶段留下的输入快照一个字不改，只追加 actual_* 与 evaluated 标记。
     """
-    from prediction_v2.predict import _mdd
+    from prediction_v2.predict import _mdd, _mdd_from_start, _win_vol
     recs = read_jsonl(path)
     n = 0
     for r in recs:
@@ -118,11 +118,16 @@ def fill_actuals(path, p2):
         act, mk, ind = a
         j = int(p2.d.idx[r.symbol])
         i, W = int(r.as_of_index), int(r.horizon)
-        amdd = _mdd(p2.d.Lg[i:i + W + 1, j])
+        seg = p2.d.Lg[i:i + W + 1, j]
+        amdd = _mdd(seg)
+        amdd1 = _mdd_from_start(seg)
+        avol = _win_vol(seg, W)
         r.actual_return = round(float(act), 3)
         r.actual_market = round(float(mk), 3)
         r.actual_industry = round(float(ind), 3)
         r.actual_mdd = (round(float(amdd), 2) if np.isfinite(amdd) else None)
+        r.actual_mdd1 = (round(float(amdd1), 2) if np.isfinite(amdd1) else None)
+        r.actual_vol = (round(float(avol), 2) if np.isfinite(avol) else None)
         r.evaluated = True
         n += 1
     if n:

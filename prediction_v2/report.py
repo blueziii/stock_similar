@@ -1,0 +1,249 @@
+# -*- coding: utf-8 -*-
+"""把一条预测快照整理成「页面能直接渲染的报告」。
+
+报告结构按用户给的设计：预期收益 / 上涨概率 / 独立案例数 / 收益区间 / 回撤 / 预测依据 /
+历史相似走势。数字一律走**校准后**口径（`data/calibration_v2.json`），并在报告里标出
+哪些项有样本外证据、哪些项只是描述。
+
+注意：这里不会把"没有证据的东西"包装成有证据——
+点预测在 V2.0/V2.1 已被证明没有方向能力，所以报告里点预测后面永远跟一句
+「历史上这个档位的最优收缩系数是 k，收缩后 MAE 与"猜 0"持平」这类说明。
+"""
+import os
+import sys
+import json
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, "web"))
+
+from prediction_v2.analog import find_analogs  # noqa: E402
+from prediction_v2.predict import predict  # noqa: E402
+from prediction_v2 import MODEL_VERSION  # noqa: E402
+
+CAL_PATH = os.path.join(ROOT, "data", "calibration_v2.json")
+PRED_DIR = os.path.join(ROOT, "data", "predictions")
+_SNAP = {}
+
+
+def _snapshot(period, W):
+    """读该 (周期, 档位) 的历史快照，用于「同环境历史误差」「最近样本外窗口表现」。"""
+    key = (period, W)
+    if key in _SNAP:
+        return _SNAP[key]
+    from prediction_v2.schema import read_jsonl
+    fp = os.path.join(PRED_DIR, "pred_%s_%s_%s.jsonl" % (period, W, MODEL_VERSION))
+    recs = [r for r in read_jsonl(fp) if r.actual_return is not None] if os.path.exists(fp) else []
+    _SNAP[key] = recs
+    return recs
+
+
+def _trust_stats(recs, k, vz_now):
+    """可信度的六个量：独立案例数、有效时间跨度、案例分歧、波动位置、同环境历史误差、最近窗口表现。"""
+    out = {}
+    if not recs:
+        return out
+    acts = np.array([r.actual_return for r in recs], dtype=float)
+    preds = np.array([r.predicted_return for r in recs], dtype=float)
+    zs = np.array([float((r.vol_state or {}).get("z") or 0.0) for r in recs])
+    err = np.abs(k * preds - acts)
+    ok = np.isfinite(err)
+    out["mae_all"] = float(np.mean(err[ok])) if ok.any() else None
+    # 同波动状态（±0.5）的历史误差
+    sel = ok & (np.abs(zs - vz_now) <= 0.5)
+    out["mae_same_vol"] = float(np.mean(err[sel])) if sel.sum() >= 30 else None
+    out["n_same_vol"] = int(sel.sum())
+    # 最近两个时点的误差
+    dates = sorted({r.as_of for r in recs})[-2:]
+    sel2 = ok & np.isin([r.as_of for r in recs], dates)
+    out["mae_recent"] = float(np.mean(err[sel2])) if sel2.sum() >= 20 else None
+    out["recent_dates"] = dates
+    return out
+
+
+def load_cal(period, W):
+    try:
+        with open(CAL_PATH, encoding="utf-8") as f:
+            allc = json.load(f)
+    except Exception:
+        return None, {}
+    key = "%s_%s_%s" % (period, W, MODEL_VERSION)
+    cal = allc.get(key)
+    if not cal:
+        return None, allc
+    return cal, allc
+
+
+def _group_f(cal, z):
+    """按个股波动状态挑区间宽度系数。"""
+    f_grp = cal.get("f_by_vol") or []
+    edges = cal.get("vol_edges") or []
+    if not f_grp:
+        return cal.get("f", 1.0)
+    g = 0
+    for e in edges:
+        if z >= e:
+            g += 1
+    return f_grp[min(g, len(f_grp) - 1)]
+
+
+def _cases(p2, code, as_of, W, n=6, L=None):
+    """最相似的 n 段：归一化收盘路径（比对段 + 之后 W 期）。"""
+    from engine import TMPL_LEN
+    d = p2.d
+    L = int(L or TMPL_LEN.get(d.period, 52))
+    try:
+        _, cands = find_analogs(p2.E, d.period, code, as_of, top=max(40, n * 8), tmpl_len=L)
+    except Exception:
+        return []
+    out, spans = [], []
+    for c in cands:
+        si, ci = int(c["si"]), int(c["ci"])
+        st = si - L + 1
+        if st < 0:
+            continue
+        # 展示去重：模板区间与已选片段重叠超过 90% 就跳过（同一波行情只留一段）
+        if any(min(si, s0 + L - 1) - max(st, s0) > int(L * 0.9) for s0 in spans):
+            continue
+        seg = d.Lg[st:si + W + 1, ci].astype(np.float64)
+        if len(seg) != L + W or not np.isfinite(seg).all():
+            continue
+        spans.append(st)
+        base = float(np.exp(seg[L - 1]))
+        out.append({"code": d.codes[ci], "name": d.names[ci],
+                    "start": d.dates[st], "end": d.dates[si],
+                    "ret": round(float(np.expm1(seg[-1] - seg[L - 1]) * 100), 1),
+                    "path": [round(float(v), 4) for v in (np.exp(seg) / base - 1.0)]})
+        if len(out) >= n:
+            break
+    return out
+
+
+def build_report(p2, code, as_of=None, W=None, top=30, cal_override=None, tmpl_len=None):
+    from engine import MAIN_H, TMPL_LEN, UNIT
+    d = p2.d
+    W = int(W or MAIN_H[d.period])
+    rec = predict(p2, code, as_of=as_of, W=W, top=top, tmpl_len=tmpl_len)
+    L = int(tmpl_len or TMPL_LEN.get(d.period, 52))
+    j = int(d.idx[code])
+
+    cal, _ = load_cal(d.period, W)
+    cal = cal_override or cal
+    z = float((rec.vol_state or {}).get("z") or 0.0)
+    k = float(cal.get("k", 1.0)) if cal else 1.0
+    lam = float(cal.get("lam", 1.0)) if cal else 1.0
+    f = _group_f(cal, z) if cal else 1.0
+    g = float((cal or {}).get("mdd", {}).get("g", 1.0))
+
+    p = rec.predicted_return
+    cen = k * p
+    p10 = cen + f * (rec.quantiles.get("p10", cen) - p)
+    p90 = cen + f * (rec.quantiles.get("p90", cen) - p)
+    up = 0.5 + lam * (rec.up_probability - 0.5)
+    m50 = rec.mdd_quantiles.get("p50")
+    m10 = rec.mdd_quantiles.get("p10")
+    m90 = rec.mdd_quantiles.get("p90")
+    mdd_lo = mdd_hi = None
+    if m50 is not None:
+        mdd_lo = m50 + g * (m10 - m50)
+        mdd_hi = m50 + g * (m90 - m50)
+    m1 = rec.mdd1_quantiles or {}
+    vq = rec.vol_quantiles or {}
+    br = rec.base_risk or {}
+
+    # 概率是否值得展示：只有样本外 BSS 为正、且 bootstrap 置信区间下界 > 0 才算通过
+    prob_ok, bss = False, None
+    if cal and cal.get("hold"):
+        bss = (cal["hold"].get("bss") or {})
+        prob_ok = bool(bss and bss.get("bss_lo", -1) > 0)
+    base_up = None
+    if cal and cal.get("hold"):
+        base_up = cal["hold"].get("up_actual")
+
+    snap = _snapshot(d.period, W)
+    trust = _trust_stats(snap, k, z)
+    trust["vol_z"] = round(z, 2)
+    trust["effN"] = rec.eff_n
+    ends = [e for e in (rec.analog_ends or []) if e]
+    if ends:
+        trust["span"] = [min(ends), max(ends)]
+    if rec.analog_returns:
+        ar = np.asarray(rec.analog_returns, dtype=float)
+        trust["disp_iqr"] = float(np.percentile(ar, 75) - np.percentile(ar, 25))
+        trust["disp_min"] = float(ar.min())
+        trust["disp_max"] = float(ar.max())
+
+    # ---- 预测依据（能算的都算，不能算的如实说）----
+    st = rec.market_state or {}
+    ist = rec.industry_state or {}
+    basis = []
+    basis.append({"name": "历史相似形态",
+                  "value": "%d 段 / 独立情形 %d 个" % (rec.n_used, rec.eff_n),
+                  "note": "严格口径下候选片段的后续收益全部早于预测时点",
+                  "grade": "中" if rec.eff_n >= 8 else ("低" if rec.eff_n > 0 else "无")})
+    mom = st.get("mom")
+    basis.append({"name": "大盘环境",
+                  "value": ("20 期动量 %+.1f%%" % (mom * 100)) if mom is not None else "无数据",
+                  "note": "只作背景参考：市场段在样本外对 MAE 无改善",
+                  "grade": "参考"})
+    sz = ist.get("strength_z")
+    basis.append({"name": "行业相对强度",
+                  "value": ("%s 强弱分位 %+.2f" % (rec.industry or "—", sz)) if sz is not None else "—",
+                  "note": "横截面 IC≈0，未纳入预测",
+                  "grade": "参考"})
+    basis.append({"name": "多周期一致性",
+                  "value": "未纳入",
+                  "note": "V2.1 严格口径复验后归零（同向/背离两组都 46~57%），不参与",
+                  "grade": "无"})
+    basis.append({"name": "概率（本档位）",
+                  "value": ("通过（BSS %+.3f，下界 %+.3f）" % (bss["bss"], bss["bss_lo"]))
+                           if prob_ok else "未通过，按基础概率展示",
+                  "note": "判定标准：样本外 Brier Skill > 0 且按时点区块 bootstrap 的 95% 下界 > 0"
+                          if not prob_ok else "样本外稳定优于「直接给基础概率」",
+                  "grade": "可用" if prob_ok else "降级"})
+
+    return {
+        "model": MODEL_VERSION,
+        "period": d.period, "unit": UNIT[d.period],
+        "symbol": code, "name": d.names[j], "industry": rec.industry,
+        "as_of": rec.as_of, "horizon": W,
+        "price": round(float(np.exp(d.Lg[int(rec.as_of_index), j])), 2),
+        # A：历史相似案例
+        "cases": _cases(p2, code, int(rec.as_of_index), W, L=L),
+        # B：风险（波动 + 两种回撤），本系统的新重点
+        "risk": {
+            "vol": {"analog": vq.get("p50"), "analog_p90": vq.get("p90"),
+                    "own": br.get("own_vol"), "ewma": br.get("ewma_vol"),
+                    "note": "样本外 analog 的误差比 own / ewma 都大，波动预测请用 ewma"},
+            "mdd1": {"analog": m1.get("p50"), "p10": m1.get("p10"), "p90": m1.get("p90"),
+                     "own": br.get("own_mdd1"),
+                     "note": "起点→期内最低点；与 own 基准基本打平（互有胜负）"},
+            "mdd2": {"analog": m50, "lo": mdd_lo, "hi": mdd_hi, "own": br.get("own_mdd2"),
+                     "note": "峰谷回撤（期内最高→其后最低）；与 own 基准基本打平"},
+        },
+        # C：收益概率（只在通过样本外检验时展示校准值）
+        "prob": {"ok": prob_ok, "calibrated": round(up, 3),
+                 "base_rate": None if base_up is None else round(float(base_up), 3),
+                 "show": round(up, 3) if prob_ok else (None if base_up is None else round(float(base_up), 3)),
+                 "bss": bss},
+        # 收益区间（不提供点预测作为目标价）
+        "range": {"point": round(cen, 1), "p10": round(p10, 1), "p90": round(p90, 1),
+                  "es5": rec.downside_risk, "k": k, "f": round(f, 2)},
+        "parts": {"market": rec.pred_market, "industry": rec.pred_industry,
+                  "stock": rec.pred_stock, "beta": rec.beta, "gamma": rec.gamma,
+                  "industry_source": rec.industry_source},
+        "trust": trust,
+        "basis": basis,
+        "raw": {"point": p, "p10": rec.quantiles.get("p10"), "p90": rec.quantiles.get("p90"),
+                "up": rec.up_probability, "n": rec.n_used, "effN": rec.eff_n,
+                "mdd_p50": m50, "mdd_p10": m10, "mdd_p90": m90, "es5": rec.downside_risk},
+        "cal": {"k": k, "f": round(f, 2), "lam": lam, "g": g, "applied": bool(cal)},
+        "notes": [
+            "收益点预测不提供：它在这个档位收缩后与「永远猜 0」持平，当目标价用会误导。",
+            "有样本外价值的是区间与回撤幅度；但注意回撤/波动相对「个股自身历史」基准只是打平。",
+            "概率只在通过 Brier Skill + 区块 bootstrap 检验的档位展示校准值，其余给基础概率。",
+        ],
+    }
