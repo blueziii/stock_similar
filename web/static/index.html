@@ -86,6 +86,9 @@ tbody tr:hover{background:#fdf7f6}
   <p>日 / 周 / 月三周期 · 全 A 股 2019—2026 · 等比前复权 · 数据截至 <span id="last">—</span>
      <button id="updbtn" class="ghost">更新数据</button>
      <span id="updtip" class="updtip"></span></p>
+  <p class="updtip">这是一个<b>案例浏览器</b>：展示历史上相似片段之后的真实走势与分布。
+     严格样本外检验（候选片段的后续收益全部早于预测时点）下，<b>点预测与方向都没有超出抛硬币的准确度</b>，
+     请把它当研究参考，不要当买卖信号。</p>
 </header>
 
 <div class="app">
@@ -362,14 +365,13 @@ function render(d) {
   const st = d.stats;
   const laterNote = (t.later && t.gap < d.horizon)
     ? `（灰线只画了该股之后的 ${t.gap} ${u}，再往后它已无交易数据）` : '';
-  // 信号强度：多尺度是否同向 + 预测幅度是否超过该档位的历史平均误差
-  // 实测（150 模板 × 2 个种子）：强信号方向命中 85~89%，尺度背离时只有 40~44%
+  // 信号标签只描述「多尺度是否同向」，不声称方向准确率。
+  // V2.0 严格口径实测（scripts/cond_lab.py）：同向/背离两组的命中率都在 46~57%，与抛硬币无异。
   const S = d.signal || {};
   const sigMap = {
-    strong: ['sig-strong', `信号强 · 方向历史命中约 87%（多尺度同向，且幅度超过 ${S.thr}%）`],
-    mid: ['sig-mid', `信号中等 · 方向历史命中约 73%（同向但幅度不大）`],
-    weak: ['sig-weak', `信号弱 · 多尺度背离，方向命中仅约 42%，别看方向、只看区间`],
-    unknown: ['sig-mid', '信号强度未知（多尺度样本不足）'],
+    strong: ['sig-strong', `尺度同向 · 三个长度的类比结论一致`],
+    weak: ['sig-weak', `尺度背离 · 三个长度的类比结论互相矛盾，方向尤其不该看`],
+    unknown: ['sig-mid', '尺度样本不足（无法判断三个长度是否同向）'],
   };
   const [sigCls, sigTxt] = sigMap[S.level] || sigMap.unknown;
   $('#result').innerHTML = `
@@ -377,11 +379,11 @@ function render(d) {
       （之后停牌或退市），所以灰色虚线只画到那里。</div>` : ''}
     <div class="sec-title" style="margin-top:0">① 未来走势推演（价格）
       <span class="sig ${sigCls}">${sigTxt}</span>
-      <span>左：你选的 ${t.L} ${u}真实K线　右：紫线=预测走势（相似片段的平均价格路径），阴影=相似片段的分布${laterNote}</span></div>
+      <span>左：你选的 ${t.L} ${u}真实K线　右：紫线=相似片段的平均后续路径，阴影=相似片段的结局分布${laterNote}</span></div>
     <div id="chart1"></div>
     <div class="legend">
       <span><i style="background:#c0392b"></i>阳线</span><span><i style="background:#1e8449"></i>阴线</span>
-      <span><i style="background:#8e44ad"></i>预测路径（相似片段平均价格走势）</span>
+      <span><i style="background:#8e44ad"></i>相似片段的平均后续路径</span>
       <span><i style="background:#c0392b"></i>相似片段 25~75 分位</span>
       <span><i style="background:#f0c9c4"></i>相似片段 10~90 分位</span>
       ${(t.later && (t.real||[]).some(b=>b))?'<span><i style="background:#555"></i>该股真实后续</span>':''}

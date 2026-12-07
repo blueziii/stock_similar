@@ -41,11 +41,13 @@ MAIN_H = {"d": 60, "w": 26, "m": 3}
 #   日线 120 天 0.600 / 周线 52 周 0.582 / 月线 24 月 0.567
 # 页面上默认就自动取最近这么长一段做比对，不用手动拖
 TMPL_LEN = {"d": 120, "w": 52, "m": 24}
-# 各档位实测平均绝对误差（scripts/validate.py），用来判断「预测幅度有没有超过噪音水平」。
-# 预测幅度超过这个数，才算信号强于噪音；配合多尺度同向，就是 historically 最准的那一档。
-MAE_REF = {"d": {5: 4.2, 20: 8.2, 60: 14.2, 120: 20.8},
-           "w": {4: 7.1, 13: 13.5, 26: 18.5, 52: 28.7},
-           "m": {1: 8.8, 3: 14.4, 6: 22.1, 12: 41.6}}
+# 各档位实测平均绝对误差（scripts/validate_oos.py，**严格口径** as_of=i1，
+# 2026-12-07 重测：周线 300 / 日线 200 / 月线 150 个模板）。
+# 用来判断「预测幅度有没有超过噪音水平」。注意严格口径下这些 MAE 已经接近甚至超过
+# 「永远猜 0」的基线（周线 26 周 24.7 vs 23.1），所以幅度大小本身不代表方向可信。
+MAE_REF = {"d": {5: 5.6, 20: 9.5, 60: 16.6, 120: 26.7},
+           "w": {4: 10.4, 13: 17.9, 26: 24.7, 52: 32.9},
+           "m": {1: 8.6, 3: 19.1, 6: 28.6, 12: 52.0}}   # m12 样本不足，按 m6 比例外推
 
 
 def price_gate(thr):
@@ -141,19 +143,51 @@ class DataSet:
                             round(float(l), 2), round(float(c), 2)])
         return out
 
-    def mkt_sim(self, i_now, idx_arr):
+    def mkt_norm(self, i_cut=None):
+        """市场状态的标准化参数（均值/标准差），只用 i_cut 及之前的数据估计。
+
+        V2.0 修的一个泄漏点：原来直接用全样本的 mean/std，等于把「未来的分布」
+        拿回来标准化历史时点，严格回测时属于未来信息。线上（预测最新一根）时
+        i_cut 就是最后一期，与全样本口径等价，所以线上结果不变。
+        """
+        if self.mkt is None:
+            return None
+        if i_cut is None or i_cut >= self.T - 1:
+            return self.mkt_mean, self.mkt_std
+        c = getattr(self, "_mn", None)
+        if c is None:
+            c = self._mn = {}
+        key = int(i_cut)
+        if key in c:
+            return c[key]
+        sub = self.mkt[:key + 1]
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            with np.errstate(invalid="ignore"):
+                mu = np.nanmean(sub, axis=0)
+                sd = np.nanstd(sub, axis=0) + 1e-9
+        # 早期还没攒够历史（全 NaN 列）时给中性参数，让 sim 自然变 NaN、通道直接跳过
+        mu = np.where(np.isfinite(mu), mu, 0.0)
+        sd = np.where(np.isfinite(sd) & (sd > 1e-12), sd, 1.0)
+        c[key] = (mu, sd)
+        return c[key]
+
+    def mkt_sim(self, i_now, idx_arr, i_cut=None):
         """候选片段结束时点的市场环境 vs 当前市场环境的相似度（0~1）。
 
         只用 mom/up/amt/above 四维，丢掉 disp（当期横截面收益标准差）。
         scripts/mkt_lab.py 逐维消融 + 换种子复验：disp 在两个种子上都是拖累
         （去掉它 MAE 19.76→19.54 / 20.57→20.34）。其他维度的组合在两个种子上
         最优不一致，属于拟合噪声，所以只做这一个最小改动。
+
+        i_cut：标准化参数的时间边界（缺省用 i_now，即「当时能看到的历史」）。
         """
         if self.mkt is None:
             return np.full(len(idx_arr), np.nan, dtype=np.float32)
         D = MKT_DIMS
-        a = (self.mkt[i_now][D] - self.mkt_mean[D]) / self.mkt_std[D]
-        B = (self.mkt[np.asarray(idx_arr)][:, D] - self.mkt_mean[D]) / self.mkt_std[D]
+        mu, sg = self.mkt_norm(i_cut if i_cut is not None else i_now)
+        a = (self.mkt[i_now][D] - mu[D]) / sg[D]
+        B = (self.mkt[np.asarray(idx_arr)][:, D] - mu[D]) / sg[D]
         d2 = np.nansum((B - a) ** 2, axis=1)
         sim = np.exp(-np.sqrt(d2) / 2.0)
         bad = ~np.isfinite(B).all(axis=1) | ~np.isfinite(a).all()
@@ -242,7 +276,16 @@ class Engine:
         return self.cur
 
     # ---------- 主分析 ----------
-    def analog(self, period, code, i0, i1, thr=0.85, w=None, top_draw=200, multi=True):
+    def analog(self, period, code, i0, i1, thr=0.85, w=None, top_draw=200, multi=True,
+               as_of=None):
+        """相似片段 + 后续收益统计。
+
+        as_of：预测时点（时间边界的最终期）。None = 数据最后一期（线上实时预测）。
+        给了 as_of 后，**所有候选片段的未来收益必须完整发生在 as_of 之前**
+        （候选结束点 si + 最大档位 <= as_of），市场状态标准化也只用 as_of 之前的数据。
+        这是 V2.0 修的 P0 泄漏：原来 keep 只按数据集总长截断，历史回测时会用到
+        预测时点之后的走势（scripts/validate_oos.py 量化了它带来的虚高）。
+        """
         w = w or DEFAULT_W
         d = self.get(period)
         if code not in d.idx:
@@ -256,15 +299,20 @@ class Engine:
         L = i1 - i0 + 1
         if L < 3:
             raise ValueError("模板太短")
+        # 时间边界：候选片段只能看到 as_of 及之前
+        t_cut = d.T - 1 if as_of is None else min(int(as_of), d.T - 1)
+        if t_cut < i1:
+            t_cut = i1
+        n_avail = t_cut + 1
         # 统计用的预测周期：固定档位，不跟着模板长度变（HZ_STD）。
         # 主结论档位取排序相关最高的那个（MAIN_H：日线 60 天 / 周线 26 周 / 月线 3 月）。
-        avail = d.T - L - 60
+        avail = n_avail - L - 60
         ws = [h for h in HZ_STD[period] if h <= max(1, avail)]
         if not ws:
             ws = [max(1, min(HZ_STD[period][0], max(1, avail)))]
         main_w = MAIN_H[period] if MAIN_H[period] in ws else ws[-1]
         # 推演图长度 = 模板长度（1 倍），受可用历史限制
-        dz = max(10, int(min(L, d.T - L - 50)))
+        dz = max(10, int(min(L, n_avail - L - 50)))
         t = d.Lg[i0:i1 + 1, j0].astype(np.float64)
         if not np.isfinite(t).all():
             raise ValueError("所选区间含停牌或数据缺失，换一段试试")
@@ -275,7 +323,10 @@ class Engine:
 
         sd, valid = d.sd(L)
         n_all = sd.shape[0]
-        keep = min(n_all - max(ws), KEEP_MAX.get(period, n_all))
+        maxw = int(max(ws))
+        # 候选窗口的结束点 si = b + L - 1，要求 si + maxw <= t_cut（后续收益完整落在 as_of 之前）；
+        # b 从 0 开始，所以可用窗口数 = t_cut - maxw - L + 2。
+        keep = min(t_cut - maxw - L + 2, KEEP_MAX.get(period, n_all))
         if keep <= 5:
             raise ValueError("历史数据不足以观察后续走势")
         Win = sliding_window_view(d.x, L, axis=0)
@@ -326,7 +377,7 @@ class Engine:
                 parts[ch] = d.ch_corr(chi, ci, si, L, zt)
                 used_ch.append(ch)
         if (not NO_MKT) and d.mkt is not None and w.get("mkt", 0.0) > 0:
-            ms = d.mkt_sim(i1, si)
+            ms = d.mkt_sim(i1, si, i_cut=t_cut)
             if np.isfinite(ms).any():
                 parts["mkt"] = ms
                 used_ch.append("mkt")
@@ -388,7 +439,7 @@ class Engine:
 
         fwd = np.full((len(ci), len(ws)), np.nan)
         for k, W in enumerate(ws):
-            ok = si + W < d.T
+            ok = si + W <= t_cut
             lp = d.Lg[si[ok] + W, ci[ok]].astype(np.float64) - \
                  d.Lg[si[ok], ci[ok]].astype(np.float64)
             fwd[ok, k] = np.expm1(lp)
@@ -544,7 +595,8 @@ class Engine:
                 if i0b < 0:
                     return None
                 try:
-                    return (L2, self.quick_median(period, code, i0b, i1, thr, w))
+                    return (L2, self.quick_median(period, code, i0b, i1, thr, w,
+                                                  as_of=t_cut))
                 except Exception:
                     return None
 
@@ -562,18 +614,21 @@ class Engine:
 
         px = float(np.exp(d.Lg[i1, j0]))
         QP = {k: [round(px * float(np.exp(v)), 2) for v in arr] for k, arr in Q.items()}
-        # ---- 信号强度：多尺度是否同向 + 预测幅度是否超过该档位的平均误误差 ----
-        # 实测（scripts/cond_lab.py，150 模板）：同向且幅度大于 MAE 的那组方向命中 89%、
-        # 相关 0.82；尺度背离的那组命中只有 40%（比抛硬币还差）。
+        # ---- 信号强度：只描述「多尺度是否同向」，**不再声称方向命中率** ----
+        # 旧口径（含泄漏）下「同向 85~89%、背离 40~44%」是假的：
+        # 严格口径 + 修好 quick_median 的时间边界之后（scripts/cond_lab.py）：
+        #   周线 seed1234 同向 55.0% / 背离 50.0%；seed777 49.5% / 46.1%；
+        #   日线 seed777 46.5% / 57.1% —— 全是抛硬币。
+        # 「幅度 > MAE」这个条件也不再增加信息（周线 26 周最优收缩系数 k≈0）。
         sig = {"level": "unknown", "amp": 0.0, "thr": 0.0}
         st_main = next((s_ for s_ in stats if s_["W"] == main_w), None)
         if st_main is not None:
             amp = abs(float(st_main.get("fmed", st_main["median"])))
             thr = float(MAE_REF.get(period, {}).get(int(main_w), 15.0)) * 1.2
             if cons in ("bull", "bear"):
-                lvl = "strong" if amp > thr else "mid"
+                lvl = "strong"      # 三个尺度同向（只是输入一致性，不是准确度承诺）
             elif cons == "split":
-                lvl = "weak"
+                lvl = "weak"        # 三个尺度互相矛盾
             else:
                 lvl = "unknown"
             sig = {"level": lvl, "amp": round(amp, 1), "thr": round(thr, 1)}
@@ -627,11 +682,11 @@ class Engine:
                         ("split" if cons == "split" else "unknown")),
         }
 
-    def quick_median(self, period, code, i0, i1, thr=0.85, w=None):
+    def quick_median(self, period, code, i0, i1, thr=0.85, w=None, as_of=None):
         """轻量版：只算"之后中位涨幅"，用于多尺度一致性判断，不构造展示数据。
 
         必须与 analog 走同一套筛选口径（价格入池门槛 + 六维加权 + TOP_N），
-        否则"换了尺度结论是否变化"就无从比较。
+        否则"换了尺度结论是否变化"就无从比较。as_of 与 analog 同义（时间边界）。
         """
         w = w or DEFAULT_W
         d = self.get(period)
@@ -641,8 +696,12 @@ class Engine:
         L = i1 - i0 + 1
         if L < 8:
             return None
+        t_cut = d.T - 1 if as_of is None else min(int(as_of), d.T - 1)
+        if t_cut < i1:
+            t_cut = i1
+        n_avail = t_cut + 1
         # 与主结论同档位，才谈得上"换个尺度看方向变不变"
-        hz = max(1, min(MAIN_H[period], d.T - L - 10))
+        hz = max(1, min(MAIN_H[period], n_avail - L - 10))
         t = d.Lg[i0:i1 + 1, j0].astype(np.float64)
         if not np.isfinite(t).all():
             return None
@@ -651,7 +710,7 @@ class Engine:
             return None
         z = ((t - t.mean()) / sdv).astype(np.float32)
         sd, valid = d.sd(L)
-        keep = min(sd.shape[0] - hz, KEEP_MAX.get(period, sd.shape[0]))
+        keep = min(t_cut - hz - L + 2, KEEP_MAX.get(period, sd.shape[0]))
         if keep <= 10:
             return None
         Win = sliding_window_view(d.x, L, axis=0)
@@ -692,7 +751,7 @@ class Engine:
                 parts[ch] = d.ch_corr(chi, ci, si, L, zt)
                 used.append(ch)
         if (not NO_MKT) and d.mkt is not None and w.get("mkt", 0.0) > 0:
-            ms = d.mkt_sim(i1, si)
+            ms = d.mkt_sim(i1, si, i_cut=t_cut)
             if np.isfinite(ms).any():
                 parts["mkt"] = ms
                 used.append("mkt")
@@ -707,7 +766,7 @@ class Engine:
         ci2, si2, sc2 = ci, si, score
         sel = np.array(list(np.argsort(-sc2))[:TOP_N])
         e = si2[sel]; j = ci2[sel]
-        ok = e + hz < d.T
+        ok = e + hz <= t_cut
         if ok.sum() < 10:
             return None
         fwd = np.expm1(d.Lg[e[ok] + hz, j[ok]] - d.Lg[e[ok], j[ok]])

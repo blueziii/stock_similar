@@ -94,11 +94,13 @@ def update_status():
 MTF_CAL = {("d", "w"): 13, ("d", "m"): 3,
            ("w", "d"): 120, ("w", "m"): 6,
            ("m", "d"): 60, ("m", "w"): 13}
-# 各档位实测排序相关（scripts/validate.py，top30 + 门槛 0.70 那一版），当融合权重
-# 日线/月线的档位尚未在 0.70 门槛下重测，沿用 0.60 那一版的数（差异在噪声内）
-MTF_IC = {("d", 60): 0.683, ("d", 120): 0.618,
-          ("w", 13): 0.487, ("w", 26): 0.567,
-          ("m", 3): 0.616, ("m", 6): 0.628}
+# 各档位在严格样本外口径下的排序相关（scripts/validate_oos.py，2026-12-07）。
+# 严格口径下这些相关全部约等于 0（周线 -0.01~0.14，日线 -0.08~0.19，月线更小），
+# 已经不能当权重用了 —— 所以多周期融合改成等权，只是把三个周期的区间取平均，
+# 不再宣称「按历史准确度加权」。
+MTF_IC = {("d", 60): 1.0, ("d", 120): 1.0,
+          ("w", 13): 1.0, ("w", 26): 1.0,
+          ("m", 3): 1.0, ("m", 6): 1.0}
 _DK = {}
 
 
@@ -195,7 +197,9 @@ def np_ok(v):
 
 @lru_cache(maxsize=512)
 def _calc(period, code, i0, i1, thr, wmode):
-    return E.analog(period, code, i0, i1, thr, w=PRESETS.get(wmode, DEFAULT_W))
+    # as_of=i1：候选片段的后续收益必须完整发生在 i1 之前（V2.0 修的时间边界）。
+    # 预测最新一根时 i1 就是最后一期，与旧口径完全等价；只有拖历史区间时才不同。
+    return E.analog(period, code, i0, i1, thr, w=PRESETS.get(wmode, DEFAULT_W), as_of=i1)
 
 
 @app.get("/api/multi")

@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
 """条件化精度：哪一类预测特别准？
 
+⚠️ V2.0：默认走严格口径（候选片段后续收益必须完整发生在 i1 之前）。旧口径的数字
+（方向命中 87%/73%/42% 那套）是含泄漏的，不能再用。
+
 平均 MAE 是 18~19pt，但如果某些条件下只有 10pt，那就该"只在那些条件下给信号"。
 候选质量信号（全部是预测时就能算出来的，不含未来信息）：
   effN        独立情形数（去掉同一波行情后剩几个）
@@ -9,14 +12,14 @@
   |pred|      预测幅度本身（预测得越极端，是否越准？）
   n           参与统计的片段数
 
-用法：python scripts/cond_lab.py [模板数]
+用法：python scripts/cond_lab.py [模板数] [周期] [模板长度]
 """
 import os, sys, time
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "web"))
-from engine import Engine, PRESETS, MAIN_H
+from engine import Engine, PRESETS, HZ_STD, MAIN_H, TMPL_LEN
 
 
 def rankdata(x):
@@ -53,11 +56,13 @@ def show(name, rs, key):
           f"命中 {np.mean((p>0)==(a>0))*100:5.1f}%  相关 {sp(p,a):+.3f}")
 
 
-def run(N=150, period="w", L=52, seed=1234):
+def run(N=150, period="w", L=None, seed=1234, strict=True):
+    L = L or TMPL_LEN[period]
     E = Engine(period)
     d = E.get(period)
     w = PRESETS["heavy"]
     W = MAIN_H[period]
+    maxw = max(HZ_STD[period])
     codes = [c for c in d.codes if not c.startswith("bj")]
     rng = np.random.default_rng(seed)
     rng.shuffle(codes)
@@ -69,14 +74,16 @@ def run(N=150, period="w", L=52, seed=1234):
             break
         j0 = d.idx[code]
         ok = np.where(np.isfinite(d.Lg[:, j0]))[0]
-        if len(ok) < L + 130:
+        if len(ok) < L + 2 * maxw + 30:
             continue
-        lo, hi = int(ok[0]) + L, int(ok[-1]) - 130
-        if hi <= lo:
+        lo = int(max(ok[0] + L - 1, L + maxw + 29))
+        hi = int(min(ok[-1], d.T - 1)) - maxw
+        if hi - lo < 10:
             continue
         i1 = int(rng.integers(lo, hi))
         try:
-            r = E.analog(period, code, i1 - L + 1, i1, 0.85, w=w, multi=True)
+            r = E.analog(period, code, i1 - L + 1, i1, 0.85, w=w, multi=True,
+                         as_of=(i1 if strict else None))
         except Exception:
             continue
         s = next((x for x in r["stats"] if x["W"] == W), None)
@@ -93,7 +100,8 @@ def run(N=150, period="w", L=52, seed=1234):
         if done % 50 == 0:
             print(f"  {done}/{N} {time.time()-t0:.0f}s", flush=True)
 
-    print(f"\n=== {len(R)} 个模板（{period}，模板 {L} 期，主档位 {W}）===")
+    print(f"\n=== {len(R)} 个模板（{period}，模板 {L} 期，主档位 {W}，"
+          f"{'严格口径' if strict else '旧口径（含泄漏）'}）===")
     allp = np.array([r["pred"] for r in R]); alla = np.array([r["act"] for r in R])
     print(f"  全体           n={len(R):>3}  MAE {np.mean(np.abs(allp-alla)):5.1f}pt  "
           f"命中 {np.mean((allp>0)==(alla>0))*100:5.1f}%  相关 {sp(allp,alla):+.3f}")
@@ -133,4 +141,8 @@ def run(N=150, period="w", L=52, seed=1234):
 
 if __name__ == "__main__":
     a = sys.argv[1:]
-    run(int(a[0]) if a else 150)
+    run(int(a[0]) if a else 150,
+        a[1] if len(a) > 1 else "w",
+        int(a[2]) if len(a) > 2 else None,
+        int(a[3]) if len(a) > 3 else 1234,
+        strict=not (len(a) > 4 and a[4].lower() in ("leaky", "old", "0")))
