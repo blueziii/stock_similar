@@ -50,21 +50,33 @@ svg{display:block;width:100%;height:auto}
 .sec-title span{font-size:12.5px;color:var(--gray);font-weight:400}
 .sec-title select{font:inherit;font-size:12.5px;font-weight:400;padding:3px 8px;
  border:1px solid #cfd6e0;border-radius:6px;background:#fff;color:#33415c;cursor:pointer}
-/* ---- V2 报告（沿用页面既有排版、配色与字号） ---- */
-.v2kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:10px 0 2px}
-.v2kpi{border:1px solid var(--line);border-radius:9px;padding:9px 12px}
-.v2kpi .v{font-size:19px;font-weight:700;letter-spacing:-.3px;font-variant-numeric:tabular-nums}
-.v2kpi .l{color:var(--gray);font-size:12.5px;margin-top:1px}
-.v2kpi .s{color:var(--gray);font-size:11.5px;margin-top:3px;line-height:1.45}
-.v2tab{width:100%;border-collapse:collapse;font-size:13.5px}
+/* ---- 报告布局（图 + 风险栏 + 案例 + 细节） ---- */
+.rep-head{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin:0 0 10px}
+.rep-head b{font-size:18px}
+.rep-head .code{font-size:13px;color:var(--gray);font-family:ui-monospace,monospace}
+.rep-head .meta{font-size:13px;color:var(--gray)}
+.rep-head .w{margin-left:auto;font-size:13px;color:var(--gray)}
+.rep-head .w select{font:inherit;font-size:13px;padding:3px 8px;border:1px solid #cfd6e0;
+ border-radius:6px;background:#fff;color:#33415c;cursor:pointer}
+.rep-grid{display:grid;grid-template-columns:minmax(0,1fr) 292px;gap:18px;align-items:start}
+@media(max-width:1180px){.rep-grid{grid-template-columns:1fr}}
+.rep-sub{font-size:12.5px;color:var(--gray);margin-bottom:6px;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
+.rep-side{display:flex;flex-direction:column;gap:9px}
+.rcard{border:1px solid var(--line);border-radius:10px;padding:9px 12px}
+.rcard .v{font-size:20px;font-weight:700;letter-spacing:-.3px;font-variant-numeric:tabular-nums}
+.rcard .k{font-size:12.5px;color:var(--gray);margin-top:1px}
+.rcard .s{font-size:11.5px;color:var(--gray);margin-top:3px;line-height:1.45}
+.rcard.rnote{background:#fbfcfd;font-size:12px;color:var(--gray);line-height:1.6}
+details.rep-more{margin-top:14px;border:1px solid var(--line);border-radius:10px;padding:9px 13px}
+details.rep-more summary{cursor:pointer;font-size:13.5px;font-weight:600;color:#33415c}
+details.rep-more[open] summary{margin-bottom:6px}
+.v2tab{width:100%;border-collapse:collapse;font-size:13px}
 .v2tab th,.v2tab td{padding:6px 8px;border-bottom:1px solid #f0f0f0;text-align:left;
  font-variant-numeric:tabular-nums}
 .v2tab th{color:var(--gray);font-weight:600;font-size:12px;background:#fafafa}
-.v2tab tbody tr:hover,.v2tab tr:hover{background:#fdf7f6}
-.v2tab .num{text-align:right}
+.v2tab tr:hover{background:#fdf7f6}
 .v2note{color:var(--gray);font-size:12.5px}
-.v2notes{margin:12px 0 0;padding:11px 15px 11px 30px;border:1px solid var(--line);
- border-radius:9px;color:var(--gray);font-size:12.5px}
+.v2notes{margin:10px 0 0;padding-left:20px;color:var(--gray);font-size:12.5px}
 .case-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
 @media(max-width:1100px){.case-grid{grid-template-columns:repeat(2,1fr)}}
 @media(max-width:700px){.case-grid{grid-template-columns:1fr}}
@@ -394,48 +406,61 @@ function render(d) {
     unknown: ['sig-mid', '尺度样本不足（无法判断三个长度是否同向）'],
   };
   const [sigCls, sigTxt] = sigMap[S.level] || sigMap.unknown;
+  // 一个页面 = 一个报告：左边走势与分布，右边风险与统计，下面案例，细节折叠
   $('#result').innerHTML = `
     ${(t.later && t.gap < d.horizon) ? `<div class="tipbox">该股在所选区间之后只剩 <b>${t.gap} ${u}</b> 的交易数据
       （之后停牌或退市），所以灰色虚线只画到那里。</div>` : ''}
-    <div class="sec-title" style="margin-top:0">① 未来走势推演（价格）
-      <span class="sig ${sigCls}">${sigTxt}</span>
-      <span>左：你选的 ${t.L} ${u}真实K线　右：紫线=相似片段的平均后续路径，阴影=相似片段的结局分布${laterNote}</span></div>
-    <div id="chart1"></div>
-    <div class="legend">
-      <span><i style="background:#c0392b"></i>阳线</span><span><i style="background:#1e8449"></i>阴线</span>
-      <span><i style="background:#8e44ad"></i>相似片段的平均后续路径</span>
-      <span><i style="background:#c0392b"></i>相似片段 25~75 分位</span>
-      <span><i style="background:#f0c9c4"></i>相似片段 10~90 分位</span>
-      ${(t.later && (t.real||[]).some(b=>b))?'<span><i style="background:#555"></i>该股真实后续</span>':''}
+    <div class="rep-head">
+      <b>${t.name}</b><span class="code">${t.code.slice(2)}</span>
+      <span class="meta">截至 ${t.end} · 现价 ${t.price}</span>
+      <span class="meta">所选 ${t.L} ${u} · 相似片段 ${d.total} 段 / 独立情形 ${d.effN != null ? d.effN : '?'}</span>
+      <span class="w">看未来 <select id="v2w">${
+        (V2W[PERIOD]||[26]).map(w=>`<option value="${w}"${w===d.mainW?' selected':''}>${w} ${u}</option>`).join('')
+      }</select></span>
     </div>
-    <div class="sec-title">② V2 报告（风险 · 区间 · 可信度）
-      <span>波动与两种回撤会和「个股自身历史」「EWMA」两个基准对照；收益点预测不提供</span>
-      <select id="v2w" style="margin-left:8px">${
-        (V2W[PERIOD]||[26]).map(w=>`<option value="${w}"${w===d.mainW?' selected':''}>看未来 ${w} ${u}</option>`).join('')
-      }</select></div>
-    <div id="v2box"><div class="idle">正在算 V2 报告…</div></div>`;
+    <div class="rep-grid">
+      <div class="rep-main">
+        <div class="rep-sub"><span class="sig ${sigCls}">${sigTxt}</span>
+          左：你选的 ${t.L} ${u}真实K线　右：紫线=相似片段的平均后续路径，阴影=结局分布${laterNote}</div>
+        <div id="chart1"></div>
+        <div class="legend">
+          <span><i style="background:#c0392b"></i>阳线</span><span><i style="background:#1e8449"></i>阴线</span>
+          <span><i style="background:#8e44ad"></i>相似片段的平均后续路径</span>
+          <span><i style="background:#c0392b"></i>相似片段 25~75 分位</span>
+          <span><i style="background:#f0c9c4"></i>相似片段 10~90 分位</span>
+          ${(t.later && (t.real||[]).some(b=>b))?'<span><i style="background:#555"></i>该股真实后续</span>':''}
+        </div>
+      </div>
+      <aside class="rep-side" id="v2side"><div class="idle">正在算风险估计…</div></aside>
+    </div>
+    <div id="v2cases"></div>
+    <details class="rep-more" id="v2more"><summary>预测可信度与依据</summary>
+      <div id="v2detail"><div class="idle">加载中…</div></div></details>`;
   drawMain($('#chart1'), d);
   $('#v2w').onchange = loadV2;
   loadV2();
 }
 
-// ---------- V2 报告（模块 A/B/C + 可信度） ----------
+// ---------- 风险与统计（EWMA + 个股自身历史 + 相似案例展示） ----------
 const V2W = {w: [4, 13, 26, 52], d: [5, 20, 60, 120], m: [1, 3, 6, 12]};
 const v2f = (x, n = 1) => (x == null || isNaN(x)) ? '—' : (x > 0 ? '+' : '') + Number(x).toFixed(n);
 const v2p = (x, n = 1) => (x == null || isNaN(x)) ? '—' : Number(x).toFixed(n);   // 波动/幅度等无符号量
 async function loadV2() {
-  const box = $('#v2box');
-  if (!box || !OV || !CUR) return;
+  const side = $('#v2side'), cs = $('#v2cases'), dt = $('#v2detail');
+  if (!side || !OV || !CUR) return;
   const W = $('#v2w') ? $('#v2w').value : '';
-  box.innerHTML = '<div class="idle">正在算 V2 报告…</div>';
+  side.innerHTML = '<div class="idle">正在算风险估计…</div>';
+  cs.innerHTML = ''; dt.innerHTML = '<div class="idle">加载中…</div>';
   try {
     const i0 = OV.offset + SEL.i0, i1 = OV.offset + SEL.i1;
     const r = await fetch(`/api/v2/report?period=${PERIOD}&code=${CUR.code}&W=${W}&i0=${i0}&i1=${i1}`);
     const j = await r.json();
     if (j.error) throw new Error(j.error);
-    box.innerHTML = v2html(j);
+    side.innerHTML = v2side(j);
+    cs.innerHTML = v2cases(j);
+    dt.innerHTML = v2detail(j);
   } catch (e) {
-    box.innerHTML = `<div class="err">V2 报告失败：${e.message}</div>`;
+    side.innerHTML = `<div class="err">风险估计失败：${e.message}</div>`;
   }
 }
 function v2spark(path, split) {
@@ -451,80 +476,57 @@ function v2spark(path, split) {
     <line x1="0" y1="${Y(0)}" x2="${W}" y2="${Y(0)}" stroke="var(--line)"/>
     <path d="${dd}" fill="none" stroke="var(--blue)" stroke-width="1.4"/></svg>`;
 }
-function v2html(d) {
-  const B = d.base || {}, A = d.analog_risk || {}, rg = d.range, F = d.freq || {}, T = d.trust || {};
-  const sd = x => x > 0 ? 'pos' : (x < 0 ? 'neg' : '');
-  const mod = t => `<div class="sec-title" style="margin-top:18px;font-size:14px">${t}</div>`;
-  const span = F.span ? F.span[0] + ' ~ ' + F.span[1] : (B.own_span ? B.own_span[0] + ' ~ ' + B.own_span[1] : '—');
+function v2side(d) {
+  const B = d.base || {}, A = d.analog_risk || {}, F = d.freq || {}, rg = d.range;
+  const card = (k, v, s, cls) => `<div class="rcard"><div class="v ${cls||''}">${v}</div>
+      <div class="k">${k}</div>${s?`<div class="s">${s}</div>`:''}</div>`;
   return `
-  ${mod('模块 A · 历史相似行情检索（只展示，不当作预测概率）')}
-  <div class="v2kpis">
-    <div class="v2kpi"><div class="v">${T.effN ?? d.raw.effN}</div><div class="l">独立历史案例</div>
-      <div class="s">候选 ${d.raw.n} 段去重叠后</div></div>
-    <div class="v2kpi"><div class="v" style="font-size:14.5px">${T.span ? T.span[0] + ' → ' + T.span[1] : '—'}</div>
-      <div class="l">案例时间跨度</div><div class="s">相似片段最早 / 最晚结束</div></div>
-    <div class="v2kpi"><div class="v"><span class="neg">${v2f(rg.p10)}%</span> ~ <span class="pos">${v2f(rg.p90)}%</span></div>
-      <div class="l">相似案例结局的 10%~90%</div><div class="s">描述性，不是预测区间</div></div>
-    <div class="v2kpi"><div class="v neg">${v2f(rg.es5)}%</div><div class="l">5% 尾部期望（相似案例）</div>
-      <div class="s">极端情形的平均跌幅</div></div>
-  </div>
-  <div class="case-grid" style="margin-top:12px">
-    ${(d.cases || []).map(c => `<div class="case">
-      <div class="ct"><span>${c.name}</span>
-        <span class="cr ${sd(c.ret)}">之后 ${v2f(c.ret)}%</span></div>
-      <div class="cd">${c.start.replace('W', '-W')} ~ ${c.end.replace('W', '-W')}</div>
-      ${v2spark(c.path, c.path.length - d.horizon)}</div>`).join('')}
-  </div>
-
-  ${mod('模块 B · 基础风险估计（正式使用：EWMA 波动 + 个股自身历史分布）')}
-  <div class="v2kpis">
-    <div class="v2kpi"><div class="v">${v2p(B.vol)}%</div><div class="l">EWMA 波动（${d.horizon} ${d.unit}尺度）</div>
-      <div class="s">λ=0.94，RiskMetrics 口径</div></div>
-    <div class="v2kpi"><div class="v neg">${v2f(B.mdd2_p50)}%</div><div class="l">典型峰谷回撤</div>
-      <div class="s">区间 ${v2f(B.mdd2_p10)}% ~ ${v2f(B.mdd2_p90)}%（自身历史 ${B.n_windows || 0} 个窗口）</div></div>
-    <div class="v2kpi"><div class="v neg">${v2f(B.mdd1_p50)}%</div><div class="l">典型起点回撤</div>
-      <div class="s">区间 ${v2f(B.mdd1_p10)}% ~ ${v2f(B.mdd1_p90)}%</div></div>
-    <div class="v2kpi"><div class="v">${v2p(B.vol_p50)}%</div><div class="l">该股历史波动中位</div>
-      <div class="s">区间 ${v2p(B.vol_p10)}% ~ ${v2p(B.vol_p90)}%</div></div>
-  </div>
+    ${card('EWMA 波动（'+d.horizon+d.unit+'尺度）', v2p(B.vol)+'%',
+           'λ=0.94；该股历史中位 '+v2p(B.vol_p50)+'%（'+v2p(B.vol_p10)+'~'+v2p(B.vol_p90)+'）')}
+    ${card('典型峰谷回撤', v2f(B.mdd2_p50)+'%',
+           '区间 '+v2f(B.mdd2_p10)+'% ~ '+v2f(B.mdd2_p90)+'%　自身历史 '+(B.n_windows||0)+' 个窗口', 'neg')}
+    ${card('典型起点回撤', v2f(B.mdd1_p50)+'%',
+           '区间 '+v2f(B.mdd1_p10)+'% ~ '+v2f(B.mdd1_p90)+'%', 'neg')}
+    ${card('历史上涨频率', F.up != null ? (F.up*100).toFixed(0)+'%' : '—',
+           '不是概率预测：Brier Skill 95% CI 含 0')}
+    <div class="rcard rnote">
+      风险估计用 EWMA 波动 + 个股自身历史分布。<b>相似案例只作对照</b>
+      （波动 ${v2p(A.vol)}%、峰谷回撤 ${v2f(A.mdd2)}%）：V2.4 验收显示它不优于这两个基准。
+    </div>`;
+}
+function v2cases(d) {
+  const sd = x => x > 0 ? 'pos' : (x < 0 ? 'neg' : '');
+  if (!(d.cases||[]).length) return '';
+  return `<div class="rep-sub" style="margin-top:16px">历史相似行情（只展示当时之后发生了什么，不当作预测概率）
+      　案例时间跨度 ${(d.trust&&d.trust.span)?d.trust.span[0]+' → '+d.trust.span[1]:'—'}
+      　结局 10%~90% ${v2f(d.range.p10)}% ~ ${v2f(d.range.p90)}%</div>
+    <div class="case-grid">
+      ${d.cases.map(c=>`<div class="case">
+        <div class="ct"><span>${c.name}</span>
+          <span class="cr ${sd(c.ret)}">之后 ${v2f(c.ret)}%</span></div>
+        <div class="cd">${c.start.replace('W','-W')} ~ ${c.end.replace('W','-W')}</div>
+        ${v2spark(c.path, c.path.length - d.horizon)}</div>`).join('')}
+    </div>`;
+}
+function v2detail(d) {
+  const B = d.base || {}, T = d.trust || {}, F = d.freq || {};
+  const span = F.span ? F.span[0]+' ~ '+F.span[1] : (B.own_span ? B.own_span[0]+' ~ '+B.own_span[1] : '—');
+  return `
   <table class="v2tab" style="margin-top:10px">
-    <tr><th style="width:150px">对照（不参与预测）</th><th class="num">相似案例</th>
-        <th class="num">基础估计</th><th>结论</th></tr>
-    <tr><td>未来波动（%）</td><td class="num">${v2p(A.vol)}</td><td class="num">${v2p(B.vol)}</td>
-      <td class="v2note">样本外相似案例更差（0.10 vs 0.33/0.41 的相关）→ 用 EWMA</td></tr>
-    <tr><td>峰谷回撤</td><td class="num">${v2f(A.mdd2)}%</td><td class="num">${v2f(B.mdd2_p50)}%</td>
-      <td class="v2note">26 周打平（+2~3%），13 周/日线相似案例更差 → 用自身历史</td></tr>
+    <tr><th style="width:190px">可信度</th><th>取值</th></tr>
+    <tr><td>独立历史案例数</td><td>${T.effN ?? d.raw.effN} 个（候选 ${d.raw.n} 段去重叠）</td></tr>
+    <tr><td>案例间分歧（收益 IQR）</td><td>${T.disp_iqr != null ? v2f(T.disp_iqr)+'pt（'+v2f(T.disp_min)+'% ~ '+v2f(T.disp_max)+'%）' : '—'}</td></tr>
+    <tr><td>当前波动位置（z）</td><td>${T.vol_z != null ? v2f(T.vol_z,2) : '—'}${
+        T.mae_same_vol != null ? '　同波动区间历史误差 '+v2f(T.mae_same_vol)+'pt（'+T.n_same_vol+' 条）' : ''}</td></tr>
+    <tr><td>风险估计样本量</td><td>${B.n_windows||0} 个不重叠窗口　统计范围 ${span}</td></tr>
+    <tr><td>行为</td><td>不提供收益点预测；不提供模型上涨概率</td></tr>
   </table>
-
-  ${mod('模块 C · 历史统计（不是预测概率）')}
-  <table class="v2tab">
-    <tr><th style="width:200px">项目</th><th>取值</th></tr>
-    <tr><td>历史上涨频率</td><td>${F.up != null ? (F.up * 100).toFixed(0) + '%（' + F.n + ' 个不重叠窗口）' : '—'}</td></tr>
-    <tr><td>统计时间范围</td><td>${span}</td></tr>
-    <tr><td>本档位收益 10%~90%</td><td>${v2f(B.ret_p10)}% ~ ${v2f(B.ret_p90)}%（中位 ${v2f(B.ret_p50)}%）</td></tr>
-    <tr><td>是否可作为概率使用</td><td>不可：Brier Skill 95% CI 含 0（未通过预测能力检验）</td></tr>
-  </table>
-
-  ${mod('预测可信度')}
-  <table class="v2tab">
-    <tr><th style="width:200px">项目</th><th>取值</th></tr>
-    <tr><td>独立历史案例数</td><td>${T.effN ?? d.raw.effN} 个（候选 ${d.raw.n} 段）</td></tr>
-    <tr><td>案例间分歧（收益 IQR）</td><td>${T.disp_iqr != null ? v2f(T.disp_iqr) + 'pt（' + v2f(T.disp_min) + '% ~ ' + v2f(T.disp_max) + '%）' : '—'}</td></tr>
-    <tr><td>当前波动位置（z）</td><td>${T.vol_z != null ? v2f(T.vol_z, 2) : '—'}${
-        T.mae_same_vol != null ? '　同波动区间历史误差 ' + v2f(T.mae_same_vol) + 'pt（' + T.n_same_vol + ' 条）' : ''}</td></tr>
-    <tr><td>风险估计的样本量</td><td>${B.n_windows || 0} 个不重叠窗口${B.n_ret ? '，上涨频率用 ' + B.n_ret + ' 个' : ''}</td></tr>
-  </table>
-
-  ${mod('预测依据')}
-  <table class="v2tab">
-    <tr><th style="width:140px">依据</th><th>取值</th><th>说明</th><th style="width:60px">评级</th></tr>
-    ${d.basis.map(b => `<tr><td>${b.name}</td><td>${b.value}</td>
+  <table class="v2tab" style="margin-top:12px">
+    <tr><th style="width:140px">预测依据</th><th>取值</th><th>说明</th><th style="width:60px">评级</th></tr>
+    ${d.basis.map(b=>`<tr><td>${b.name}</td><td>${b.value}</td>
       <td class="v2note">${b.note}</td><td>${b.grade}</td></tr>`).join('')}
   </table>
-  <ul class="v2notes">${d.notes.map(n => `<li>${n}</li>`).join('')}</ul>
-  <div class="tipbox warn" style="margin-top:12px">股票历史相似行情分析与风险参考系统，不是涨跌预测工具。
-    收益方向不可预测（与抛硬币无异）；风险只用 EWMA 波动 + 个股自身历史分布；
-    相似案例只用来展示"当时之后发生了什么"，不当作当前股票的预测概率。</div>`;
+  <ul class="v2notes">${d.notes.map(n=>`<li>${n}</li>`).join('')}</ul>`;
 }
 // ---------- 绘图 ----------
 function scale(vb, dom, rng) { const [a,b]=dom,[c,e]=rng; return c + (vb-a)/(b-a)*(e-c); }
