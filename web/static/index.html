@@ -450,7 +450,7 @@ function drawPicker() {
   // 日期
   [0, Math.floor(T/2), T-1].forEach(i => {
     const an = i === 0 ? 'start' : (i === T - 1 ? 'end' : 'middle');
-    s += `<text x="${X(i)}" y="${PH-6}" font-size="11" fill="#9aa0a6" text-anchor="${an}">${(OV.dates[i]||'').replace('W','-W')}</text>`;
+    s += `<text x="${X(i)}" y="${PH-6}" font-size="11" fill="#9aa0a6" text-anchor="${an}">${(OV.dates[i]||'')}</text>`;
   });
   // 事件层
   s += `<rect id="hit" x="${PPAD.l}" y="${PPAD.t}" width="${PW-PPAD.l-PPAD.r}" height="${PH-PPAD.t-PPAD.b}" fill="transparent" style="cursor:crosshair"/>`;
@@ -463,7 +463,7 @@ function updateSelInfo() {
   const a = OV.dates[SEL.i0], b = OV.dates[SEL.i1];
   const n = SEL.i1 - SEL.i0 + 1;
   $('#selinfo').innerHTML = `已自动选取最近 <b>${n}</b> ${OV.unit}（实测最优比对长度）：
-    <b>${a.replace('W','-W')} ~ ${b.replace('W','-W')}</b>
+    <b>${a} ~ ${b}</b>
     <span>· 想比对别的区间，在图上左右拖动即可改选</span>`;
 }
 function idxAt(clientX) {
@@ -960,7 +960,7 @@ function v2cases(d) {
       ${d.cases.map(c=>`<div class="case">
         <div class="ct"><span>${c.name}</span>
           <span class="cr ${sd(c.ret)}">之后 ${v2f(c.ret)}%</span></div>
-        <div class="cd">${c.start.replace('W','-W')} ~ ${c.end.replace('W','-W')}</div>
+        <div class="cd">${c.start} ~ ${c.end}</div>
         ${v2spark(c.path, c.path.length - d.horizon)}</div>`).join('')}
     </div>`;
 }
@@ -1198,7 +1198,7 @@ function drawMain(el, d) {
           text-anchor="${anch}" font-variant-numeric="tabular-nums">${lbl}</text>`;
         if (isLast && q.date) {
           s += `<text x="${cx + dx}" y="${above ? cy - 20 : cy + 25}" font-size="10" fill="#9aa0a6"
-            text-anchor="${anch}">${String(q.date).replace('W','-W')}</text>`;
+            text-anchor="${anch}">${String(q.date)}</text>`;
         }
       }
     });
@@ -1282,7 +1282,7 @@ function drawMain(el, d) {
   s += `</g>`;
   s += `<line x1="${X(0)}" x2="${X(0)}" y1="${pad.t}" y2="${HH-pad.b}" stroke="#555" stroke-dasharray="4 3"/>`;
   s += `<text x="${X(0)+4}" y="${pad.t+11}" font-size="11.5" fill="#555">此时 →</text>`;
-  s += `<text x="${X(xmin)}" y="${HH-5}" font-size="11.5" fill="#9aa0a6">${d.target.start.replace('W','-W')}</text>`;
+  s += `<text x="${X(xmin)}" y="${HH-5}" font-size="11.5" fill="#9aa0a6">${d.target.start}</text>`;
   s += `</svg>`;
   el.innerHTML = s;
   // 紫线描线动画（只在支持 getTotalLength 时做，失败不影响显示）

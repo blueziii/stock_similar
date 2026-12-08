@@ -249,6 +249,20 @@ def validation_summary(period, H):
     if os.path.exists(fp):
         try:
             d = _json.load(open(fp, encoding="utf-8"))
+            try:                                  # 旧验收文件里的周标签统一成普通日期
+                from web.engine import iso_from_week as _iso
+                import re as _re
+                def _fix(v):
+                    if isinstance(v, str):
+                        return _iso(v) if _re.match(r"^\d{4}W\d+$", v) else v
+                    if isinstance(v, list):
+                        return [_fix(x) for x in v]
+                    if isinstance(v, dict):
+                        return {k: _fix(x) for k, x in v.items()}
+                    return v
+                d = _fix(d)
+            except Exception:
+                pass
             nodes = d.get("nodes") or []
             kmax = max(nodes) if nodes else None
             ics, ts, sk = [], [], []
@@ -287,13 +301,17 @@ def cache_path(period, H):
 
 
 def data_sig(td):
-    """行情数据指纹：末日期 + 形状 + 特征数。数据一更新就变。"""
+    """行情数据指纹：用底层缓存文件的大小+修改时间（与日期显示格式无关）。
+
+    早期版本用"末日期"当指纹，导致周线标签从 2026W49 改成 2026-12-04 时全量缓存误判过期。
+    """
     d = td.d
+    fp = os.path.join(ROOT, "data", f"cache_{td.period}.npz")
     try:
-        last = str(d.dates[-1])
-    except Exception:
-        last = "?"
-    return f"{last}|{int(d.T)}x{int(d.N)}|{len(FEATURE_ORDER)}"
+        st = os.stat(fp)
+        return f"npz:{st.st_size}:{int(st.st_mtime)}:{int(d.T)}x{int(d.N)}"
+    except OSError:
+        return f"?|{int(d.T)}x{int(d.N)}|{len(FEATURE_ORDER)}"
 
 
 def events_sig():
@@ -356,11 +374,15 @@ def _future_label(last_label, k, period):
     import datetime
     lab = str(last_label)
     try:
-        if "W" in lab:                                    # 周线 2026W49
+        if "W" in lab:                                    # 旧缓存里的周标签 2026W49
             y, w = lab.split("W")
             d0 = datetime.date.fromisocalendar(int(y), int(w), 5)
-            iso = (d0 + datetime.timedelta(days=7 * int(k))).isocalendar()
-            return f"{iso[0]}W{iso[1]:02d}"
+            return (d0 + datetime.timedelta(days=7 * int(k))).isoformat()
+        if len(lab) >= 10 and lab[4] == "-" and lab[7] == "-":   # 周线/日线都是 ISO 日期
+            d0 = datetime.date.fromisoformat(lab[:10])
+            step = 7 if period == "w" else None
+            days = 7 * int(k) if step else round(1.45 * int(k))
+            return (d0 + datetime.timedelta(days=days)).isoformat()
         if len(lab) == 7:                                 # 月线 2026-12
             y, m = int(lab[:4]), int(lab[5:7])
             m2 = m + int(k)

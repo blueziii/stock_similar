@@ -29,6 +29,8 @@ import argparse
 
 import numpy as np
 
+from web.engine import iso_from_week
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
@@ -44,6 +46,14 @@ def snap_path(period, code):
     return os.path.join(SNAP_DIR, f"{period}_{code}.jsonl")
 
 
+def _norm_as_of(r):
+    try:
+        r["as_of"] = iso_from_week(r.get("as_of"))
+    except Exception:
+        pass
+    return r
+
+
 def load_snapshots(period, code):
     fp = snap_path(period, code)
     rows = []
@@ -53,7 +63,7 @@ def load_snapshots(period, code):
                 line = line.strip()
                 if line:
                     try:
-                        rows.append(json.loads(line))
+                        rows.append(_norm_as_of(json.loads(line)))
                     except Exception:
                         pass
     return rows

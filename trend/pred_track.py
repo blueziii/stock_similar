@@ -82,13 +82,19 @@ def log_prediction(rec):
 def load_log():
     rows = []
     if os.path.exists(LOG_FP):
+        try:
+            from web.engine import iso_from_week
+        except Exception:
+            iso_from_week = lambda x: x          # noqa: E731
         with open(LOG_FP, encoding="utf-8") as fh:
             for line in fh:
                 line = line.strip()
                 if not line:
                     continue
                 try:
-                    rows.append(json.loads(line))
+                    r = json.loads(line)
+                    r["as_of"] = iso_from_week(r.get("as_of"))
+                    rows.append(r)
                 except Exception:
                     pass
     return rows
@@ -238,6 +244,11 @@ def evaluate_roll(recent_n=30, save=True):
                     r = json.loads(line)
                 except Exception:
                     continue
+                try:
+                    from web.engine import iso_from_week
+                    r["as_of"] = iso_from_week(r.get("as_of"))
+                except Exception:
+                    pass
                 as_of = r.get("as_of")
                 try:
                     i = list(d.dates).index(as_of)

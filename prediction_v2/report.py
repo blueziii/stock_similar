@@ -61,7 +61,11 @@ def _trust_stats(recs, k, vz_now):
     dates = sorted({r.as_of for r in recs})[-2:]
     sel2 = ok & np.isin([r.as_of for r in recs], dates)
     out["mae_recent"] = float(np.mean(err[sel2])) if sel2.sum() >= 20 else None
-    out["recent_dates"] = dates
+    try:                                  # 页面只显示普通日期，不显示 2026W01 这种周标签
+        from web.engine import iso_from_week as _iso
+        out["recent_dates"] = [_iso(x) for x in dates]
+    except Exception:
+        out["recent_dates"] = dates
     return out
 
 

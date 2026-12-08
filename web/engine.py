@@ -81,12 +81,28 @@ PRESETS = {
 }
 
 
+def iso_from_week(s):
+    """'2026W49' → '2026-12-04'（该 ISO 周的周五）。不是周标签就原样返回。"""
+    import re
+    import datetime
+    m = re.match(r"^(\d{4})W(\d{1,2})$", str(s))
+    if not m:
+        return str(s)
+    try:
+        return datetime.date.fromisocalendar(int(m.group(1)), int(m.group(2)), 5).isoformat()
+    except Exception:
+        return str(s)
+
+
 class DataSet:
     def __init__(self, period):
         z = np.load(os.path.join(DATA, f"cache_{period}.npz"), allow_pickle=False)
         self.period = period
         self.Lg = z["Lg"]
         self.dates = [str(x) for x in z["dates"]]
+        if period == "w":
+            # 页面上一律显示普通日期（2026-12-04），不用 2026W49 这种周标签
+            self.dates = [iso_from_week(x) for x in self.dates]
         self.codes = [str(x) for x in z["codes"]]
         self.names = [str(x) for x in z["names"]]
         self.T, self.N = self.Lg.shape
