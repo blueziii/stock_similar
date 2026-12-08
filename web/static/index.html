@@ -958,6 +958,8 @@ function drawMain(el, d) {
     for (let i = 1; i < px.length; i++) dp += ` L ${X(i)} ${Y(px[i])}`;
     s += `<path id="tpline" d="${dp}" fill="none" stroke="#8e44ad" stroke-width="2.8" opacity=".95"/>`;
     const stepLab = Math.max(1, Math.round(nodes.length / 4));
+    const lastNx = X(nodes[nodes.length - 1].step);
+    let lblX = -1e9, ord = 0;
     nodes.forEach((q, i) => {
       const cx = X(q.step), cy = Y(q.price);
       const tip = `${q.date || ''}  第 ${q.step} ${d.unit}  价 ${q.price}  ${q.ret > 0 ? '+' : ''}${q.ret}%`;
@@ -965,12 +967,15 @@ function drawMain(el, d) {
       s += `<circle cx="${cx}" cy="${cy}" r="${isEnd ? 3.4 : 2.6}" fill="#8e44ad"${isEnd ? ' class="pulseNode"' : ''}>`
          + `<title>${tip}</title></circle>`;
       const isLast = i === nodes.length - 1;
-      if (i % stepLab === 0 || isLast) {
+      if (isLast || (i > 0 && i % stepLab === 0)) {
+        if (!isLast && Math.abs(cx - lastNx) < 58) return;   // 别贴着末点
+        if (Math.abs(cx - lblX) < 48) return;               // 别和上一个标注叠在一起
+        lblX = cx;
         const lbl = `${q.ret > 0 ? '+' : ''}${q.ret.toFixed(1)}%`;
-        const above = i % 2 === 0;
+        const above = (ord++ % 2 === 0);
         const anch = isLast ? 'end' : 'middle';
-        const dx = isLast ? 3 : 0;
-        s += `<text x="${cx + dx}" y="${above ? cy - 8 : cy + 13}" font-size="10.5" fill="#8e44ad"
+        const dx = isLast ? -5 : 0;
+        s += `<text x="${cx + dx}" y="${above ? cy - 9 : cy + 14}" font-size="10.5" fill="#8e44ad"
           text-anchor="${anch}" font-variant-numeric="tabular-nums">${lbl}</text>`;
         if (isLast && q.date) {
           s += `<text x="${cx + dx}" y="${above ? cy - 20 : cy + 25}" font-size="10" fill="#9aa0a6"
@@ -995,16 +1000,21 @@ function drawMain(el, d) {
     const cur = paths[sel].arr;
     s += line(cur, '#8e44ad', 2.6, .97, sel);
     const first = cur[0], last = cur[cur.length - 1];
+    const lastIdx = cur.length - 1, lastX = X(cur[lastIdx].step);
     const everyM = Math.max(1, Math.round((cur.length - 1) / 5));
+    let lblX = -1e9, ord = 0;
     cur.forEach((q, idx) => {
-      if (idx === 0 || idx % everyM === 0 || idx === cur.length - 1) {
-        const pct = (q.price / first.price - 1) * 100;
-        const above = idx % 2 === 0;
-        const anch = idx === cur.length - 1 ? 'end' : 'middle';
-        s += `<text x="${X(q.step)}" y="${above ? Y(q.price) - 7 : Y(q.price) + 13}"
-          font-size="10.5" fill="#8e44ad" text-anchor="${anch}"
-          font-variant-numeric="tabular-nums">${pct > 0 ? '+' : ''}${pct.toFixed(1)}%</text>`;
-      }
+      const isLast = idx === lastIdx;
+      if (!isLast && !(idx > 0 && idx % everyM === 0)) return;
+      const cx = X(q.step);
+      if (!isLast && Math.abs(cx - lastX) < 58) return;   // 别贴着末点
+      if (Math.abs(cx - lblX) < 48) return;               // 别和上一个标注叠在一起
+      lblX = cx;
+      const pct = (q.price / first.price - 1) * 100;
+      const above = (ord++ % 2 === 0);
+      s += `<text x="${cx + (isLast ? -6 : 0)}" y="${above ? Y(q.price) - 8 : Y(q.price) + 14}"
+        font-size="10.5" fill="#8e44ad" text-anchor="${isLast ? 'end' : 'middle'}"
+        font-variant-numeric="tabular-nums">${pct > 0 ? '+' : ''}${pct.toFixed(1)}%</text>`;
     });
     s += `<circle cx="${X(last.step)}" cy="${Y(last.price)}" r="3.2" fill="#8e44ad" class="pulseNode">
       <title>${paths[sel].name} 终点 ${last.price}（${((last.price / first.price - 1) * 100).toFixed(1)}%）</title></circle>`;
