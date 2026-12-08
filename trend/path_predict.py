@@ -136,7 +136,7 @@ def rank_percentile(td, i, b, nodes, code):
     try:
         scores, _ = _xsec_scores(td, i, b, nodes)
         j = int(td.d.idx[code])
-        out = [{"step": 0, "pct": 50.0}]
+        out = []                      # 不塞 step0：当前时点没有预测分位，硬写 50 会误导
         for ci_, k in enumerate(nodes):
             row = scores[ci_]
             ok = np.isfinite(row)
