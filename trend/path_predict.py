@@ -574,6 +574,20 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
             sim = sim_run(td, code, as_of_index=i, H=H)
         except Exception as e:
             sim = None
+    roll = None
+    if sim:
+        try:
+            from trend.path_roll import roll_forward, record as roll_record
+            roll = roll_forward(td, code, H, sim, as_of_index=i)
+            roll_record(td.period, code, dict(
+                as_of=roll["as_of"], p0=roll["p0"], w=roll["w"], bucket=roll["bucket"],
+                dev_pct=roll["dev_pct"], prev_as_of=roll["prev_as_of"],
+                prev_new=[{"step": int(q["step"]), "price": float(q["price"])} for q in roll["fresh"]],
+                final=[{"step": int(q["step"]), "price": float(q["price"])} for q in roll["final"]],
+                n_final=len(roll["final"]), model_trained=str(b.get("sig") or ""),
+                ts=time.strftime("%Y-%m-%d %H:%M")))
+        except Exception:
+            roll = None
     try:
         from trend.pred_track import log_prediction
         if sim:
@@ -624,7 +638,9 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
         "nodes": [int(k) for k in nodes],
         "validation": validation_summary(td.period, H),
         "stage": stage,
-        "mtf": mtf,                   # 多周期联动：短/中/长三个回看窗口的状态与一致性
+        "mtf": mtf,
+        "roll": roll,                 # 滚动继承：继承路径 + 新预测 + 融合结果 + 权重来源
+                   # 多周期联动：短/中/长三个回看窗口的状态与一致性
                # 趋势阶段（规则判定）+ 结构摘要
         "sim": sim,                    # 逐期模拟：medoid 代表性情景 + 6 条情景 + 纯骨架
         "rank_pct": rank_pct,                 # 模式 A：相对强弱分位（0~100，右轴）

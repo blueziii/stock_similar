@@ -573,7 +573,9 @@ function render(d) {
     <div id="chart1"></div>
     <div class="legend">
       <span><i style="background:#c0392b"></i>阳线</span><span><i style="background:#1e8449"></i>阴线</span>
-      <span><i style="background:#8e44ad"></i><b id="lgsimname">最有可能的样子</b>（模拟，可点线切换）</span>
+      <span><i style="background:#8e44ad"></i><b id="lgsimname">紫线</b>（融合后的路径，可点线切换）</span>
+      <span><i style="background:#9aa0a6"></i>昨天的路径（滚动过来）</span>
+      <span><i style="background:#b58fd0"></i>今天重新预测</span>
       <span><i style="background:#c9a8dd"></i>另外 6 种可能</span>
       <span id="lgscen" style="display:none"><i style="background:#d9c6e8"></i>其他可能（模拟，非概率）</span>
       <span id="lgband" style="display:none"><i style="background:#e3d3f0"></i>经过检验的波动范围（仅日线）</span>
@@ -660,7 +662,10 @@ let SCENIDX = 0;
 
 function scenPaths(tp) {
   if (!tp || !tp.sim) return [];
-  return [{ name: '最有可能的样子', arr: tp.sim.medoid }]
+  const R = tp.roll || null;
+  const base0 = (R && R.final && R.final.length) ? R.final : tp.sim.medoid;
+  const nm0 = (R && R.has_prev) ? '融合路径（继承+重预测）' : '最有可能的样子';
+  return [{ name: nm0, arr: base0 }]
     .concat((tp.sim.scenarios || []).map((sc, i) => ({ name: '可能 ' + (i + 1), arr: sc })));
 }
 
@@ -675,9 +680,18 @@ function paintSimCaption() {
   const chg = (a1 / a0 - 1) * 100;
   const nm = document.getElementById('lgsimname');
   if (nm) nm.textContent = paths[i].name;
-  cap.innerHTML = `正在看：<b>${paths[i].name}</b>（终点 ${a1.toFixed(2)}，${chg > 0 ? '+' : ''}${chg.toFixed(1)}%）　`
-    + `点图上任意一条线，或点右边按钮，都能换一条　`
-    + `<span style="color:#b03a3a">都是“可能的样子”，不是预测、也不是概率</span>`;
+  const R = tp.roll || null;
+  let extra = '';
+  if (R && R.has_prev) {
+    extra = `　· 融合权重 w=<b>${(R.w * 100).toFixed(0)}%</b>（历史回测选出，偏历史 ${(R.w * 100).toFixed(0)}% / 偏今天 ${(100 - R.w * 100).toFixed(0)}%）`
+      + `　· 昨天预测偏差 ${R.dev_pct != null ? R.dev_pct + '%（' + R.bucket + '）' : '—'}`
+      + `　· 灰虚线=昨天的路径（已滚动一格并重新对齐今天收盘价），淡紫点线=今天重新预测`;
+  } else if (R) {
+    extra = `　· 还没有昨天的快照，所以今天这条就是重新预测的结果（从明天起会开始继承）`;
+  }
+  cap.innerHTML = `正在看：<b>${paths[i].name}</b>（终点 ${a1.toFixed(2)}，${chg > 0 ? '+' : ''}${chg.toFixed(1)}%）`
+    + extra
+    + `　<span style="color:#b03a3a">都是“可能的样子”，不是预测、也不是概率</span>`;
 }
 
 function bindScenClicks() {
@@ -1178,9 +1192,24 @@ function drawMain(el, d) {
     });
   }
   s += gapMarks(bars, i => X(xmin + i), Y, d.unit);
+  const ROLL = (d.trendpath && d.trendpath.roll) || null;
   if (SIM) {
-    const paths = [{ name: '最有可能的样子', arr: SIM.medoid }]
+    const base0 = (ROLL && ROLL.final && ROLL.final.length) ? ROLL.final : SIM.medoid;
+    const nm0 = (ROLL && ROLL.has_prev) ? '融合路径（继承+重预测）' : '最有可能的样子';
+    const paths = [{ name: nm0, arr: base0 }]
       .concat((SIM.scenarios || []).map((sc, i) => ({ name: '可能 ' + (i + 1), arr: sc })));
+    // 继承（昨天滚动过来）与今天重预测：各画一条细参考线
+    if (ROLL && ROLL.has_prev) {
+      const rl = (arr, col, op, dash) => {
+        if (!arr || arr.length < 2) return '';
+        let dd2 = `M ${X(arr[0].step)} ${Y(arr[0].price)}`;
+        for (let i = 1; i < arr.length; i++) dd2 += ` L ${X(arr[i].step)} ${Y(arr[i].price)}`;
+        return `<path d="${dd2}" fill="none" stroke="${col}" stroke-width="1.3" opacity="${op}"
+          ${dash ? `stroke-dasharray="${dash}"` : ''}/>`;
+      };
+      s += rl(ROLL.inherited, '#9aa0a6', .8, '5 4');
+      s += rl(ROLL.fresh, '#b58fd0', .75, '2 3');
+    }
     const sel = Math.max(0, Math.min(paths.length - 1, d.scenIdx | 0));
     const line = (arr, col, w, op, idx) => {
       if (!arr || arr.length < 2) return '';
