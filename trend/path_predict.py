@@ -48,10 +48,18 @@ def intervals_summary(period, H):
         return dict(enabled=False, status="区间验收文件损坏")
     v = d.get("verdict") or {}
     covs = v.get("coverages") or []
-    return dict(enabled=bool(v.get("enabled")),
-                status=("已通过独立验证，可默认开启" if v.get("enabled")
-                        else "未通过独立验证：覆盖率 %s（要求 72~88%%）" % "/".join("%.1f%%" % c for c in covs)),
-                coverages=covs, gains=v.get("gains"), final_node=v.get("final_node"))
+    ncovs = v.get("naive_coverages") or []
+    method = v.get("method")
+    if method == "conditional_cqr":
+        status = "已通过独立验证（条件分位+CQR），覆盖率 %s" % "/".join("%.1f%%" % c for c in covs)
+    elif method == "naive_normal":
+        status = ("已通过独立验证（正态区间 ±1.2816·σ·√k），覆盖率 %s"
+                  % "/".join("%.1f%%" % c for c in ncovs))
+    else:
+        status = ("未通过独立验证：条件区间覆盖率 %s、正态区间覆盖率 %s（要求 72~88%%）"
+                  % ("/".join("%.1f%%" % c for c in covs), "/".join("%.1f%%" % c for c in ncovs)))
+    return dict(enabled=bool(v.get("enabled")), method=method, status=status,
+                coverages=covs, naive_coverages=ncovs, final_node=v.get("final_node"))
 
 
 def _cls_summary(period, H):
@@ -228,6 +236,18 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
     for k in nodes:
         path.append({"step": int(k), "price": round(p0 * float(np.exp(rs[k])), 2),
                      "ret": round(float(np.expm1(rs[k]) * 100), 2)})
+    band_info = intervals_summary(td.period, H)
+    band = None
+    if band_info.get("enabled") and band_info.get("method") == "naive_normal":
+        # 已验证的正态区间：R_k ± 1.2816·σ_t·√k，σ_t 用 as_of 之前估的单期波动
+        sig = float(x[FEATURE_ORDER.index("vol_state")])
+        if np.isfinite(sig) and sig > 0:
+            band = [{"step": 0, "lo": round(p0, 2), "hi": round(p0, 2)}]
+            for k in nodes:
+                half = 1.2816 * sig * np.sqrt(k)
+                band.append({"step": int(k),
+                             "lo": round(p0 * float(np.exp(rs[k] - half)), 2),
+                             "hi": round(p0 * float(np.exp(rs[k] + half)), 2)})
     probs = b["cls"].predict_proba(x.reshape(1, -1))[0]
     # 概率标定：训练时固化的 temp+prior（按市场状态分组），不再用写死的 λ
     pr = b.get("prior")
@@ -260,8 +280,8 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
         "path": path,
         "nodes": [int(k) for k in nodes],
         "validation": validation_summary(td.period, H),
-        "band": None,                      # 区间默认不下发：未通过验证前不给浅紫带
-        "band_status": intervals_summary(td.period, H),
+        "band": band,                      # 只有通过验收的档位才下发浅紫带
+        "band_status": band_info,
         "trained_at": time.strftime("%Y-%m-%d", time.localtime(b.get("trained_at", 0))),
     }
 

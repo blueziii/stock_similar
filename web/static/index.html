@@ -427,6 +427,7 @@ function render(d) {
         <div class="legend">
           <span><i style="background:#c0392b"></i>阳线</span><span><i style="background:#1e8449"></i>阴线</span>
           <span><i style="background:#8e44ad"></i>趋势模型预测路径（实验性）</span>
+          <span id="lgband" style="display:none"><i style="background:#e3d3f0"></i>已通过验收的预测区间</span>
           ${(t.later && (t.real||[]).some(b=>b))?'<span><i style="background:#555"></i>该股真实后续</span>':''}
         </div>
       </div>
@@ -460,6 +461,7 @@ async function loadTrendPath() {
       badge.innerHTML = `趋势状态 <b>${j.trend_state}</b>（上涨 ${((s['上涨']||0)*100).toFixed(0)}% / `
         + `震荡 ${((s['震荡']||0)*100).toFixed(0)}% / 下跌 ${((s['下跌']||0)*100).toFixed(0)}%）`;
     }
+    if (j.band) { const lb = document.getElementById('lgband'); if (lb) lb.style.display = ''; }
     if (LASTV2) { const dt2 = document.getElementById('v2detail'); if (dt2) dt2.innerHTML = v2detail(LASTV2); }
     if (cap) {
       cap.innerHTML = `左：你选的 ${REND.target.L} ${REND.unit}真实K线　右：<b>紫色实线=趋势模型预测路径</b>（${j.nodes.length} 个节点，节点间为可视化连线）　`
@@ -631,7 +633,10 @@ function drawMain(el, d) {
   let ys = [];
   bars.forEach(b => { if (b) ys.push(b[1], b[2]); });
   const tp = (d.trendpath && d.trendpath.path && d.trendpath.path.length) ? d.trendpath.path : null;
-  if (tp) tp.forEach(q => ys.push(q.price));
+  if (tp) {
+    tp.forEach(q => ys.push(q.price));
+    if (d.trendpath.band) d.trendpath.band.forEach(q => ys.push(q.lo, q.hi));
+  }
   if (fc['10'] && d.showAnalog) ys.push(...fc['10'], ...fc['90']);
   (d.target.real || []).forEach(b => { if (b) ys.push(b[1], b[2]); });
   ys = ys.filter(v => isFinite(v));
@@ -672,6 +677,14 @@ function drawMain(el, d) {
     }
   }
   s += candles(bars, i => X(xmin+i), Y, Math.max(1.5, step*.66));
+  if (tp && d.trendpath.band) {
+    const bd = d.trendpath.band, n = bd.length;
+    const X0 = i => X(i);
+    let dd = `M ${X0(0)} ${Y(bd[0].hi)}`;
+    for (let i = 1; i < n; i++) dd += ` L ${X0(bd[i].step)} ${Y(bd[i].hi)}`;
+    for (let i = n - 1; i >= 0; i--) dd += ` L ${X0(bd[i].step)} ${Y(bd[i].lo)}`;
+    s += `<path d="${dd} Z" fill="#8e44ad" opacity=".13"/>`;
+  }
   if (tp) {
     // 节点之间线性连接：可视化连线，不是独立预测
     const H = d.horizon, nodes = tp;

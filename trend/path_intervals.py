@@ -167,14 +167,19 @@ def run(period="w", H=26, stride=3, folds=3, seed=0, n_jobs=4, save=True):
         gains.append((node["gain"], node["gain_lo"], node["gain_hi"]))
     ok_cov = bool(covs) and all(72 <= c <= 88 for c in covs)
     ok_win = bool(gains) and all(g[0] > 0 and g[1] > 0 for g in gains)
-    res["verdict"] = dict(enabled=bool(ok_cov and ok_win), coverage_ok=ok_cov,
+    ncovs = [fd["nodes"][kmax]["n_cov"] for fd in res["folds"] if kmax in fd["nodes"]]
+    ok_naive = bool(ncovs) and all(72 <= c <= 88 for c in ncovs)
+    method = "conditional_cqr" if (ok_cov and ok_win) else ("naive_normal" if ok_naive else None)
+    res["verdict"] = dict(enabled=bool(method), method=method, coverage_ok=ok_cov,
                           winkler_ok=ok_win, coverages=[round(c, 1) for c in covs],
+                          naive_coverages=[round(c, 1) for c in ncovs], naive_ok=ok_naive,
                           gains=[dict(mean=g[0], lo=g[1], hi=g[2]) for g in gains],
                           final_node=int(kmax))
     print("\n=== 判定 ===")
     print(f"覆盖率 {[round(c,1) for c in covs]}（要求 72~88）→ {'通过' if ok_cov else '未通过'}")
     print("Winkler 优于朴素区间 " + ("且 CI 不跨 0 → 通过" if ok_win else "→ 未通过"))
-    print(f"结论：浅紫带{'可以默认开启' if res['verdict']['enabled'] else '不默认开启'}")
+    print(f"朴素正态区间覆盖率 {[round(c,1) for c in ncovs]}（要求 72~88）→ {'通过' if ok_naive else '未通过'}")
+    print(f"结论：浅紫带 -> {method if method else '不开启'}")
     if save:
         fp = os.path.join(OUT, f"path_intervals_{period}_H{H}.json")
         with open(fp, "w", encoding="utf-8") as fh:
@@ -192,3 +197,39 @@ if __name__ == "__main__":
     ap.add_argument("--folds", type=int, default=3)
     a = ap.parse_args()
     run(a.period, a.H, a.stride, a.folds)
+
+
+def finalize(fp):
+    """离线重算判定（不重训）：条件区间优先，退而用朴素正态区间；都不合格则不开启。"""
+    import json as _json
+    d = _json.load(open(fp, encoding="utf-8"))
+    kmax = None
+    for fd in d.get("folds", []):
+        for k in fd.get("nodes", {}):
+            kmax = int(k) if kmax is None else max(kmax, int(k))
+    if kmax is None:
+        return None
+    covs = [fd["nodes"][str(kmax)]["cov"] for fd in d["folds"] if str(kmax) in fd["nodes"]]
+    ncovs = [fd["nodes"][str(kmax)]["n_cov"] for fd in d["folds"] if str(kmax) in fd["nodes"]]
+    gains = []
+    for fd in d["folds"]:
+        n = (fd.get("nodes") or {}).get(str(kmax))
+        if n:
+            gains.append((n["gain"], n["gain_lo"], n["gain_hi"]))
+    ok_cov = bool(covs) and all(72 <= c <= 88 for c in covs)
+    ok_win = bool(gains) and all(g[0] > 0 and g[1] > 0 for g in gains)
+    ok_naive = bool(ncovs) and all(72 <= c <= 88 for c in ncovs)
+    method = "conditional_cqr" if (ok_cov and ok_win) else ("naive_normal" if ok_naive else None)
+    d["verdict"] = dict(enabled=bool(method), method=method, coverage_ok=ok_cov, winkler_ok=ok_win,
+                        coverages=[round(c, 1) for c in covs],
+                        naive_coverages=[round(c, 1) for c in ncovs], naive_ok=ok_naive,
+                        gains=[dict(mean=g[0], lo=g[1], hi=g[2]) for g in gains],
+                        final_node=int(kmax))
+    _json.dump(d, open(fp, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    return d["verdict"]
+
+
+if __name__ == "__main__" and os.environ.get("FINALIZE"):
+    import glob
+    for fp in sorted(glob.glob(os.path.join(OUT, "path_intervals_*.json"))):
+        print(fp, finalize(fp))

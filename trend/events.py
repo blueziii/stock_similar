@@ -24,6 +24,9 @@ EVENT_DIR = os.path.join(ROOT, "data", "events")
 
 TYPE_ID = {"业绩预告": 0, "减持": 1, "增持": 2, "回购": 3, "解禁": 4,
            "合同": 5, "重组": 6, "诉讼": 7, "问询": 8}
+# 业绩预告的细分类型（东财原样返回）统一归到"业绩预告"，方向取自记录的 sign
+FC_TYPES = {"预增", "略增", "扭亏", "续盈", "预减", "略减", "首亏", "续亏",
+            "增亏", "减亏", "不确定", "预盈"}
 TYPE_SIGN = {"业绩预告": 0, "减持": -1, "增持": 1, "回购": 1, "解禁": -0.5,
              "合同": 0.8, "重组": 0.5, "诉讼": -0.8, "问询": -0.8}
 
@@ -78,8 +81,11 @@ class EventBook:
                     except Exception:
                         continue
                     t = r.get("type")
+                    if t in FC_TYPES:
+                        t = "业绩预告"
                     if t not in TYPE_ID or not r.get("ann_date"):
                         continue
+                    r["type"] = t
                     n_raw += 1
                     tmp.setdefault(_code6(r.get("code6")), []).append(r)
         for c, rows in tmp.items():
