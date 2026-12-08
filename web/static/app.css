@@ -112,7 +112,7 @@ body>*{position:relative;z-index:1}
 #sug{
   list-style:none;margin:6px 0 0;padding:0;max-height:260px;overflow:auto;
   border:1px solid var(--rule);border-radius:2px;display:none;position:absolute;
-  z-index:40;background:var(--paper-2);width:min(calc(250px * var(--k)),34vw);
+  z-index:40;background:var(--paper-2);width:max(100%,calc(240px * var(--k)));
   box-shadow:0 14px 30px rgba(30,25,15,.10);
 }
 #sug.on{display:block}
