@@ -152,8 +152,20 @@ $('#segP').addEventListener('click', async e => {
 // 选股时自动核对有没有新 K 线：没有就什么都不做（服务端只读缓存比对），
 // 有才重建缓存并自动重画。
 let AUTO_BUSY = false;
+// 同一只股票 10 分钟内不重复核对：核对一次要 4~6 秒，来回切股票时没必要每次都问新浪。
+// 想立刻核对：点右上角「更新数据」，或在地址栏刷新页面（sessionStorage 会清）。
+const CHECK_TTL = 10 * 60 * 1000;
+function shouldCheck(code) {
+  try {
+    const k = 'chk_' + code, now = Date.now();
+    const last = +(sessionStorage.getItem(k) || 0);
+    if (now - last < CHECK_TTL) return false;
+    sessionStorage.setItem(k, String(now));
+    return true;
+  } catch (e) { return true; }
+}
 async function autoRefresh(code) {
-  if (AUTO_BUSY || !code) return;
+  if (AUTO_BUSY || !code || !shouldCheck(code)) return;
   AUTO_BUSY = true;
   const tip = $('#updtip');
   try {

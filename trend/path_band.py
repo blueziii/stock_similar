@@ -286,8 +286,10 @@ def calibrate_z(period="d", H=60, stride=None, seed=0, verbose=True):
         except Exception:
             old = {}
     old["production_z"] = out
-    with open(fp, "w", encoding="utf-8") as fh:
+    tmp = fp + ".tmp"                      # 先写 .tmp 再替换：不留半个 JSON 给在线请求
+    with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(old, fh, ensure_ascii=False, indent=1, default=float)
+    os.replace(tmp, fp)
     if verbose:
         ks = [1, max(1, H // 4), max(1, H // 2), H]
         print(f"[band] 标定 {period} H={H}：{sig.size:,} 行；z（10%/90% 分位）")

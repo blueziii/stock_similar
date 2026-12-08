@@ -244,4 +244,7 @@ def predict(p2, code, as_of=None, W=None, top=30, wmode="heavy",
     )
     if save_path:
         append_jsonl(save_path, rec)
+    # 候选片段不写进快照（体积大），但同一个请求里 report 还要用它做案例展示，
+    # 挂在对象上带出去，省一次全市场匹配。
+    rec._cands = cands
     return rec

@@ -17,6 +17,7 @@ import sys
 import glob
 import json
 import time
+import collections
 
 import numpy as np
 
@@ -39,6 +40,50 @@ CACHE_DIR = os.path.join(ROOT, "data", "trend")
 # 同一周期的面板号：面板里的 X 与 H 无关（Y 各模块自己按 Lg 造），
 # 所以每个周期只需要一份面板文件，path_sim / path_band / path_quantile 共用。
 PANEL_H = {"d": 60, "w": 52, "m": 12}
+
+# ---------------- 大 pkl 的加载 ----------------
+# 曾经试过"按 mtime 缓存已反序列化的对象"（每请求可省 190+176ms），但 xgboost 的
+# Booster 不是线程安全的，threaded=True 下并发 predict 会让进程直接退出（无 traceback）。
+# 所以默认关掉，想要就设 TREND_PKL_CACHE=1（只在单线程/离线场景用）。
+_PKL_CACHE_ON = os.environ.get("TREND_PKL_CACHE", "0") == "1"
+_PKL_KEEP = 4
+_PKL_MEM = collections.OrderedDict()
+
+
+def atomic_dump(obj, fp):
+    """先写 .tmp 再 os.replace：重建缓存时，正在服务的进程不会读到写了一半的文件。"""
+    import joblib
+    tmp = fp + ".tmp"
+    joblib.dump(obj, tmp)
+    os.replace(tmp, fp)
+
+
+def load_pkl_cached(fp):
+    """带 mtime 失效的 joblib 加载（默认关闭，见 _PKL_CACHE_ON）。
+
+    默认**不缓存**：xgboost 的 Booster 对象不是线程安全的，而 Flask 是 threaded=True，
+    浏览器一次会并发好几个请求（stocks / overview / analog / v2 report / trend path …），
+    共享同一个 Booster 做 predict 会偶发进程级崩溃（无 traceback）。
+    以前每次请求各 joblib.load 一份，反而天然隔离。这里保留开关，想要就用
+    TREND_PKL_CACHE=1 打开，并且只适合单线程场景。
+    """
+    import joblib
+    if not _PKL_CACHE_ON:
+        return joblib.load(fp)
+    try:
+        st = os.stat(fp)
+    except OSError:
+        return None
+    key = (os.path.abspath(fp), int(st.st_mtime_ns), int(st.st_size))
+    hit = _PKL_MEM.get(key)
+    if hit is not None:
+        _PKL_MEM.move_to_end(key)
+        return hit
+    obj = joblib.load(fp)
+    _PKL_MEM[key] = obj
+    while len(_PKL_MEM) > _PKL_KEEP:
+        _PKL_MEM.popitem(last=False)
+    return obj
 
 # ---- 回滚开关（环境变量，默认全开；出问题逐项关掉即可）----
 #   TREND_PATH_NEUTRAL=0  → 紫线改回"绝对收益"目标（旧版行为）
@@ -488,8 +533,7 @@ def build_cache(td, H=13, seed=0, n_jobs=6, verbose=True, stride=None, dense=Tru
         cls = make_model("lgbm", seed=seed, n_jobs=n_jobs)
         cls.fit(Xtr, ycls)
     os.makedirs(CACHE_DIR, exist_ok=True)
-    import joblib
-    joblib.dump(dict(reg=reg, cls=cls, prior=prior, H=H, period=td.period,
+    atomic_dump(dict(reg=reg, cls=cls, prior=prior, H=H, period=td.period,
                      features=list(FEATURE_ORDER), dense=bool(dense), neutral=bool(neutral),
                      cal=cal_params, cal_edges=[float(v) for v in edges],
                      cal_col=int(col_mom),
@@ -538,8 +582,7 @@ def get_cache(td, H=13, max_age_days=7, verbose=False, dense=True, neutral=None)
     fp = cache_path(td.period, H)
     if os.path.exists(fp):
         try:
-            import joblib
-            b = joblib.load(fp)
+            b = load_pkl_cached(fp)
             ok, why = cache_freshness(b, td, dense=dense, neutral=neutral,
                                       max_age_days=max_age_days)
             if ok:
@@ -597,8 +640,9 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
         from trend.structure import struct_feats, stage_of, STRUCT_NAMES
         j0 = int(d.idx[code])
         sel = np.array([j0])
-        sf = struct_feats(td.d, i, sel)[0]
-        lab = stage_of(td.d, i, sel)[0]
+        sfeat = struct_feats(td.d, i, sel)          # 只算一次，阶段判定复用
+        sf = sfeat[0]
+        lab = stage_of(td.d, i, sel, feats=sfeat)[0]
         fx = dict(zip(STRUCT_NAMES, [round(float(v), 4) for v in sf]))
         stage = dict(label=str(lab),
                      hh=bool(fx["st_hh"] > 0.5), hl=bool(fx["st_hl"] > 0.5),

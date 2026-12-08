@@ -385,9 +385,9 @@ def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True,
                trained_at=time.time(), n_pool=int(pool_didx.size),
                n_train_final=int(tr_all_idx.size))
     if save:
-        import joblib
+        from trend.path_predict import atomic_dump
         os.makedirs(OUT, exist_ok=True)
-        joblib.dump(out, sim_path(period, H))
+        atomic_dump(out, sim_path(period, H))       # 先写 .tmp：不留半个文件给在线请求
         if verbose:
             print(f"  已保存 {sim_path(period, H)}（{os.path.getsize(sim_path(period,H))/1e6:.1f} MB，"
                   f"共 {time.time()-t0:.0f}s，残差池 {pool_didx.size:,} 行 × {H} 期）", flush=True)
@@ -472,10 +472,22 @@ def _models_for(b, i):
                   % blocks[0]["first_date"])
 
 
-def _trend_increments(td, i, code, reg, H):
-    """当前时点的逐期趋势增量 μ_t（来自指定模型，不是插值）。"""
+def _trend_increments(td, i, code, reg, H, xrow=None):
+    """当前时点的逐期趋势增量 μ_t（来自指定模型，不是插值）。
+
+    xrow：可传入已经算好的特征行，省一次 features_row（安全，纯只读）。
+    DMatrix 每请求新建一份，**不要跨请求共享**：Booster/DMatrix 都不是线程安全的，
+    而 Flask 是 threaded=True，浏览器一次并发好几个请求。
+    """
     from trend.path_predict import features_row
-    x = features_row(td, i, code).reshape(1, -1)
+    x = (features_row(td, i, code) if xrow is None else np.asarray(xrow)).reshape(1, -1)
+    dm = None
+    try:
+        import xgboost as xgb
+        if any(hasattr(m, "inplace_predict") for m in reg.values()):
+            dm = xgb.DMatrix(x)
+    except Exception:
+        dm = None
     mu = np.zeros(H)
     prev = 0.0
     for t in range(1, H + 1):
@@ -483,19 +495,21 @@ def _trend_increments(td, i, code, reg, H):
         if m is None:
             mu[t - 1] = 0.0
             continue
-        cum = float(sim_predict(m, x)[0])
+        cum = float(m.predict(dm)[0]) if (dm is not None and hasattr(m, "inplace_predict")) \
+            else float(sim_predict(m, x)[0])
         mu[t - 1] = cum - prev
         prev = cum
     return mu
 
 
 def _load_cache(td, H):
-    import joblib
+    """读 path_sim 缓存。走 path_predict 的 mtime 缓存，避免每请求重读几十~上百 MB。"""
+    from trend.path_predict import load_pkl_cached
     fp = sim_path(td.period, H)
     if not os.path.exists(fp):
         return None
     try:
-        return joblib.load(fp)
+        return load_pkl_cached(fp)
     except Exception:
         return None
 
@@ -535,7 +549,10 @@ def simulate(td, code, as_of_index=None, H=26, n_paths=500, n_show=6, verbose=Fa
     reg, model_used = _models_for(b, i)
     if reg is None:
         return None
-    mu = _trend_increments(td, i, code, reg, Hh)
+    # 特征行只算一次：骨架增量与"当前波动档"都用它（原来各算一遍）
+    from trend.path_predict import features_row
+    xrow = features_row(td, i, code)
+    mu = _trend_increments(td, i, code, reg, Hh, xrow=xrow)
 
     # ---- P0：残差池按成熟度隔离 ----
     eps_all, vol_all, pmom_all = b["eps"], b["vol"], b["pmom"]
@@ -549,8 +566,6 @@ def simulate(td, code, as_of_index=None, H=26, n_paths=500, n_show=6, verbose=Fa
         return None                      # 当时没有足够的成熟残差，宁可不出图
 
     # 当前波动（只用 as_of 之前）
-    from trend.path_predict import features_row
-    xrow = features_row(td, i, code)
     sig_now = float(xrow[FEATURE_ORDER.index("vol_state")])
     if not np.isfinite(sig_now) or sig_now <= 0:
         sig_now = float(np.nanmedian(volpool))

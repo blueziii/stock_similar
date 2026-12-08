@@ -218,11 +218,13 @@ def struct_feats(d, i, cols=None):
     return out
 
 
-def stage_of(d, i, cols=None):
+def stage_of(d, i, cols=None, feats=None):
     """规则判定趋势阶段（返回字符串数组）。只用 as_of 之前的数据。
 
     阈值都用"这只股票自己的波动"做单位（回撤 / ATR·√20），避免牛熊环境下
     固定百分比阈值把绝大多数股票都判成同一个状态。
+
+    feats：可以传入已经算好的 `struct_feats(d, i, cols)`，避免重复计算（调用方常有）。
     """
     L = _win(d, i)
     if cols is not None:
@@ -234,7 +236,7 @@ def stage_of(d, i, cols=None):
     hi = np.nanmax(L, axis=0)
     dd = close / np.maximum(hi, 1e-9) - 1.0                 # 距窗口高点（log 比例）
     r20 = close / np.maximum(L[-21], 1e-9) - 1.0 if L.shape[0] > 21 else np.zeros(n)
-    f = struct_feats(d, i, cols)
+    f = feats if feats is not None else struct_feats(d, i, cols)
     hh, hl, lh, ll = f[:, 0] > 0.5, f[:, 1] > 0.5, f[:, 2] > 0.5, f[:, 3] > 0.5
     vol_exp = f[:, 11]
     atr = np.maximum(f[:, 9] / 100.0, 1e-4)                  # 相对 ATR

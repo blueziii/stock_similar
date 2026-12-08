@@ -73,6 +73,21 @@ def _p2(period):
         _P2[period] = P2Data(period, engine=E)
     return _P2[period]
 
+
+def _warm_periods(delay=3.0):
+    """后台预热另外两个周期：切到日线/月线时不用现等 DataSet 加载。
+
+    日线的 ohlc(144MB)+feat(72MB)+三套累积矩阵，首次加载要 2~3 秒，
+    期间任何请求都得等——预热把这段挪到启动后的空闲时间。纯只读加载，不影响正确性。
+    """
+    time.sleep(delay)
+    for p in ("d", "m"):
+        try:
+            _td(p)
+            _p2(p)
+        except Exception:
+            pass
+
 # ---- 数据更新 ----
 UPD = {"running": False, "step": "", "log": [], "ok": None,
        "started": None, "finished": None,
@@ -93,6 +108,38 @@ def _step_cost(name):
         if k in name:
             return v
     return 60
+
+
+# 趋势缓存（path_cache/path_sim/band z）在行情一更新就全部过期，现算一次要 30~60 秒
+# （日线更久）。放后台重建，用户就不用等"进入这个档位要现算一次"。
+_TREND_REBUILDING = {"on": False}
+
+
+def _rebuild_trend_async(reason=""):
+    if _TREND_REBUILDING["on"]:
+        return
+    _TREND_REBUILDING["on"] = True
+    try:
+        script = os.path.join(HERE, "..", "scripts", "rebuild_trend_cache.py")
+        if not os.path.exists(script):
+            return
+        env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+        UPD["log"].append("趋势缓存已过期，后台重建中（不影响看图，重建完自动生效）")
+        p = subprocess.Popen([sys.executable, script], stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, env=env, text=True,
+                             encoding="utf-8", errors="replace", bufsize=1)
+        for line in p.stdout:
+            line = (line or "").rstrip()
+            if not line:
+                continue
+            UPD["log"].append("趋势缓存｜" + line)
+            UPD["log"] = UPD["log"][-300:]
+        p.wait()
+        UPD["log"].append("趋势缓存重建完成")
+    except Exception as e:
+        UPD["log"].append("趋势缓存重建失败：%r" % (e,))
+    finally:
+        _TREND_REBUILDING["on"] = False
 
 
 _STEP_NAME = {"fetch": "抓取全量行情", "cache": "重建 日/周/月 缓存", "feat": "重建特征通道",
@@ -268,6 +315,9 @@ def _run_update(fast, only="", code=""):
     if ok:
         # 强制重载，让新数据生效
         E.sets.clear()
+        # 行情变了 → 趋势缓存全部过期。后台重训，别让用户第一次点开等 30~60 秒。
+        if os.environ.get("TREND_REBUILD_AFTER_UPDATE", "1") != "0":
+            threading.Thread(target=_rebuild_trend_async, daemon=True).start()
 
 
 @app.before_request
@@ -528,6 +578,9 @@ def trend_band():
 
 
 if __name__ == "__main__":
+    # 启动后后台预热日/月线（大约多占 600MB 内存，可用内存足够时很划算）
+    if os.environ.get("TREND_WARM", "1") != "0":
+        threading.Thread(target=_warm_periods, daemon=True).start()
     app.run(host="127.0.0.1", port=8600, threaded=True)
 
 

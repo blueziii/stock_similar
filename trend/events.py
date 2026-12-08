@@ -15,12 +15,16 @@
 import os
 import glob
 import json
+import threading
 
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 EVENT_DIR = os.path.join(ROOT, "data", "events")
+BOOK_CACHE = os.path.join(EVENT_DIR, "_book.pkl")
+# 落盘缓存的口径版本：特征定义变了就 bump
+BOOK_VERSION = "evbook-v1"
 
 TYPE_ID = {"业绩预告": 0, "减持": 1, "增持": 2, "回购": 3, "解禁": 4,
            "合同": 5, "重组": 6, "诉讼": 7, "问询": 8}
@@ -131,10 +135,59 @@ class EventBook:
 
 
 _book = None
+_lock = threading.Lock()
+
+
+def _files_sig(files=None):
+    """事件文件指纹（大小 + mtime），用来判断落盘缓存还能不能用。"""
+    parts = []
+    for fp in sorted(files or glob.glob(os.path.join(EVENT_DIR, "*.jsonl"))):
+        try:
+            st = os.stat(fp)
+        except OSError:
+            continue
+        parts.append(f"{os.path.basename(fp)}:{st.st_size}:{int(st.st_mtime)}")
+    return ";".join(parts)
+
+
+def _from_payload(d, n_events):
+    b = EventBook.__new__(EventBook)          # 跳过读 JSON，直接用反序列化好的数组
+    b.d = d
+    b.ok = bool(d)
+    b.n_events = int(n_events or 0)
+    return b
 
 
 def get_book(files=None):
+    """进程内单例 + 落盘缓存。
+
+    三个 jsonl 合计约 67MB，逐行解析要 1.8 秒——这是一个"每进程只该付一次"的成本，
+    但每次重启都要重付，页面第一请求就得等它。所以把解析结果按文件指纹落到
+    `data/events/_book.pkl`（约 20MB），重启时秒读；文件一变指纹就变，自动重建。
+    """
     global _book
-    if _book is None:
-        _book = EventBook(files)
-    return _book
+    if _book is not None:
+        return _book
+    with _lock:                                # 并发首访只建一次
+        if _book is not None:
+            return _book
+        sig = _files_sig(files)
+        if os.path.exists(BOOK_CACHE):
+            try:
+                import joblib
+                obj = joblib.load(BOOK_CACHE)
+                if obj.get("sig") == sig and obj.get("version") == BOOK_VERSION:
+                    _book = _from_payload(obj["d"], obj.get("n_events"))
+                    return _book
+            except Exception:
+                pass
+        b = EventBook(files)
+        try:
+            import joblib
+            os.makedirs(EVENT_DIR, exist_ok=True)
+            joblib.dump({"sig": sig, "version": BOOK_VERSION,
+                         "d": b.d, "n_events": b.n_events}, BOOK_CACHE)
+        except Exception:
+            pass
+        _book = b
+        return _book

@@ -82,13 +82,18 @@ def load_cal(period, W):
     return cal, allc
 
 
-def _cases(p2, code, as_of, W, n=6, L=None):
-    """最相似的 n 段：归一化收盘路径（比对段 + 之后 W 期）。"""
+def _cases(p2, code, as_of, W, n=6, L=None, cands=None):
+    """最相似的 n 段：归一化收盘路径（比对段 + 之后 W 期）。
+
+    cands：`predict()` 已经算好的候选片段。传进来就不再重复跑一遍全市场匹配
+    —— 日线上那是 1 秒级的重复计算（6000 只 × 1500 个窗口）。
+    """
     from engine import TMPL_LEN
     d = p2.d
     L = int(L or TMPL_LEN.get(d.period, 52))
     try:
-        _, cands = find_analogs(p2.E, d.period, code, as_of, top=max(40, n * 8), tmpl_len=L)
+        if cands is None:
+            _, cands = find_analogs(p2.E, d.period, code, as_of, top=max(40, n * 8), tmpl_len=L)
     except Exception:
         return []
     out, spans = [], []
@@ -119,6 +124,7 @@ def build_report(p2, code, as_of=None, W=None, top=30, cal_override=None, tmpl_l
     d = p2.d
     W = int(W or MAIN_H[d.period])
     rec = predict(p2, code, as_of=as_of, W=W, top=top, tmpl_len=tmpl_len)
+    cands = getattr(rec, "_cands", None)      # predict() 找好的候选片段，案例展示直接复用
     L = int(tmpl_len or TMPL_LEN.get(d.period, 52))
     j = int(d.idx[code])
 
@@ -217,8 +223,9 @@ def build_report(p2, code, as_of=None, W=None, top=30, cal_override=None, tmpl_l
         "symbol": code, "name": d.names[j], "industry": rec.industry,
         "as_of": rec.as_of, "horizon": W,
         "price": round(float(np.exp(d.Lg[int(rec.as_of_index), j])), 2),
-        # A：历史相似案例
-        "cases": _cases(p2, code, int(rec.as_of_index), W, L=L),
+        # A：历史相似案例（复用 predict() 已经找好的候选，别重跑一遍全市场匹配）
+        "cases": _cases(p2, code, int(rec.as_of_index), W, L=L,
+                        cands=cands),
         # B：基础风险估计（正式使用）—— EWMA 波动 + 个股自身历史分布
         "base": br_all,
         # 相似案例的风险数字：只作对照，不参与预测（V2.4 验收：没有增量信息）
