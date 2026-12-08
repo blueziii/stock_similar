@@ -80,6 +80,8 @@ body>*{position:relative;z-index:1}
 
 /* ---------- 更新数据的进度条 ---------- */
 .prog{display:inline-flex;align-items:center;gap:calc(7px * var(--k));font-family:var(--mono);font-size:calc(11px * var(--k))}
+/* 作者样式的 display 会盖掉浏览器对 [hidden] 的 display:none，必须显式关掉 */
+.prog[hidden]{display:none !important}
 .prog .ptrack{
   position:relative;display:inline-block;width:calc(96px * var(--k));height:5px;
   background:var(--rule-2);border-radius:1px;overflow:hidden;
