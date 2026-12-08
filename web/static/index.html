@@ -85,6 +85,26 @@ svg{display:block;width:100%;height:auto}
 .v2tab th{color:var(--gray);font-weight:600;font-size:12px;background:#fafafa}
 .v2tab tr:hover{background:#fdf7f6}
 .v2note{color:var(--gray);font-size:12.5px}
+/* ---- 动效（克制一点：只做入场、绘制、悬停反馈） ---- */
+@keyframes fadeUp{from{opacity:0;transform:translateY(7px)}to{opacity:1;transform:none}}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.45}}
+#result .rep-head{animation:fadeUp .32s ease-out both}
+#result .rep-grid{animation:fadeUp .38s ease-out both;animation-delay:.04s}
+#result #v2cases{animation:fadeUp .38s ease-out both;animation-delay:.10s}
+#result .rep-detail{animation:fadeUp .38s ease-out both;animation-delay:.16s}
+.rcard{transition:border-color .18s ease,box-shadow .18s ease,transform .18s ease}
+.rcard:hover{border-color:#d9dfe9;box-shadow:0 3px 10px rgba(20,30,50,.06);transform:translateY(-1px)}
+.case{transition:transform .2s ease,box-shadow .2s ease,border-color .2s ease}
+.case:hover{transform:translateY(-2px);box-shadow:0 4px 12px rgba(20,30,50,.07)}
+.v2tab tr{transition:background .14s ease}
+.seg button{transition:background .18s ease,color .18s ease,box-shadow .18s ease}
+.btn{transition:background .18s ease,color .18s ease,transform .12s ease,box-shadow .18s ease}
+.btn:active{transform:translateY(1px)}
+.pulseNode{animation:pulse 1.8s ease-in-out infinite}
+@media (prefers-reduced-motion: reduce){
+  #result *,#result *::before,#result *::after{animation:none !important}
+  .rcard,.case,.v2tab tr,.btn,.seg button{transition:none !important}
+}
 .v2notes{margin:10px 0 0;padding-left:20px;color:var(--gray);font-size:12.5px}
 .case-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
 @media(max-width:1100px){.case-grid{grid-template-columns:repeat(2,1fr)}}
@@ -466,6 +486,26 @@ function render(d) {
   loadTrendPath();
 }
 
+// ---------- 数字滚动（风险卡） ----------
+function countUp(el) {
+  if (!el || el.dataset.counted) return;
+  const txt = el.textContent.trim();
+  const m = txt.match(/^([+\-]?)(\d+(?:\.\d+)?)(.*)$/);
+  if (!m) return;
+  const sign = m[1], target = parseFloat(m[2]), tail = m[3];
+  if (!isFinite(target) || target === 0) return;
+  el.dataset.counted = '1';
+  const t0 = performance.now(), dur = 520;
+  const step = now => {
+    const k = Math.min(1, (now - t0) / dur);
+    const e = 1 - Math.pow(1 - k, 3);              // ease-out
+    el.textContent = sign + (target * e).toFixed(tail ? 1 : Math.max(0, (m[2].split('.')[1] || '').length)) + tail;
+    if (k < 1) requestAnimationFrame(step);
+    else el.textContent = txt;
+  };
+  requestAnimationFrame(step);
+}
+
 // ---------- 图上的加载遮罩 ----------
 function showChartLoad(msg) {
   const host = document.getElementById('chart1');
@@ -541,6 +581,7 @@ async function loadV2() {
     if (j.error) throw new Error(j.error);
     LASTV2 = j;
     side.innerHTML = v2side(j);
+    side.querySelectorAll('.rcard .v').forEach(countUp);
     cs.innerHTML = v2cases(j);
     dt.innerHTML = v2detail(j);
   } catch (e) {
@@ -765,12 +806,14 @@ function drawMain(el, d) {
     }
     let dp = `M ${X(0)} ${Y(px[0])}`;
     for (let i = 1; i < px.length; i++) dp += ` L ${X(i)} ${Y(px[i])}`;
-    s += `<path d="${dp}" fill="none" stroke="#8e44ad" stroke-width="2.8" opacity=".95"/>`;
+    s += `<path id="tpline" d="${dp}" fill="none" stroke="#8e44ad" stroke-width="2.8" opacity=".95"/>`;
     const stepLab = Math.max(1, Math.round(nodes.length / 4));
     nodes.forEach((q, i) => {
       const cx = X(q.step), cy = Y(q.price);
       const tip = `${q.date || ''}  第 ${q.step} ${d.unit}  价 ${q.price}  ${q.ret > 0 ? '+' : ''}${q.ret}%`;
-      s += `<circle cx="${cx}" cy="${cy}" r="2.6" fill="#8e44ad"><title>${tip}</title></circle>`;
+      const isEnd = i === nodes.length - 1;
+      s += `<circle cx="${cx}" cy="${cy}" r="${isEnd ? 3.4 : 2.6}" fill="#8e44ad"${isEnd ? ' class="pulseNode"' : ''}>`
+         + `<title>${tip}</title></circle>`;
       const isLast = i === nodes.length - 1;
       if (i % stepLab === 0 || isLast) {
         const lbl = `${q.ret > 0 ? '+' : ''}${q.ret.toFixed(1)}%`;
@@ -802,6 +845,18 @@ function drawMain(el, d) {
   s += `<text x="${X(xmin)}" y="${HH-5}" font-size="11.5" fill="#9aa0a6">${d.target.start.replace('W','-W')}</text>`;
   s += `</svg>`;
   el.innerHTML = s;
+  // 紫线描线动画（只在支持 getTotalLength 时做，失败不影响显示）
+  try {
+    const pl = el.querySelector('#tpline');
+    if (pl && pl.getTotalLength) {
+      const L = pl.getTotalLength();
+      pl.style.strokeDasharray = L;
+      pl.style.strokeDashoffset = L;
+      pl.getBoundingClientRect();
+      pl.style.transition = 'stroke-dashoffset .95s cubic-bezier(.22,.61,.36,1)';
+      pl.style.strokeDashoffset = 0;
+    }
+  } catch (e) {}
 }
 </script>
 </body>
