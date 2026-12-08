@@ -465,7 +465,13 @@ function legendHTML(t) {
       <span><i style="background:#c9bcd8"></i>波动范围 80%（该股 EWMA 波动放大到 k 期）</span>${real}
       <button type="button" class="lgbtn" id="bandToggle" style="margin-left:auto">换回模型路径</button>`;
   }
-  return `<span><i style="background:#6b3fa0"></i><b id="lgsimname">融合路径</b>（点线可切换）</span>
+  const baseNm = (() => {
+    try {
+      const sp = scenPaths(REND && REND.trendpath);
+      return (sp && sp[0] && sp[0].name) || '融合路径';
+    } catch (e) { return '融合路径'; }
+  })();
+  return `<span><i style="background:#6b3fa0"></i><b id="lgsimname">${baseNm}</b>（点线可切换）</span>
     <span><i style="background:repeating-linear-gradient(90deg,#4f6b78 0 5px,transparent 5px 8px)"></i>昨天的路径</span>
     <span><i style="background:repeating-linear-gradient(90deg,#9b7bc4 0 2px,transparent 2px 5px)"></i>今天的重预测</span>
     <span class="lgwrap"><i style="background:#cbbfe0"></i>其他可能${
@@ -561,8 +567,10 @@ function paintSimCaption() {
   const i = Math.max(0, Math.min(paths.length - 1, SCENIDX));
   const arr = paths[i].arr, a0 = arr[0].price, a1 = arr[arr.length - 1].price;
   const chg = (a1 / a0 - 1) * 100;
+  // 第一项图例永远指"融合路径"本身（选别的情景会体现在小按钮高亮和下面那句话里，
+  // 不能把这一项改成"可能 2"，否则就看不出基准线是谁了）
   const nm = document.getElementById('lgsimname');
-  if (nm) nm.textContent = paths[i].name;
+  if (nm) nm.textContent = paths[0].name;
   const R = tp.roll || null;
   let extra = '';
   if (R && R.has_prev) {
