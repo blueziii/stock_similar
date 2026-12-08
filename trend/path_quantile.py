@@ -61,13 +61,13 @@ def build_targets(td, H=60, stride=10, ks=None, min_hist=80, max_rows=None, seed
         Y[:, c] = v
     keep = np.isfinite(Y).any(1) & np.isfinite(P["X"]).any(1)
     X, Y = P["X"][keep], Y[keep]
-    i2, dates = i[keep], P["dates"][keep]
+    i2, dates, j2 = i[keep], P["dates"][keep], j[keep]
     if max_rows and len(X) > max_rows:
         rng = np.random.default_rng(seed)
         sel = rng.choice(len(X), size=max_rows, replace=False)
         sel.sort()
-        X, Y, i2, dates = X[sel], Y[sel], i2[sel], dates[sel]
-    return dict(X=X, Y=Y, didx=i2, dates=dates, ks=ks, features=P["features"])
+        X, Y, i2, dates, j2 = X[sel], Y[sel], i2[sel], dates[sel], j2[sel]
+    return dict(X=X, Y=Y, didx=i2, jidx=j2, dates=dates, ks=ks, features=P["features"])
 
 
 def winkler(y, lo, hi, alpha=0.2):
