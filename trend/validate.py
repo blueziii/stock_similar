@@ -26,10 +26,13 @@ sys.path.insert(0, ROOT)
 
 from trend.data import TrendData, CLS_NAMES, FEATURE_GROUP  # noqa: E402
 from trend.model import fit_predict, HAS_LGB  # noqa: E402
+from trend.calib import calibrate  # noqa: E402
 from trend import ENGINE_VERSION  # noqa: E402
 
 OUT = os.path.join(ROOT, "data", "trend")
-ABLATIONS = {"A": ("A",), "AB": ("A", "B"), "ABC": ("A", "B", "C")}
+ABLATIONS = {"A": ("A",), "AB": ("A", "B"), "ABC": ("A", "B", "C"),
+             "ABCD": ("A", "B", "C", "D")}
+CAL_GROUPS = ("ABC", "ABCD")     # 对这两组做概率校准对比
 
 
 def brier_multi(p, y):
@@ -137,6 +140,40 @@ def run(period="w", H=13, stride=2, folds=3, model="lgbm", tau_c=0.5,
                 fold["_pA"] = p
             if ab == "ABC":
                 fold["_test_p"] = p
+            if ab == "ABCD":
+                fold["_pABCD"] = p
+        # 相对 A 组 / 相对 ABC 的 CI
+        if "_pABCD" in fold:
+            gm2, lo2, hi2 = block_boot_ci(macro_f1_of, y[te_mask], fold["_pABCD"], fold["_test_p"],
+                                          didx[te_mask], L=2)
+            fold["gain_ABCD_vs_ABC"] = dict(mean=gm2, lo=lo2, hi=hi2)
+            line.append(f"    ABCD − ABC 的 Macro-F1 增量 {gm2:+.4f}  95%CI [{lo2:+.4f}, {hi2:+.4f}]")
+        # 概率校准（参数只用训练段内部切出的校准子段）
+        try:
+            import numpy as np2
+            tr_i = didx[tr_mask]
+            thr = float(np2.quantile(tr_i, 0.8))
+            fit_mask = tr_mask & (didx < thr)
+            cal_mask = tr_mask & (didx >= thr)
+            best_key = "ABCD" if "_pABCD" in fold else "ABC"
+            cols_best = [i for i, fn in enumerate(feats)
+                         if FEATURE_GROUP[fn] in ABLATIONS[best_key]]
+            if fit_mask.sum() > 20000 and cal_mask.sum() > 2000:
+                _, p_cal_only = fit_predict(model, X[fit_mask][:, cols_best], y[fit_mask],
+                                            X[cal_mask][:, cols_best], seed=seed)
+                p_best = fold["_pABCD"] if best_key == "ABCD" else fold["_test_p"]
+                calres = calibrate(p_cal_only, y[cal_mask], p_best, y[te_mask])
+                fold["calibration"] = dict(group=best_key, **calres)
+                line.append("    概率校准（" + best_key + "）："
+                            f"raw Brier={calres['raw']['brier']:.4f} → "
+                            f"temp={calres['temp']['brier']:.4f} / "
+                            f"prior={calres['prior']['brier']:.4f} / "
+                            f"temp+prior={calres['temp+prior']['brier']:.4f}"
+                            f"　先验基准={calres['prior_only']['brier']:.4f}"
+                            f"　(T={calres['params']['T']:.2f}, λ={calres['params']['lam']:.2f})")
+        except Exception as e:
+            line.append(f"    概率校准失败：{e}")
+
         # 相对 A 组的 CI（ABC 的增量价值）
         gm, lo, hi = block_boot_ci(macro_f1_of, y[te_mask], fold["_test_p"], fold["_pA"],
                                    didx[te_mask], L=2)
@@ -144,7 +181,7 @@ def run(period="w", H=13, stride=2, folds=3, model="lgbm", tau_c=0.5,
         line.append(f"    基准（只用训练集类别先验）macroF1={trivial['macro_f1']:.3f} "
                     f"MCC={trivial['mcc']:.3f} Brier={trivial['brier']:.3f}")
         line.append(f"    ABC − A 的 Macro-F1 增量 {gm:+.4f}  95%CI [{lo:+.4f}, {hi:+.4f}]")
-        fold.pop("_test_p", None); fold.pop("_pA", None)
+        fold.pop("_test_p", None); fold.pop("_pA", None); fold.pop("_pABCD", None)
         res["folds"].append(fold)
         print("\n".join(line), flush=True)
 

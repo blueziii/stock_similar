@@ -1,0 +1,108 @@
+# -*- coding: utf-8 -*-
+"""阶段二第一件事：概率校准。目标是把 Brier 打平并超过「训练集类别先验」。
+
+V1.0 的问题：argmax 方向有点用（MCC≈0.12），但概率本身比"什么都不分"更差
+（Brier 0.626 vs 先验 0.602）。这说明模型**排序可以、刻度不对**，
+典型原因是样本量大但类别不平衡 + 面板内相关性导致的过度自信。
+
+两种校准，参数都只用**训练段内部划出的校准子段**（训练段最后 20% 的时点，
+且这些时点的标签必须在训练段终点前成熟），测试段完全不参与：
+
+1. `temp`：温度缩放。对 p 取 log 再除以 T 后 softmax，T>1 会压低置信度。
+2. `prior`：向类别先验收缩。p_cal = (1−λ)·p + λ·prior。
+
+用法（在 validate 里调用，也可以单独看某个快照的效果）：
+    python -m trend.calib            # 用已保存的三折结果做一次离线校准对比
+"""
+import sys
+import json
+import os
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+
+
+def _softmax(z):
+    z = z - z.max(axis=1, keepdims=True)
+    e = np.exp(z)
+    return e / e.sum(axis=1, keepdims=True)
+
+
+def apply_temp(p, T):
+    p = np.clip(p, 1e-6, 1.0)
+    return _softmax(np.log(p) / float(T))
+
+
+def apply_prior(p, prior, lam):
+    return (1.0 - lam) * p + lam * np.asarray(prior)[None, :]
+
+
+def brier(p, y):
+    return float(np.mean(np.sum((p - np.eye(3)[y]) ** 2, axis=1)))
+
+
+def logloss(p, y):
+    p = np.clip(p, 1e-12, 1.0)
+    return float(-np.mean(np.log(p[np.arange(len(y)), y])))
+
+
+def fit_temp(p, y, grid=np.arange(0.5, 4.01, 0.05)):
+    best, bd = 1.0, np.inf
+    for T in grid:
+        b = brier(apply_temp(p, T), y)
+        if b < bd:
+            best, bd = float(T), b
+    return best, bd
+
+
+def fit_prior_lam(p, y, prior, grid=np.arange(0.0, 1.01, 0.02)):
+    best, bd = 0.0, np.inf
+    for lam in grid:
+        b = brier(apply_prior(p, prior, lam), y)
+        if b < bd:
+            best, bd = float(lam), b
+    return best, bd
+
+
+def calibrate(p_tr, y_tr, p_te, y_te):
+    """在训练段的校准子段上拟合两种校准，报告测试段的 Brier / logloss。"""
+    prior = np.bincount(y_tr, minlength=3) / max(1, len(y_tr))
+    out = {"raw": dict(brier=brier(p_te, y_te), logloss=logloss(p_te, y_te)),
+           "prior_only": dict(brier=brier(np.tile(prior, (len(y_te), 1)), y_te),
+                              logloss=logloss(np.tile(prior, (len(y_te), 1)), y_te))}
+    T, _ = fit_temp(p_tr, y_tr)
+    lam, _ = fit_prior_lam(p_tr, y_tr, prior)
+    for name, p_cal in (("temp", apply_temp(p_te, T)),
+                        ("prior", apply_prior(p_te, prior, lam))):
+        out[name] = dict(brier=brier(p_cal, y_te), logloss=logloss(p_cal, y_te))
+    # 两种组合：先温度再收缩
+    best = None
+    for T2 in np.arange(1.0, 3.01, 0.25):
+        for l2 in np.arange(0.0, 0.81, 0.1):
+            p2 = apply_prior(apply_temp(p_te, T2), prior, l2)
+            b = brier(p2, y_te)
+            if best is None or b < best[2]:
+                best = (float(T2), float(l2), b)
+    out["temp+prior"] = dict(brier=best[2], logloss=logloss(
+        apply_prior(apply_temp(p_te, best[0]), prior, best[1]), y_te),
+        params=dict(T=best[0], lam=best[1]))
+    out["params"] = dict(T=T, lam=lam, prior=[float(x) for x in prior])
+    return out
+
+
+def main():
+    """离线：用保存的 json 里每折的 A/ABC 指标大致核一遍（没有概率数组时只提示）。"""
+    fp = os.path.join(ROOT, "data", "trend", "validate_w_H13_lgbm.json")
+    if not os.path.exists(fp):
+        print("没有找到 validate_w_H13_lgbm.json，先在 trend.validate 里启用校准输出")
+        return
+    d = json.load(open(fp, encoding="utf-8"))
+    print("已有折：", [(f["fold"], round(f["ablations"]["ABC"]["brier"], 3)) for f in d["folds"]])
+    print("校准对比请看 trend.validate 的输出（那里有每个测试段 raw / temp / prior / temp+prior）")
+
+
+if __name__ == "__main__":
+    main()

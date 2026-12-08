@@ -27,6 +27,7 @@ sys.path.insert(0, ROOT)
 
 from engine import Engine  # noqa: E402
 from prediction_v2.data import P2Data  # noqa: E402
+from trend.events import get_book, FEATURES as EV_FEATURES  # noqa: E402
 
 CLS_NAMES = {0: "下跌", 1: "震荡", 2: "上涨"}
 
@@ -45,6 +46,9 @@ FEATURE_GROUP = {
     # --- C：量能与相对强度 ---
     "volratio": "C", "volratio_chg": "C", "amp20": "C",
     "rel_ind13": "C", "rel_ind26": "C", "breakout": "C",
+    # --- D：公告事件（业绩预告） ---
+    "ev_net90": "D", "ev_cnt90": "D", "ev_pos90": "D", "ev_neg90": "D",
+    "ev_net180": "D", "ev_last_sign": "D", "ev_last_str": "D", "ev_days": "D",
 }
 
 FEATURE_ORDER = list(FEATURE_GROUP.keys())
@@ -258,6 +262,14 @@ class TrendData:
             if ok.sum() < 50:
                 continue
             mf = self.market_feats(i)
+            book = get_book()
+            ev = {}
+            if book.ok:
+                ev = {k: np.full(self.N, np.nan, dtype=np.float32) for k in EV_FEATURES}
+                for j_, c_ in enumerate(d.codes):
+                    f = book.features(c_, d.dates[i])
+                    for k_, v_ in f.items():
+                        ev[k_][j_] = v_
             inf = self.industry_feats(i, k_of)
             sf = self.stock_feats(i, k_of)
             n_ok = int(ok.sum())
@@ -265,6 +277,8 @@ class TrendData:
             for c_, name in enumerate(FEATURE_ORDER):
                 if name in mf:
                     X[:, c_] = mf[name]
+                elif name in ev:
+                    X[:, c_] = ev[name][ok]
                 elif name in inf:
                     X[:, c_] = inf[name][ok]
                 else:
