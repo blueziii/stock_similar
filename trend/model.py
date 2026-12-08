@@ -20,7 +20,8 @@ except Exception:                                    # pragma: no cover
     HAS_LGB = False
 
 
-def make_model(kind="lgbm", seed=0, n_jobs=4):
+def make_model(kind="lgbm", seed=0, n_jobs=4, n_estimators=None):
+    """分类器工厂。n_estimators 只给折模型用（见 path_predict._fit_cls 的 trees 参数）。"""
     if kind == "logit":
         return Pipeline([
             ("imp", SimpleImputer(strategy="median")),   # LightGBM 自带缺失处理，logit 需要补
@@ -28,7 +29,10 @@ def make_model(kind="lgbm", seed=0, n_jobs=4):
             ("clf", LogisticRegression(max_iter=1000, class_weight="balanced", C=1.0)),
         ])
     from trend.backend import classifier
-    return classifier(n_jobs=n_jobs, seed=seed)
+    kw = {}
+    if n_estimators:
+        kw["n_estimators"] = int(n_estimators)
+    return classifier(n_jobs=n_jobs, seed=seed, **kw)
 
 
 def fit_predict(kind, Xtr, ytr, Xte, seed=0, n_jobs=4):

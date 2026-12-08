@@ -62,7 +62,7 @@ sys.path.insert(0, ROOT)
 from trend.data import TrendData, FEATURE_ORDER  # noqa: E402
 from trend.path_model import make_regressor  # noqa: E402
 from trend.path_predict import (load_or_build_panel, data_sig, events_sig,  # noqa: E402
-                                PANEL_H)
+                                PANEL_H, N_BLOCKS)
 
 OUT = os.path.join(ROOT, "data", "trend")
 BLOCKS = (2, 4, 8)
@@ -71,9 +71,9 @@ SIM_ETA = 0.15
 SIM_MAX_BIN = 64
 # 缓存口径版本：eps 定义、骨架训练方式、块长统计口径、抽样方式任一改动都要 bump
 # v3.1：训练目标补回"同日全市场截面去均值"（v3.0 漏掉，骨架会带上市场漂移）
-SIM_VERSION = "sim-v3.1-2026-12"
-# walk-forward 的样本外折数（第 0 段只做初始训练）
-N_BLOCKS = {"d": 2, "w": 3, "m": 3}
+# v3.2：产物里增加 params（stride/采样上限/折数…），签名改为覆盖全部输入
+SIM_VERSION = "sim-v3.2-2026-12"
+# 折数 N_BLOCKS 定义在 path_predict（分类器折要用同一份），这里从那里导入
 # 筛选后残差池的最小行数；不足就明确"当时没有足够成熟样本"
 MIN_POOL = 500
 # 条件化抽样时每个格子至少要有的行数
@@ -92,37 +92,52 @@ def sim_path(period, H):
     return os.path.join(OUT, f"path_sim_{period}_H{H}.pkl")
 
 
-def data_sig_full(td):
-    """行情 + 事件指纹。"""
-    return f"{data_sig(td)}|{events_sig()}"
+def build_params(period, H, stride, n_blocks, seed, max_train_rows, max_pool_rows,
+                 blocks=BLOCKS):
+    """一次构建的**全部输入参数**。存进 pkl，签名由它算出来。
+
+    以前签名只覆盖了「版本 + 行情 + 特征 + 折数 + 块长候选 + 轮数/学习率/max_bin/seed」，
+    漏了**事件文件**、**stride**、**max_train_rows / max_pool_rows**。
+    也就是说事件数据更新、或者改了采样上限，旧缓存会被误判为有效。
+    """
+    return dict(period=str(period), H=int(H), stride=int(stride), n_blocks=int(n_blocks),
+                blocks=[int(x) for x in blocks], seed=int(seed),
+                max_train_rows=int(max_train_rows), max_pool_rows=int(max_pool_rows))
 
 
-def cache_payload(td, H, n_blocks, blocks, seed):
+def cache_payload(td, params):
     """决定缓存能否复用的全部输入（字符串形式，同时存进 pkl 便于诊断）。"""
     from trend import ENGINE_VERSION
+    p = params
     return "|".join([
-        SIM_VERSION, ENGINE_VERSION, td.period, str(int(H)),
-        ",".join(FEATURE_ORDER), data_sig(td),
-        "nb=%d" % int(n_blocks), "blk=%s" % (tuple(blocks),),
+        SIM_VERSION, ENGINE_VERSION, p["period"], str(p["H"]),
+        ",".join(FEATURE_ORDER),
+        data_sig(td),                       # 行情
+        events_sig(),                       # 事件文件（原来漏了）
+        "stride=%d" % p["stride"],          # 采样步长（原来漏了）
+        "nb=%d" % p["n_blocks"], "blk=%s" % (tuple(p["blocks"]),),
         "rounds=%d" % SIM_ROUNDS, "eta=%s" % SIM_ETA, "max_bin=%d" % SIM_MAX_BIN,
-        "seed=%d" % int(seed),
+        "seed=%d" % p["seed"],
+        "max_train=%d" % p["max_train_rows"],   # 采样上限（原来漏了）
+        "max_pool=%d" % p["max_pool_rows"],     # 采样上限（原来漏了）
     ])
 
 
-def cache_sig(td, H, n_blocks, blocks, seed):
-    return hashlib.md5(cache_payload(td, H, n_blocks, blocks, seed).encode("utf-8")).hexdigest()
+def cache_sig(td, params):
+    return hashlib.md5(cache_payload(td, params).encode("utf-8")).hexdigest()
 
 
-def cache_ok(b, td, H, n_blocks=None, blocks=BLOCKS, seed=0):
-    """本地缓存是否还能用。返回 (ok, 原因)。"""
+def cache_ok(b, td, H=None):
+    """本地缓存是否还能用。返回 (ok, 原因)。签名覆盖全部输入参数。"""
     if not b:
         return False, "缓存为空"
-    nb = int(n_blocks if n_blocks is not None else b.get("n_blocks") or 0)
-    if not nb:
-        return False, "缓存没有折数信息（旧格式）"
-    want = cache_sig(td, H, nb, blocks, seed)
-    if b.get("sig") != want:
-        return False, "签名不一致（数据/特征/参数/版本变过）"
+    p = b.get("params")
+    if not isinstance(p, dict):
+        return False, "缓存没有参数记录（旧格式，需重建）"
+    if H is not None and int(p.get("H", -1)) != int(H):
+        return False, "档位不一致（缓存 H=%s）" % p.get("H")
+    if b.get("sig") != cache_sig(td, p):
+        return False, "签名不一致（行情/事件/特征/参数/版本变过）"
     for k in ("reg", "eps", "pool_didx", "vol", "pmom", "blocks"):
         if k not in b:
             return False, "缺少字段 %s" % k
@@ -374,9 +389,11 @@ def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True,
     if verbose:
         print(f"  块长选择：{choice['best']}（各块长的 AC 偏差见 JSON）", flush=True)
 
-    sig_payload = cache_payload(td, H, nb, BLOCKS, seed)
+    params = build_params(period, H, stride, nb, seed, max_train_rows, max_pool_rows)
+    sig_payload = cache_payload(td, params)
     out = dict(sig=hashlib.md5(sig_payload.encode("utf-8")).hexdigest(),
                sig_payload=sig_payload,
+               params=params,
                version=SIM_VERSION, features=list(FEATURE_ORDER), H=int(H), period=period,
                n_blocks=nb, stride=int(stride), seed=int(seed),
                reg=reg_final,                 # 实盘用：全部成熟数据

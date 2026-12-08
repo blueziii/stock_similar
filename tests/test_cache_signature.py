@@ -74,20 +74,43 @@ def test_sim_cache_accepts_good_cache():
 
 
 def test_sim_cache_rejects_param_change():
-    """改了块长候选/轮数/折数这类参数，签名必须变。"""
+    """折数 / stride / 两个采样上限任何一项变了，签名都必须变。"""
     from trend.path_sim import _load_cache, cache_ok, cache_sig
     t = td("w")
     b = _load_cache(t, H)
     require(b is not None, "没有 path_sim 缓存")
-    bad = copy.copy(b)
-    bad["sig"] = cache_sig(t, H, int(b["n_blocks"]) + 1, (2, 4, 8), 0)
-    ok, why = cache_ok(bad, t, H)
-    require(not ok, "折数变了，缓存还被认为是好的")
+    require(isinstance(b.get("params"), dict), "缓存里没有 params 记录（签名无法覆盖全部输入）")
+    for key, label in (("n_blocks", "折数"), ("stride", "stride"),
+                       ("max_train_rows", "训练行数上限"), ("max_pool_rows", "池行数上限")):
+        p2 = dict(b["params"])
+        p2[key] = int(p2[key]) + 1
+        bad = dict(b)
+        bad["sig"] = cache_sig(t, p2)
+        ok, _ = cache_ok(bad, t, H)
+        require(not ok, f"{label} 变了，缓存还被认为是好的")
     bad2 = copy.copy(b)
     bad2["features"] = list(b["features"])[:-2]
     ok2, why2 = cache_ok(bad2, t, H)
     require(not ok2, "特征清单变了，缓存还被认为是好的")
-    return why
+    return "折数/stride/两个采样上限/特征都在签名里"
+
+
+def test_sim_cache_signature_covers_events():
+    """事件文件变了，签名必须变（原来只吃了行情指纹）。"""
+    from trend.path_sim import _load_cache, cache_sig
+    import trend.path_sim as ps
+    t = td("w")
+    b = _load_cache(t, H)
+    require(b is not None and isinstance(b.get("params"), dict), "没有可用的缓存")
+    orig = ps.events_sig
+    ps.events_sig = lambda: "events:fake:0"
+    try:
+        s_fake = cache_sig(t, b["params"])
+    finally:
+        ps.events_sig = orig
+    require(s_fake != b["sig"], "事件文件变了，签名却没变")
+    require(ps.cache_sig(t, b["params"]) == b["sig"], "事件指纹恢复后签名应回到原值")
+    return "事件指纹已纳入签名"
 
 
 def test_sim_cache_rejects_missing_pool_index():

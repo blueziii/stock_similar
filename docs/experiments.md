@@ -3108,3 +3108,115 @@ fit_s, test_s = samples[:cut], samples[cut:]
 
 12 个档位的 `data/trend/roll_weight_*.json` 已按新口径重写。
 
+
+---
+
+# V3.4：三条"历史回放偷看未来"的路径（2026-12-09）
+
+用户复查后指出还有三处在历史回放时用到了未来信息，复核全部成立。这一轮不动模型结构，
+只改"每个输出到底用哪份参数"。
+
+## P0-1：波动带的分位数 z 用全量数据标定
+
+`calibrate_z()` 原来只用"标签成熟"当条件、把所有成熟样本一起算分位数；`ewma_band()` 虽然
+σ 只用 as_of 之前的收益，但 `ensure_z()` 直接返回**最新一版** z。于是回看 2024 年的波动带时，
+边界分位数里混进了 2025、2026 才发生的波动。
+
+改成**按时间分版本**：
+
+- `calibrate_z()` 产出 `versions`：第 v 版只用 `i + H <= as_of_max_v` 的样本标定；
+- 版本切点从"能凑够 5000 行的第一个成熟时刻"起等距取 6 个（`N_Z_VERSIONS`）；
+- 查询走新增的 `z_for(td, H, as_of_index)`：取 `as_of_max <= as_of` 的最后一版；
+- 早于第一版的时点返回 **None**（接口转成 409 + 明确说明），**不拿全量 z 顶替**；
+- `ewma_band()` 拿不到因果版本就返回 None；`predict()` 的浅紫带同样。
+
+实测（周线 26 档）：`as_of=390` 用 2025-08-22 那一版（as_of_max=339，37 万行样本）；
+`as_of=30` 返回 409「该时点还没有足够成熟的样本用于标定波动带」。
+
+顺带把 `test_band_coverage.py` 只验 k=1 的缺口补上：新增 `test_band_causal.py`，
+用**倒数第二版**标定去做样本外检验，逐期限 k=1/5/13/26 都查覆盖率。
+
+## P0-2：`path_predict.predict()` 还有一条全量模型的老路
+
+`predict()` 返回的内容里：
+- `sim`（紫线）早就走 walk-forward 折模型；
+- `roll` 从 sim 派生；
+- **`path`（节点插值线）却来自 `path_cache` 的全量回归模型**；
+- **`trend_state` / `state_proba` 来自全量分类器**；
+- `band` 还有上面那个问题。
+
+也就是说同一个接口里，紫线是因果的、节点线不是。用户的原话很准：
+"不要让旧的 path 被当成新的因果预测结果。"
+
+改法（统一到同一套时点视角）：
+
+| 输出 | 现在用什么 |
+|---|---|
+| `path` 节点 | `path_sim` 的折模型（`_models_for`），与紫线**同一套** |
+| `trend_state/proba` | `path_cache` 新增的**折分类器**（`_cls_for`，折边界与 path_sim 一致） |
+| `rank_pct`（相对强弱分位） | 同一个折模型（`_xsec_scores` 改走 `sim_predict`） |
+| `band` | `path_band.z_for` |
+| `roll.final` | 只作对照，`final_role=evaluation_only` |
+
+拿不到因果版本时，对应字段留空并带 `path_basis_source` / `cls_basis` 说明，**不拿全量模型顶替**。
+
+实测：
+- 实盘（最后一根）：`最终模型（训练到 2026-12-04）` / `最终分类器`
+- `as_of=390`：`折 3（训练截至 2025-04-04）` / `折分类器（训练截至 2025-04-04）`
+
+代价：`path_cache` 每个档位要多训 2~3 个折分类器。为控制时间，折分类器用 **120 棵树**
+（实盘仍是 250），差异记录在 `cls_blocks[*].trees`。12 档全量重建 **606 秒**。
+
+## P1-1：缓存签名漏了事件、stride、采样上限
+
+`cache_payload()` 原来只有「版本+引擎版本+特征+行情+折数+块长候选+轮数/学习率/max_bin/seed」，
+`data_sig_full()` 定义了却没用；`stride` / `max_train_rows` / `max_pool_rows` 也没进签名。
+于是**事件数据更新、或改了采样上限，旧缓存会被误判为有效**。
+
+改成参数记录化：`build_params()` 收集全部输入 → 存进 pkl 的 `params` → `cache_sig(td, params)`
+算 md5；`cache_ok()` 从缓存里读 `params` 重算，覆盖上述全部字段。`SIM_VERSION` bump 到 v3.2。
+新增两个测试：改 stride / 两个采样上限 / 事件指纹都必须让签名失效。
+
+## P1-2：`split_by_date` 缺 H 期 purge，且会在样本不足时"自评"
+
+两处：
+
+1. **没有 purge**：拟合段最后一条的真实结果（H 期后）可能落在检验段里。现在
+   `fit = [s for s in samples if s.i + purge < cut_date]`，`purge` 传 H。
+2. **唯一日期 < 3 时返回 `(samples, samples)`**：等于同一批数据既当拟合又当检验。现在直接
+   返回 `(None, None)`，调用方（`path_roll_shrink` / `fit_weight`）明确拒绝并打印原因。
+
+`fit_weight` 另外加了样本量闸门：拟合段或检验段任一 < 10 就 `w=0` 并写明原因
+（月线 H=12 原来给出 `w=0.8`，其实是"拟合=检验、共 8 个样本"的自评）。
+
+## P1-3：新 K 线仍然融合昨天的预测
+
+`roll_forward()` 一直把 `fuse(昨天, 今天)` 的结果当主路径，前端 `scenPaths()` 优先取 `roll.final`。
+现在：
+
+- 后端：`roll.final_role = "evaluation_only"`，`predict()` 明确返回 `primary_path: "sim"`；
+- 前端：`scenPaths()` 只用 `tp.sim.medoid`；昨天的路径画成虚线只作对照；
+- 文案：图例改「昨天的路径（只作对照，不参与今天的预测）」、结论条去掉"按 X% 继承"、
+  追踪面板的 chip 改「继承（仅评估）」。
+
+理由同 README P2 的结论：继承只用于评估，不用于生成。
+
+## 测试
+
+新增两个文件、11 个用例，总数 29 → 40：
+
+| 文件 | 守什么 |
+|---|---|
+| `tests/test_causal_api.py` | 历史 as_of 的 path/概率必须来自折模型；**篡改 as_of 之后全部价格，path/概率/紫线一字不差**；rank_pct 同源 |
+| `tests/test_band_causal.py` | z 版本有序且 `as_of_max <= as_of`；太早明确不可用；**逐期限 k=1/5/13/26 的样本外覆盖率** |
+
+`test_backtest_hygiene.py` 补了 purge 与"样本不足必须拒绝"。
+
+## 还没做（用户清单里的第三阶段）
+
+- 真实走势 vs medoid 的**波动聚集**对比（`path_sim_eval` 有雏形，未按新口径重跑）
+- **分市场环境**（牛/熊/震荡）的误差与方向命中
+- 紫线是否存在稳定的**排序增量**（`rankskill.py` 仍用旧面板口径）
+- API 职责统一（P2）：`path` / `sim` / `roll` / `band` 四个字段的口径已各自标注来源，
+  但还没有合并成一个"预测对象"
+

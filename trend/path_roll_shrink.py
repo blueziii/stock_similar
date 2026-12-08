@@ -97,13 +97,15 @@ def run(period="w", H=26, n_dates=20, n_stocks=10, n_paths=120, seed=7, save=Tru
     print(f"[shrink] {len(samples)} 个样本外样本，{samples[0]['as_of']} ~ {samples[-1]['as_of']}"
           f"（作废 {n_skip} 个：价格趋零/极端复权/残差不足）", flush=True)
 
-    # 按**唯一日期**切分：同一天有 8 只股票时，不能让切分点落在这 8 条中间
-    fit_s, test_s = split_by_date(samples, 2.0 / 3.0)
-    if not test_s:
-        print("检验段为空（唯一日期太少）")
+    # 按**唯一日期**切分 + H 期 purge：拟合段的真实结果必须完整落在检验段开始之前。
+    # 切不出来就明确拒绝，不拿同一批数据自评。
+    fit_s, test_s = split_by_date(samples, 2.0 / 3.0, purge=int(H))
+    if not fit_s or not test_s:
+        print(f"切不出可信的拟合/检验段（唯一日期不足，或 H={H} 期 purge 后某段太短）"
+              f"→ 这一档不给出结论", flush=True)
         return None
     print(f"  拟合段 {len(fit_s)}（~{fit_s[-1]['as_of']}）／检验段 {len(test_s)}"
-          f"（{test_s[0]['as_of']} ~，按唯一日期切）", flush=True)
+          f"（{test_s[0]['as_of']} ~，按唯一日期切，purge={H} 期）", flush=True)
 
     # 1) 全局 w：拟合段网格
     grid = [(w, err_of(w, fit_s)) for w in WGRID]

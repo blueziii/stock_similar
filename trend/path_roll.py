@@ -143,23 +143,31 @@ def load_weight(period, H):
     return {"w": 0.0, "source": "未拟合（默认 0，即完全用今天的重预测）"}
 
 
-def split_by_date(samples, frac=2.0 / 3.0):
-    """按**唯一交易日期**切分拟合/检验段，同一天绝不拆到两边。
+def split_by_date(samples, frac=2.0 / 3.0, purge=0, min_each=10):
+    """按**唯一交易日期**切分拟合/检验段，并做 **purge**。切不出来就返回 (None, None)。
 
-    旧实现是 `samples[:cut]`（按样本条数切）：同一天有 8 只股票时，切分点可能落在这 8 条
-    中间，于是同一天的样本同时出现在拟合段和检验段——那不是时间顺序样本外，是泄漏。
+    两条规则：
+    1. 同一天绝不拆到两边（原来按样本条数切，同一天 8 只股票会被切到两边）；
+    2. 拟合段最后一条的**真实结果**必须完整落在检验段开始之前：`i + purge < cut_date`。
+       否则拟合时用到了"测试开始之后才揭晓"的结果——预测窗口 H 期横跨切点的典型泄漏。
+       purge 应该传预测档位 H。
+
+    切不出来（唯一日期不足、purge 后某段太短）时返回 (None, None)：
+    **拒绝验收**比"把同一批数据既当拟合又当检验"诚实。
     """
     if not samples:
-        return [], []
+        return None, None
     samples = sorted(samples, key=lambda s: int(s.get("i", 0)))
     uniq = sorted({int(s.get("i", 0)) for s in samples})
     if len(uniq) < 3:
-        return samples, samples
+        return None, None
     k = int(round(len(uniq) * frac))
     k = max(1, min(len(uniq) - 1, k))
     cut_i = uniq[k]
-    fit_s = [s for s in samples if int(s.get("i", 0)) < cut_i]
+    fit_s = [s for s in samples if int(s.get("i", 0)) + int(purge) < cut_i]
     test_s = [s for s in samples if int(s.get("i", 0)) >= cut_i]
+    if len(fit_s) < int(min_each) or len(test_s) < int(min_each):
+        return None, None
     return fit_s, test_s
 
 
@@ -331,9 +339,12 @@ def fit_weight(period="w", H=26, codes=None, n_dates=18, n_paths=120, save=True,
         return float(np.mean(errs)) if errs else np.nan
 
     # 全局最优 w（前 2/3 拟合，后 1/3 检验）；按**唯一日期**切，同一天不拆开
-    fit_s, test_s = split_by_date(samples, 2.0 / 3.0)
-    if not test_s:
-        test_s = fit_s
+    fit_s, test_s = split_by_date(samples, 2.0 / 3.0, purge=int(H))
+    if not fit_s or not test_s:
+        if verbose:
+            print(f"[roll] 切不出可信的拟合/检验段（唯一日期不足，或 H={H} 期 purge 后太短）"
+                  f"→ 不给出权重，保持 w=0", flush=True)
+        return None
     grid = [(w, score(w, fit_s), score(w, test_s)) for w in WGRID]
     best = min(grid, key=lambda x: x[1] if np.isfinite(x[1]) else 9e9)
     # 按"昨天偏差"分档的最优 w：**只在拟合段上拟合**（原来用了全部样本，等于样本内自评）
@@ -419,6 +430,9 @@ def roll_forward(td, code, H, sim_now, as_of_index=None):
                 dev_pct=round(dev, 2) if dev is not None else None,
                 has_prev=bool(prev), prev_as_of=(prev or {}).get("as_of"),
                 inherited=old, fresh=new, final=fused,
+                # 2026-12 起：继承只用于评估/对照，**不参与**紫线生成。
+                # 页面主路径一律是 sim.medoid（今天的重预测）；final 只留给"继承到底有没有用"的评估。
+                final_role="evaluation_only",
                 weight_source=wcfg.get("source", ""), weight_n=wcfg.get("n"))
 
 

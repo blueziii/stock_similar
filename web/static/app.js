@@ -567,10 +567,9 @@ let SCENIDX = 0;
 // 图、图例、说明文字共用这一份路径清单（以前图只画 3 条、标签却按 6 条循环）
 function scenPaths(tp) {
   if (!tp || !tp.sim) return [];
-  const R = tp.roll || null;
-  const base0 = (R && R.final && R.final.length) ? R.final : tp.sim.medoid;
-  const nm0 = (R && R.has_prev) ? '融合路径（继承+重预测）' : '最有可能的样子';
-  return [{ name: nm0, arr: base0 }]
+  // 主路径**一律**是今天的重预测（sim.medoid）。
+  // 昨天的路径只作对照画一条虚线，不再参与生成——昨天错了，今天不该继续背着它。
+  return [{ name: '最有可能的样子', arr: tp.sim.medoid }]
     .concat((tp.sim.scenarios || []).slice(0, 3).map((sc, i) => ({ name: '可能 ' + (i + 1), arr: sc })));
 }
 
@@ -592,17 +591,18 @@ function paintSimCaption() {
   const i = Math.max(0, Math.min(paths.length - 1, SCENIDX));
   const arr = paths[i].arr, a0 = arr[0].price, a1 = arr[arr.length - 1].price;
   const chg = (a1 / a0 - 1) * 100;
-  // 第一项图例永远指"融合路径"本身（选别的情景会体现在小按钮高亮和下面那句话里，
-  // 不能把这一项改成"可能 2"，否则就看不出基准线是谁了）
+  // 第一项图例永远指主路径本身（选别的情景会体现在小按钮高亮和下面那句话里）
   const nm = document.getElementById('lgsimname');
   if (nm) nm.textContent = paths[0].name;
   const R = tp.roll || null;
   let extra = '';
   if (R && R.has_prev) {
-    extra = `　· 融合 w=<b>${(R.w * 100).toFixed(0)}%</b>（昨天偏差 ${R.dev_pct != null ? R.dev_pct + '%/' + R.bucket : '—'}）`
-      + `　· 冷灰蓝长虚线=昨天的路径，浅紫点线=今天的重预测`;
+    // 昨天的路径不再参与生成，只作对照：这里说清它的角色，避免被误读成"继承权重"
+    extra = `　· 冷灰蓝长虚线=昨天的路径（<b>只作对照，不参与今天的预测</b>）`
+      + `，浅紫点线=今天的重预测`
+      + (R.dev_pct != null ? `（昨天那一期偏了 ${R.dev_pct}%）` : '');
   } else if (R) {
-    extra = `　· 首次查看，今天这条就是重预测结果（下个周期起开始继承）`;
+    extra = `　· 首次查看，今天这条完全是重预测结果`;
   }
   cap.innerHTML = `正在看：<b>${paths[i].name}</b>（终点 ${a1.toFixed(2)}，${chg > 0 ? '+' : ''}${chg.toFixed(1)}%）`
     + extra
@@ -658,11 +658,11 @@ async function loadTrendPath() {
     if (LASTV2) { const dt2 = document.getElementById('v2detail'); if (dt2) dt2.innerHTML = v2detail(LASTV2); }
     const ol = document.getElementById('oneline');
     if (ol) {
-      const st = j.stage, mt = j.mtf, rw = j.roll;
+      const st = j.stage, mt = j.mtf;
       const a = [];
       if (st) a.push(st.label);
       if (mt && mt.verdict) a.push(mt.verdict);
-      if (rw && rw.has_prev) a.push(`紫线按 ${(rw.w * 100).toFixed(0)}% 继承昨天路径`);
+      // 继承已退出生成链路（只作评估/对照），结论条里不再出现"按 X% 继承"
       ol.textContent = a.join(' · ');
     }
     const sb = document.getElementById('stagebar');
@@ -799,7 +799,7 @@ async function loadTrack() {
       a.dir_hit != null ? `<span class="chip ${a.dir_hit >= 55 ? 'good' : (a.dir_hit <= 45 ? 'bad' : '')}">方向命中 ${a.dir_hit}%（抛硬币 50%）</span>` : '',
       a.mae_med != null ? `<span class="chip">路径误差中位 ${a.mae_med}pt</span>` : '',
       (j.roll && j.roll.all && j.roll.all.mae_new != null)
-        ? `<span class="chip ${(1 - j.roll.all.mae_final / j.roll.all.mae_new) > 0 ? 'good' : 'bad'}">继承${(1 - j.roll.all.mae_final / j.roll.all.mae_new) > 0 ? '更好' : '更差'} ${Math.abs((1 - j.roll.all.mae_final / j.roll.all.mae_new) * 100).toFixed(1)}%</span>`
+        ? `<span class="chip ${(1 - j.roll.all.mae_final / j.roll.all.mae_new) > 0 ? 'good' : 'bad'}">继承（仅评估）${(1 - j.roll.all.mae_final / j.roll.all.mae_new) > 0 ? '更好' : '更差'} ${Math.abs((1 - j.roll.all.mae_final / j.roll.all.mae_new) * 100).toFixed(1)}%</span>`
         : '',
       ...[...(j.health || []), ...((j.roll && j.roll.health) || [])]
         .filter(x => x.level !== 'info')
@@ -1178,7 +1178,7 @@ function drawMain(el, d) {
       text-anchor="middle" font-variant-numeric="tabular-nums">最高 ${hi.price.toFixed(2)}</text>`;
     const RW = (d.trendpath && d.trendpath.roll) || null;
     const rtxt = (RW && RW.has_prev)
-      ? `　融合 w=${(RW.w * 100).toFixed(0)}%（昨天偏差 ${RW.dev_pct != null ? RW.dev_pct + '%/' + RW.bucket : '—'}）` : '';
+      ? `　昨天的路径仅作对照（那一期偏了 ${RW.dev_pct != null ? RW.dev_pct + '%' : '—'}）` : '';
     s += `<circle cx="${X(last.step)}" cy="${Y(last.price)}" r="3.2" fill="#6b3fa0" class="pulseNode">
       <title>${paths[sel].name} 终点 ${last.price}（${((last.price / first.price - 1) * 100).toFixed(1)}%）${rtxt}${why ? '\n' + why : ''}</title></circle>`;
   }

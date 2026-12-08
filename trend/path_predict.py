@@ -41,6 +41,13 @@ CACHE_DIR = os.path.join(ROOT, "data", "trend")
 # 所以每个周期只需要一份面板文件，path_sim / path_band / path_quantile 共用。
 PANEL_H = {"d": 60, "w": 52, "m": 12}
 
+# walk-forward 的样本外折数（第 0 段只做初始训练）。
+# path_sim 的模型折、path_predict 的分类器折都用这一份，保证"路径"和"状态"是同一个时点视角。
+N_BLOCKS = {"d": 2, "w": 3, "m": 3}
+# 折分类器的树数：只用于历史回放展示，降到 120 可以把每档重建时间压掉一半左右。
+# 因果性由折边界保证，与超参无关；超参差异记录在缓存里（cls_blocks[*].trees）。
+CLS_FOLD_TREES = 120
+
 # ---------------- 大 pkl 的加载 ----------------
 # 曾经试过"按 mtime 缓存已反序列化的对象"（每请求可省 190+176ms），但 xgboost 的
 # Booster 不是线程安全的，threaded=True 下并发 predict 会让进程直接退出（无 traceback）。
@@ -170,16 +177,23 @@ def _xsec_scores(td, i, b, nodes, verbose=False):
                 if col is not None:
                     Xall[j_, col] = val
     scores = np.full((len(nodes), N), np.nan, dtype=np.float32)
+    from trend.path_sim import sim_predict          # Booster 走 inplace_predict，sklearn 走 predict
     for ci_, k in enumerate(nodes):
-        mdl = b["reg"].get(int(k))
+        mdl = b["reg"].get(int(k)) if isinstance(b, dict) else None
         if mdl is not None:
-            scores[ci_] = mdl.predict(Xall)
+            scores[ci_] = sim_predict(mdl, Xall)
     _XSEC[key] = (scores, Xall)
     return _XSEC[key]
 
 
 def rank_percentile(td, i, b, nodes, code):
-    """目标股票在每个节点的**截面分位**（0~100，越高=预计相对越强）。"""
+    """目标股票在每个节点的**截面分位**（0~100，越高=预计相对越强）。
+
+    b：传的是 `path_sim` 的因果模型（`{k: 模型}` 包装成 {"reg": ...}），
+    这样"相对强弱分位"与紫线用的是同一套模型；传 None 时返回 None。
+    """
+    if not b or not b.get("reg"):
+        return None
     nodes = sorted(b["reg"].keys())        # 用缓存里真实存在的节点，避免出现 None
     try:
         scores, _ = _xsec_scores(td, i, b, nodes)
@@ -489,6 +503,55 @@ def _panel_labels(td, P, H, c=0.5):
     return y
 
 
+def _fit_cls(X, YCLS, didx, ok_mask, col_mom, seed=0, n_jobs=6, trees=None):
+    """在 ok_mask 内按时间 80/20 切分，训三分类器并标定。返回 dict 或 None。
+
+    80/20 的切点取该 mask 内时点的 80% 分位；校准段对分类器是纯样本外。
+    trees：树数（折模型用 120，省重建时间；因果性靠折边界，不靠超参）。
+    """
+    sel = ok_mask & (YCLS >= 0)
+    if int(sel.sum()) < 5000:
+        return None
+    thr = float(np.quantile(didx[sel], 0.8))
+    fit_m = sel & (didx < thr)
+    cal_m = sel & (didx >= thr)
+    if int(fit_m.sum()) < 3000 or int(cal_m.sum()) < 200:
+        return None
+    prior = np.bincount(YCLS[fit_m], minlength=3) / max(1, int(fit_m.sum()))
+    edges = regime_edges(X[fit_m][:, col_mom])
+    cal = {"global": [1.0, 0.5], "groups": {}}
+    cls = make_model("lgbm", seed=seed, n_jobs=n_jobs, n_estimators=trees)
+    cls.fit(X[fit_m], YCLS[fit_m])
+    try:
+        p_cal = cls.predict_proba(X[cal_m])
+        g_cal = regime_of(X[cal_m][:, col_mom], edges)
+        cal = fit_grouped(p_cal, YCLS[cal_m], g_cal, prior)
+    except Exception:
+        pass
+    return dict(cls=cls, prior=prior, cal=cal, cal_edges=[float(v) for v in edges],
+                cal_col=int(col_mom), thr=thr, n_train=int(fit_m.sum()),
+                trees=(int(trees) if trees else None))
+
+
+def _cls_for(b, i):
+    """按 as_of 选分类器：折内用折模型，实盘用全量模型，太早返回 (None, 原因)。
+
+    返回的是一**整个 dict**（含 cls/prior/cal/cal_edges/cal_col），调用方直接取字段。
+    与 `path_sim._models_for` 同一套折边界，保证"路径模型"和"状态分类"是同一个时点视角。
+    """
+    blocks = b.get("cls_blocks") or []
+    if not blocks:
+        # 旧缓存没有折分类器：仍然给结果，但调用方要标注它非因果
+        return None, "该缓存没有折分类器（旧格式），趋势概率来自全量模型、非因果"
+    live_from = int(b.get("cls_causal_from") or 0)
+    if live_from and i >= live_from:
+        return b.get("cls_final") or None, "最终分类器（全部成熟数据）"
+    for sg in blocks:
+        if sg["start"] <= i < sg["end"]:
+            return sg, "折分类器（训练截至 %s）" % sg.get("first_date")
+    return None, "as_of 早于第一个样本外折，当时没有可用的因果分类器"
+
+
 def build_cache(td, H=13, seed=0, n_jobs=6, verbose=True, stride=None, dense=True,
                 neutral=None):
     """训练路径回归 + 状态分类，并固化分组概率标定，存盘。
@@ -507,7 +570,6 @@ def build_cache(td, H=13, seed=0, n_jobs=6, verbose=True, stride=None, dense=Tru
     X, didx, jidx = P["X"], P["didx"], P["jidx"]
     YCLS = _panel_labels(td, P, H)          # 分类标签随 H 变，不存面板里
     ok_tr = (didx + H <= td.T - 1) & (YCLS >= 0)
-    # 训练段内部切出末尾 20% 时点做概率校准（标签同样成熟）
     tr_i = didx[ok_tr]
     thr = float(np.quantile(tr_i, 0.8))
     fit_mask = ok_tr & (didx < thr)
@@ -532,38 +594,58 @@ def build_cache(td, H=13, seed=0, n_jobs=6, verbose=True, stride=None, dense=Tru
         if verbose:
             print(f"  节点 {k}: {int(sel.sum())} 行", flush=True)
     ycls = YCLS[ok_tr]
-    # ---- 分组概率标定（temp+prior，按市场 20 期动量分 5 档）----
     col_mom = FEATURE_ORDER.index("mkt_mom20")
-    prior = np.bincount(YCLS[fit_mask], minlength=3) / max(1, fit_mask.sum())
-    edges = regime_edges(X[fit_mask][:, col_mom])
-    cal_params = {"global": [1.0, 0.5], "groups": {}}
-    try:
-        cls_fit = make_model("lgbm", seed=seed, n_jobs=n_jobs)
-        cls_fit.fit(X[fit_mask], YCLS[fit_mask])
-        p_cal = cls_fit.predict_proba(X[cal_mask])
-        g_cal = regime_of(X[cal_mask][:, col_mom], edges)
-        cal_params = fit_grouped(p_cal, YCLS[cal_mask], g_cal, prior)
-        if verbose:
-            print(f"  标定：全局 T={cal_params['global'][0]:.2f} λ={cal_params['global'][1]:.2f}，"
-                  f"分组 {len(cal_params['groups'])} 个", flush=True)
-    except Exception as e:
-        if verbose:
-            print("  标定失败，退回默认 λ=0.5：", e)
-    # 直接用拟合段上的那个分类器：cal 段对它是纯样本外，标定不脏；省掉一次全量训练
-    cls = locals().get("cls_fit")
-    if cls is None:
-        cls = make_model("lgbm", seed=seed, n_jobs=n_jobs)
-        cls.fit(Xtr, ycls)
+    # ---- 全量分类器（实盘用）：训练段末尾 20% 时点做概率校准 ----
+    final_cls = _fit_cls(X, YCLS, didx, ok_tr, col_mom, seed=seed, n_jobs=n_jobs)
+    if final_cls is None:
+        raise RuntimeError("分类器训练样本不足")
+    prior = final_cls["prior"]
+    cal_params = final_cls["cal"]
+    edges = final_cls["cal_edges"]
+    cls = final_cls["cls"]
+    if verbose:
+        print(f"  标定：全局 T={cal_params['global'][0]:.2f} λ={cal_params['global'][1]:.2f}，"
+              f"分组 {len(cal_params['groups'])} 个", flush=True)
+    # ---- 折分类器（历史 as_of 用）：折边界与 path_sim 完全一致 ----
+    nb = N_BLOCKS.get(td.period, 3)
+    uidx = np.unique(didx)
+    cuts = np.array_split(uidx, nb + 1)
+    cls_blocks = []
+    for bi in range(1, nb + 1):
+        lo = int(cuts[bi][0])
+        hi = int(cuts[bi + 1][0]) if bi < nb else int(td.T)
+        m = (didx + H <= lo) & (YCLS >= 0)
+        r = _fit_cls(X, YCLS, didx, m, col_mom, seed=seed, n_jobs=n_jobs,
+                     trees=CLS_FOLD_TREES)
+        if r:
+            r.update(start=lo, end=hi, idx=bi, first_date=str(d.dates[min(lo, td.T - 1)]))
+            cls_blocks.append(r)
+            if verbose:
+                print(f"  折 {bi} 分类器：训练 {r['n_train']:,} 行（截至 {r['first_date']}）", flush=True)
+    # 折分类器的因果边界：全量分类器的训练标签最晚落在这一期（与 path_sim 的 reg_causal_from 同义）
+    _tr_idx = didx[ok_tr]
+    cls_causal_from = int(_tr_idx.max() + H) if _tr_idx.size else 0
     os.makedirs(CACHE_DIR, exist_ok=True)
     atomic_dump(dict(reg=reg, cls=cls, prior=prior, H=H, period=td.period,
                      features=list(FEATURE_ORDER), dense=bool(dense), neutral=bool(neutral),
                      cal=cal_params, cal_edges=[float(v) for v in edges],
                      cal_col=int(col_mom),
                      n_train=len(Xtr),
+                     # 因果：分类器也按折给，历史 as_of 不再用全量模型
+                     cls_final=dict(cls=cls, prior=prior, cal=cal_params,
+                                    cal_edges=[float(v) for v in edges], cal_col=int(col_mom)),
+                     cls_blocks=cls_blocks,
+                     cls_causal_from=cls_causal_from,
+                     cls_causal_at=(str(d.dates[min(cls_causal_from, td.T - 1)])
+                                    if cls_causal_from else ""),
+                     n_blocks=nb,
                      trained_at=time.time(),
                      sig=data_sig(td), esig=events_sig(),
                      version=ENGINE_VERSION), cache_path(td.period, H))
-    return dict(reg=reg, cls=cls, prior=prior)
+    return dict(reg=reg, cls=cls, prior=prior, cls_blocks=cls_blocks,
+                cls_final=dict(cls=cls, prior=prior, cal=cal_params,
+                               cal_edges=[float(v) for v in edges], cal_col=int(col_mom)),
+                cls_causal_from=cls_causal_from, n_blocks=nb)
 
 
 def cache_freshness(b, td, dense=True, neutral=None, max_age_days=7):
@@ -594,6 +676,9 @@ def cache_freshness(b, td, dense=True, neutral=None, max_age_days=7):
         return False, "节点密度变了"
     if bool(b.get("neutral", False)) != bool(neutral):
         return False, "训练口径变了"
+    # V3.4：分类器也必须是 walk-forward 的折模型，否则历史 as_of 会拿到"见过未来"的概率
+    if not b.get("cls_blocks"):
+        return False, "没有折分类器（历史时点会用全量模型，非因果）"
     return True, ""
 
 
@@ -619,15 +704,35 @@ def get_cache(td, H=13, max_age_days=7, verbose=False, dense=True, neutral=None)
 
 
 def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
-    """返回报告用的路径结构（价格 + 节点 + 趋势状态 + 概率）。"""
+    """返回报告用的路径结构（价格 + 节点 + 趋势状态 + 概率）。
+
+    **因果性（V3.4 起）**：所有输出都按 as_of 选模型，不再有"特征截到历史、模型却见过未来"的旧路径：
+      · 路径节点 → `path_sim` 的折模型（与紫线同一套，`_models_for`）
+      · 趋势概率 → `path_cache` 的折分类器（`_cls_for`）
+      · 波动带   → `path_band` 的分版本标定（`z_for`）
+    拿不到因果版本时对应字段留空并带 `*_basis` 说明，**不拿全量模型顶替**。
+    """
     d = td.d
     j = int(d.idx[code])
     ok = np.where(np.isfinite(d.Lg[:, j]))[0]
     i = int(ok[-1] if as_of_index is None else min(int(as_of_index), ok[-1]))
     b = get_cache(td, H=H, verbose=verbose, dense=True)
     x = features_row(td, i, code)
-    nodes = sorted(b["reg"].keys())
-    rs = predict_path(b["reg"], x)
+
+    # ---- 路径节点：只用 path_sim 的因果模型（与紫线同源）----
+    from trend.path_sim import (_load_cache as _load_sim, _models_for as _models_for_sim,
+                                cache_ok as _sim_cache_ok, sim_predict)
+    sim_b = _load_sim(td, H)
+    sim_ok, sim_why = _sim_cache_ok(sim_b, td, H)
+    reg_causal, path_basis = None, (sim_why or "没有 path_sim 缓存")
+    if sim_ok:
+        reg_causal, path_basis = _models_for_sim(sim_b, i)
+    want_nodes = dense_nodes(H) if b.get("dense", True) else nodes_for(H)
+    nodes, rs = [], {}
+    if reg_causal:
+        nodes = [int(k) for k in want_nodes if int(k) in reg_causal]
+        for k in nodes:
+            rs[int(k)] = float(sim_predict(reg_causal[int(k)], x.reshape(1, -1))[0])
     p0 = float(np.exp(d.Lg[i, j]))
     path = [{"step": 0, "price": round(p0, 2), "ret": 0.0, "excess": 0.0,
              "date": str(d.dates[i])}]
@@ -641,17 +746,18 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
     band_basis = None
     if band_info.get("enabled"):
         # 只在这档的区间**已通过验收**、且 z 已经离线标定时才下发浅紫带。
-        # 口径统一到 path_band.ewma_band（与页面上「看波动带」那个开关同一套数字），
-        # 不再另算一套 1.2816·vol_state·√k —— 同一只股票不该有两个波动带。
-        # 注意 try_z 只读不算：请求里绝不触发标定（那条路要几秒到几分钟）。
+        # 口径统一到 path_band.ewma_band（与页面上「看波动带」那个开关同一套数字）。
+        # 因果性：ewma_band 内部用 z_for(as_of) 取"当时能看到的那一版标定"，
+        # 拿不到就返回 None（历史太早的时点没有可用标定，不许拿全量 z 顶替）。
         try:
-            from trend.path_band import try_z, ewma_band
-            if try_z(td.period, H, td=td) is not None:
-                eb = ewma_band(td, code, H=H, as_of_index=i)
+            from trend.path_band import ewma_band
+            eb = ewma_band(td, code, H=H, as_of_index=i)
+            if eb is not None:
                 band = [{"step": 0, "lo": eb["price"], "hi": eb["price"]}]
                 band += [{"step": int(p["step"]), "lo": p["lo"], "hi": p["hi"]}
                          for p in eb["points"]]
-                band_basis = "path_band:EwmaBand（与「看波动带」同一个口径，σ=%.2f%%）" % eb["sigma_pct"]
+                band_basis = ("path_band:EwmaBand（口径统一，σ=%.2f%%，z 版本 %s）"
+                              % (eb["sigma_pct"], eb.get("z_version_date") or "最新"))
         except Exception:
             band = None
             band_basis = None
@@ -688,7 +794,8 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
         mtf = mtf_states(td.d, i, code)
     except Exception:
         mtf = None
-    rank_pct = rank_percentile(td, i, b, nodes, code)
+    rank_pct = rank_percentile(td, i, {"reg": reg_causal} if reg_causal else None,
+                               nodes, code)
     sim = None
     if _sw("TREND_PATH_SIM"):
         try:
@@ -729,18 +836,28 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
     except Exception:
         pass
     cond_scen, cond_meta = cond_scenarios(td, i, nodes, p0, rs)
-    probs = b["cls"].predict_proba(x.reshape(1, -1))[0]
-    # 概率标定：训练时固化的 temp+prior（按市场状态分组），不再用写死的 λ
-    pr = b.get("prior")
-    prior = np.asarray(pr if pr is not None else [1 / 3, 1 / 3, 1 / 3], dtype=float)
-    cal_all = b.get("cal") or {"global": [1.0, 0.5], "groups": {}}
-    # 分组标定经验证不稳定（V2.6 验收：三折里两折比全局差），所以**只用全局 temp+prior**
-    cal_params = {"global": cal_all["global"], "groups": {}}
-    edges = b.get("cal_edges") or []
-    ci = int(b.get("cal_col", FEATURE_ORDER.index("mkt_mom20")))
-    g = regime_of(np.array([x[ci]]), edges)
-    probs_cal = apply_grouped(probs.reshape(1, -1), g, cal_params, prior)[0]
-    cls_i = int(np.argmax(probs_cal))
+    # ---- 趋势概率：按 as_of 选分类器（折内用折模型）----
+    entry, cls_basis = _cls_for(b, i)
+    if entry is None and b.get("cls_blocks") is None:
+        # 旧缓存没有折分类器：仍然给结果，但明确标注非因果
+        entry = b
+        cls_basis = cls_basis or "旧缓存：全量分类器（非因果）"
+    if entry:
+        probs = entry["cls"].predict_proba(x.reshape(1, -1))[0]
+        pr = entry.get("prior")
+        prior = np.asarray(pr if pr is not None else [1 / 3, 1 / 3, 1 / 3], dtype=float)
+        cal_all = entry.get("cal") or {"global": [1.0, 0.5], "groups": {}}
+        # 分组标定经验证不稳定（V2.6 验收：三折里两折比全局差），所以**只用全局 temp+prior**
+        cal_params = {"global": cal_all.get("global", [1.0, 0.5]), "groups": {}}
+        edges = entry.get("cal_edges") or []
+        ci = int(entry.get("cal_col", FEATURE_ORDER.index("mkt_mom20")))
+        g = regime_of(np.array([x[ci]]), edges)
+        probs_cal = apply_grouped(probs.reshape(1, -1), g, cal_params, prior)[0]
+        cls_i = int(np.argmax(probs_cal))
+    else:
+        probs = probs_cal = None
+        cls_i = None
+        g = np.array([0])
     return {
         "status": "experimental",
         "path_basis": ("截面超额（水平按随机游走）" if neutral else "绝对收益（未扣市场）"),
@@ -756,13 +873,20 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
         "symbol": code,
         "name": d.names[j],
         "current_price": round(p0, 2),
-        "trend_state": CLS_NAMES[cls_i],
-        "state_proba": {CLS_NAMES[k]: round(float(probs_cal[k]), 3) for k in (0, 1, 2)},
-        "state_proba_raw": {CLS_NAMES[k]: round(float(probs[k]), 3) for k in (0, 1, 2)},
-        "calibration": {"method": "temp+prior（全局；分组标定经验证不稳定，未启用）",
-                        "regime": int(g[0]),
-                        "groups_fitted": len(cal_all.get("groups") or {}),
-                        "T": cal_params["global"][0], "lam": cal_params["global"][1]},
+        # 趋势状态：cls_i 为 None 时表示"该时点没有可用的因果分类器"，不编造
+        "trend_state": CLS_NAMES[cls_i] if cls_i is not None else None,
+        "state_proba": ({CLS_NAMES[k]: round(float(probs_cal[k]), 3) for k in (0, 1, 2)}
+                        if probs_cal is not None else None),
+        "state_proba_raw": ({CLS_NAMES[k]: round(float(probs[k]), 3) for k in (0, 1, 2)}
+                            if probs is not None else None),
+        "cls_basis": cls_basis,            # 这次用的是折分类器还是全量（因果性一眼可见）
+        "path_basis_source": path_basis,   # 路径节点用的是哪套模型
+        "primary_path": "sim",             # 页面主路径一律是 sim.medoid（继承已退出生成）
+        "calibration": ({"method": "temp+prior（全局；分组标定经验证不稳定，未启用）",
+                         "regime": int(g[0]),
+                         "groups_fitted": len(cal_all.get("groups") or {}),
+                         "T": cal_params["global"][0], "lam": cal_params["global"][1]}
+                        if probs_cal is not None else None),
         "path": path,
         "nodes": [int(k) for k in nodes],
         "validation": validation_summary(td.period, H),

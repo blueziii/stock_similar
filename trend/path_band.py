@@ -36,8 +36,12 @@ OUT = os.path.join(ROOT, "data", "trend")
 LAM = 0.94                  # EWMA 衰减（与 prediction_v2/baseline.py 一致）
 ALPHA = 0.2                 # 名义覆盖率 80%
 Z_SMOOTH = 5                # z 序列滑动平均窗口（只平滑参数，不动数据）
-# 标定口径版本：z 的算法、平滑窗口、口径常量任一改动都要 bump
-BAND_VERSION = "band-v2.0-2026-12"
+# 按时间分版本标定（因果）：每版只用 as_of 当时已成熟的样本
+MIN_Z_ROWS = 5000           # 一版至少要这么多行成熟样本
+MAX_Z_ROWS = 200000         # 单版抽样上限（分位数对样本量不敏感）
+N_Z_VERSIONS = 6            # 版本数
+# 标定口径版本：z 的算法、平滑窗口、分版本逻辑任一改动都要 bump
+BAND_VERSION = "band-v3.0-2026-12"
 
 
 def band_payload(td, H, stride=None):
@@ -224,14 +228,63 @@ def _zfile(period, H):
     return os.path.join(OUT, f"path_band_{period}_H{H}.json")
 
 
+def _smooth(a, w=Z_SMOOTH):
+    if len(a) <= w:
+        return a.copy()
+    pad = np.r_[np.full(w // 2, a[0]), a, np.full(w // 2, a[-1])]
+    return np.convolve(pad, np.ones(w) / w, mode="valid")
+
+
+def _z_table(d, ii, jj, sig, H, rng=None):
+    """用给定的一批 (时点, 股票, σ) 算 z_k 表（10%/90% 分位，逐 k 平滑）。
+
+    `ii + H` 必须都已成熟（调用方保证）。样本超过 MAX_Z_ROWS 时抽样——分位数对
+    样本量的敏感度很低，20 万行已经足够稳。
+    """
+    if rng is not None and ii.size > MAX_Z_ROWS:
+        sel = rng.choice(ii.size, size=MAX_Z_ROWS, replace=False)
+        sel.sort()
+        ii, jj, sig = ii[sel], jj[sel], sig[sel]
+    base = d.Lg[ii, jj].astype(np.float64)
+    z = []
+    for k in range(1, H + 1):
+        r = d.Lg[ii + k, jj].astype(np.float64) - base
+        u = r / (sig * np.sqrt(k))
+        u = u[np.isfinite(u)]
+        if u.size < 100:
+            z.append(dict(k=k, z_lo=float("nan"), z_hi=float("nan"), n=int(u.size)))
+            continue
+        lo, hi = np.percentile(u, [ALPHA * 100 / 2, 100 - ALPHA * 100 / 2])
+        z.append(dict(k=k, z_lo=float(lo), z_hi=float(hi), n=int(u.size)))
+    zl = np.array([q["z_lo"] for q in z], dtype=float)
+    zh = np.array([q["z_hi"] for q in z], dtype=float)
+    ok = np.isfinite(zl) & np.isfinite(zh)
+    if ok.any():                              # 只平滑有效段
+        idx = np.flatnonzero(ok)
+        zl_f = zl.copy()
+        zh_f = zh.copy()
+        zl_f[idx] = _smooth(zl[idx])
+        zh_f[idx] = _smooth(zh[idx])
+    else:
+        zl_f, zh_f = zl, zh
+    for q, a, b in zip(z, zl_f, zh_f):
+        q["z_lo_raw"], q["z_hi_raw"] = q["z_lo"], q["z_hi"]
+        q["z_lo"], q["z_hi"] = float(a), float(b)
+    return z
+
+
 def calibrate_z(period="d", H=60, stride=None, seed=0, verbose=True):
-    """把 z_k 标定出来并存盘：z_k = 训练集上 R_{t,k} / (σ_EWMA·√k) 的 10%/90% 分位。
+    """把 z_k 标定出来并存盘：z_k = R_{t,k} / (σ_EWMA·√k) 的 10%/90% 分位。
 
-    这一步不需要模型：只有 λ 和两个分位点。窗口用"所有标签已成熟的时点"，
-    不做样本内外切分——切分已在 path_band 的折里验过。
+    **按时间分版本**（V3.4 起的口径）：
+    第 v 版只用 `i + H <= as_of_max_v` 的样本标定，所以回看历史时点只能用"当时已成熟"的分位数。
+    以前只存一版（用全量成熟样本），结果是 2024 年的波动带里混进了 2025/2026 的波动信息。
 
-    面板走 `load_or_build_panel` 的落盘缓存（且 require_label=False，不截断最新行情），
-    所以数据更新后重新标定只要几秒，而不是重跑一遍特征工程。
+    版本切点从"能凑够 MIN_Z_ROWS 行的第一个成熟时刻"起等距取 N_Z_VERSIONS 个；
+    查询走 `z_for(td, H, as_of_index)`，取 `as_of_max <= as_of` 的最后一版；
+    as_of 早于第一版就返回 None——不拿全量 z 顶替。
+
+    面板走 `load_or_build_panel` 的落盘缓存（require_label=False，不截断最新行情）。
     """
     from trend.data import TrendData
     from trend.path_quantile import build_targets
@@ -244,40 +297,43 @@ def calibrate_z(period="d", H=60, stride=None, seed=0, verbose=True):
     d = td.d
     VOL = ewma_vol(d)
     i, j = P["didx"], P["jidx"]
-    # 只用标签成熟的时点（t+H 有真实数据）
-    mature = i + H < d.T
+    mature = i + H < d.T                      # 标签成熟
     sig = VOL[i[mature], j[mature]]
     ok = np.isfinite(sig) & (sig > 0)
     sig, ii, jj = sig[ok], i[mature][ok], j[mature][ok]
-    base = d.Lg[ii, jj]
-    z = []
-    for k in range(1, H + 1):
-        r = d.Lg[ii + k, jj].astype(np.float64) - base.astype(np.float64)
-        u = r / (sig * np.sqrt(k))
-        u = u[np.isfinite(u)]
-        lo, hi = np.percentile(u, [ALPHA * 100 / 2, 100 - ALPHA * 100 / 2])
-        z.append(dict(k=k, z_lo=float(lo), z_hi=float(hi), n=int(u.size)))
-    # 逐 k 的 z 是抽样估出来的，会有 ±0.05 级别的抖动，画成边界会出小台阶。
-    # 对 z 序列做窗口 5 的滑动平均（只平滑参数，不动任何一期数据），原始值一并留着。
-    zl = np.array([q["z_lo"] for q in z], dtype=float)
-    zh = np.array([q["z_hi"] for q in z], dtype=float)
+    if ii.size < MIN_Z_ROWS:
+        raise RuntimeError("成熟样本太少（%d 行），无法标定波动带" % ii.size)
+    rng = np.random.default_rng(seed)
+    mature_at = ii + H                        # 每行的成熟时刻
 
-    def _smooth(a, w=5):
-        if len(a) <= w:
-            return a.copy()
-        pad = np.r_[np.full(w // 2, a[0]), a, np.full(w // 2, a[-1])]
-        return np.convolve(pad, np.ones(w) / w, mode="valid")
+    # 版本切点：从"够 MIN_Z_ROWS 行的第一个成熟时刻"到最后一期，等距取 N_Z_VERSIONS 个
+    ms = np.sort(mature_at)
+    first_ok = int(ms[min(MIN_Z_ROWS, ms.size) - 1])
+    last = int(d.T - 1)
+    if first_ok > last:
+        first_ok = last
+    cuts = sorted({int(round(c)) for c in np.linspace(first_ok, last, N_Z_VERSIONS)})
+    versions = []
+    for c in cuts:
+        m = mature_at <= c
+        if int(m.sum()) < MIN_Z_ROWS:
+            continue
+        zt = _z_table(d, ii[m], jj[m], sig[m], H, rng=rng)
+        versions.append(dict(as_of_max=int(c), as_of_date=str(d.dates[min(c, d.T - 1)]),
+                             n=int(m.sum()), z=zt))
+    if not versions:
+        raise RuntimeError("没有一个版本凑够 %d 行成熟样本" % MIN_Z_ROWS)
 
-    zl_s, zh_s = _smooth(zl), _smooth(zh)
-    for q, a, b in zip(z, zl_s, zh_s):
-        q["z_lo_raw"], q["z_hi_raw"] = q["z_lo"], q["z_hi"]
-        q["z_lo"], q["z_hi"] = float(a), float(b)
+    latest = versions[-1]
     out = dict(period=period, H=H, stride=stride, alpha=ALPHA, lam=LAM,
                z_smooth=Z_SMOOTH, version=BAND_VERSION,
                sig=band_sig(td, H, stride), sig_payload=band_payload(td, H, stride),
                fitted_rows=int(sig.size),
                fitted_from=str(d.dates[int(i.min())]), fitted_to=str(d.dates[int(i.max())]),
-               calibrated_at=time.strftime("%Y-%m-%d %H:%M"), z=z)
+               calibrated_at=time.strftime("%Y-%m-%d %H:%M"),
+               versions=versions,                 # ← 按时间分版本（因果查询用这个）
+               n_versions=len(versions),
+               z=latest["z"])                     # 兼容字段：最新一版
     fp = _zfile(period, H)
     old = {}
     if os.path.exists(fp):
@@ -292,8 +348,9 @@ def calibrate_z(period="d", H=60, stride=None, seed=0, verbose=True):
     os.replace(tmp, fp)
     if verbose:
         ks = [1, max(1, H // 4), max(1, H // 2), H]
-        print(f"[band] 标定 {period} H={H}：{sig.size:,} 行；z（10%/90% 分位）")
-        for r in out["z"]:
+        print(f"[band] 标定 {period} H={H}：成熟样本 {sig.size:,} 行，"
+              f"{len(versions)} 个时间版本 {versions[0]['as_of_date']} ~ {versions[-1]['as_of_date']}")
+        for r in latest["z"]:
             if r["k"] in ks:
                 print(f"  k={r['k']:>3}  z_lo {r['z_lo']:+.3f}  z_hi {r['z_hi']:+.3f}"
                       f"  → 80% 区间约 ±{abs(r['z_lo'])*100:.1f}%·σ√k")
@@ -302,15 +359,23 @@ def calibrate_z(period="d", H=60, stride=None, seed=0, verbose=True):
 
 
 def try_z(period, H, td=None, stride=None):
-    """只读已标定的 z：签名对不上（数据更新过/口径变过）就返回 None，不在请求里现标。"""
+    """只读已标定的 z（多版本）：签名对不上（数据更新过/口径变过）就返回 None。
+
+    返回的 dict 里 `versions` 是**按时间分版本**的标定结果（见 calibrate_z），
+    查询某个历史时点要用 `z_for()`，不要直接用最新那版。
+    """
     fp = _zfile(period, H)
     if not os.path.exists(fp):
         return None
     try:
-        z = (json.load(open(fp, encoding="utf-8")) or {}).get("production_z")
+        obj = json.load(open(fp, encoding="utf-8")) or {}
     except Exception:
         return None
-    if not z or len(z.get("z") or []) != int(H):
+    z = obj.get("production_z")
+    if not z:
+        return None
+    vers = z.get("versions")
+    if not vers or len(vers[0].get("z") or []) != int(H):
         return None
     try:
         if td is None:
@@ -325,8 +390,29 @@ def try_z(period, H, td=None, stride=None):
     return z
 
 
+def z_for(td, H, as_of_index, stride=None):
+    """**因果**取 z：只用"标定截止时点 <= as_of"的那一版。
+
+    以前 ewma_band() 不管 as_of 都拿最新一版 z（用全量成熟样本标定的），
+    于是回看 2024 年的波动带时，边界分位数里混进了 2025、2026 才发生的波动。
+    现在每版 z 只用 `i + H <= 标定截止时点` 的样本，取 `as_of_max <= as_of` 的最后一版。
+    找不到合适的版本（as_of 太早、当时还凑不够成熟样本）就返回 None，**不拿全量 z 顶替**。
+    """
+    z = try_z(td.period, H, td=td, stride=stride)
+    if not z:
+        return None
+    best = None
+    for v in z.get("versions") or []:
+        try:
+            if int(v["as_of_max"]) <= int(as_of_index):
+                best = v
+        except Exception:
+            continue
+    return best
+
+
 def ensure_z(period, H, td=None, stride=None):
-    """取已标定的 z；没有或已过期就现标（几秒，面板走落盘缓存），保证接口随时可用。"""
+    """取已标定的 z；没有或已过期就现标（面板走落盘缓存，几秒），保证接口随时可用。"""
     z = try_z(period, H, td=td, stride=stride)
     if z is not None:
         return z
@@ -337,7 +423,9 @@ def ewma_band(td, code, H=60, as_of_index=None):
     """给一只股票、一个时点，算出"零漂移中心 + EWMA 波动带"的价格路径。
 
     中心 = 当前价（不涨不跌）；边界 = 当前价 × exp(z_k · σ · √k)，
-    σ 是该股自己的 EWMA(λ=0.94) 波动（只用 as_of 及之前的收益）。
+    σ 是该股自己的 EWMA(λ=0.94) 波动（只用 as_of 及之前的收益），
+    z_k 取**该时点当时能看到的那一版**标定（`z_for`）。
+    拿不到因果版本时返回 None（调用方必须处理，不要用全量 z 兜底）。
     """
     d = td.d
     j = int(d.idx[code])
@@ -352,8 +440,10 @@ def ewma_band(td, code, H=60, as_of_index=None):
             continue
         var = v ** 2 if not np.isfinite(var) else LAM * var + (1 - LAM) * v ** 2
     sigma = float(np.sqrt(var)) if np.isfinite(var) and var > 0 else np.nan
-    z = ensure_z(td.period, H, td=td)
-    zz = {(int(q["k"])): (float(q["z_lo"]), float(q["z_hi"])) for q in z["z"]}
+    zv = z_for(td, H, i)
+    if zv is None:
+        return None
+    zz = {(int(q["k"])): (float(q["z_lo"]), float(q["z_hi"])) for q in zv["z"]}
     pts = []
     for k in range(1, H + 1):
         lo_z, hi_z = zz.get(k, (-1.2816, 1.2816))
@@ -365,10 +455,13 @@ def ewma_band(td, code, H=60, as_of_index=None):
     return dict(symbol=code, name=d.names[j], as_of=str(d.dates[i]), as_of_index=int(i),
                 price=round(p0, 2),
                 horizon=int(H), sigma_pct=round(sigma * 100, 2), lam=LAM, alpha=ALPHA,
-                fitted_to=z.get("fitted_to"), n_fit=z.get("fitted_rows"),
-                calibrated_at=z.get("calibrated_at"), basis="path_band:EwmaBand",
-                points=pts,
-                note="中心是零漂移（不预测涨跌）；上下界是该股自身 EWMA 波动放大到 k 期的 80% 分位")
+                z_version_date=zv.get("as_of_date"),      # 这次用的是哪一版标定
+                z_version_max=int(zv.get("as_of_max")),
+                z_version_rows=zv.get("n"),
+                calibrated_at=time.strftime("%Y-%m-%d %H:%M"),
+                basis="path_band:EwmaBand", points=pts,
+                note=("中心是零漂移（不预测涨跌）；上下界是该股自身 EWMA 波动放大到 k 期的 "
+                      "80% 分位，分位数只用 as_of 当时已成熟的样本标定"))
 
 
 if __name__ == "__main__":

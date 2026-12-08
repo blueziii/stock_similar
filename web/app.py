@@ -549,7 +549,8 @@ def trend_band():
     """零漂移中心 + EWMA 波动带（P1-b 验证过的那套）。
 
     中心不预测涨跌（=当前价水平），上下界 = 当前价 × exp(z_k · σ · √k)，
-    σ 是该股自己的 EWMA(λ=0.94) 波动，z_k 由训练集标准化残差分位标定。
+    σ 是该股自己的 EWMA(λ=0.94) 波动，z_k 取**该时点当时能看到的那一版**标定
+    （按时间分版本，历史时点不会用上未来样本的分位数）。
     验收：日线 3/3 折、周线 2/3 折的 Winkler 优于常数分位区间，覆盖 76~84%（名义 80%）。
     """
     period = request.args.get("period", "w")
@@ -564,6 +565,10 @@ def trend_band():
         H = int(hv) if hv else 26
         as_of = int(av) if av else None
         out = ewma_band(td, code, H=H, as_of_index=as_of)
+        if out is None:
+            return jsonify({"error": "该时点还没有足够成熟的样本用于标定波动带"
+                                     "（历史时点只允许用当时已成熟的分位数）",
+                            "as_of_index": as_of, "horizon": H}), 409
         # 横轴日期（和数据里已有的那几期用真实日期，其余外推）
         try:
             from trend.path_predict import _future_dates
