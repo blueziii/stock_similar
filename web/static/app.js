@@ -466,9 +466,10 @@ function legendHTML(t) {
       <span><i style="background:#c9bcd8"></i>波动范围 80%（该股 EWMA 波动放大到 k 期）</span>${real}
       <button type="button" class="lgbtn" id="bandToggle" style="margin-left:auto">换回模型路径</button>`;
   }
-  return `<span><i style="background:#6b3fa0"></i><b id="lgsimname">紫线</b>（点线可切换）</span>
-    <span><i style="background:#a9a294"></i>昨天的路径</span>
-    <span><i style="background:#c2b0d8"></i>其他可能</span>
+  return `<span><i style="background:#6b3fa0"></i><b id="lgsimname">融合路径</b>（点线可切换）</span>
+    <span><i style="background:repeating-linear-gradient(90deg,#4f6b78 0 5px,transparent 5px 8px)"></i>昨天的路径</span>
+    <span><i style="background:repeating-linear-gradient(90deg,#9b7bc4 0 2px,transparent 2px 5px)"></i>今天的重预测</span>
+    <span><i style="background:#cbbfe0"></i>其他可能</span>
     <span id="lgband" style="display:none"><i style="background:#e6dbf0"></i>检验过的波动范围</span>${real}
     <button type="button" class="lgbtn" id="bandToggle" style="margin-left:auto">看波动带（零漂移）</button>`;
 }
@@ -555,7 +556,7 @@ function paintSimCaption() {
   let extra = '';
   if (R && R.has_prev) {
     extra = `　· 融合 w=<b>${(R.w * 100).toFixed(0)}%</b>（昨天偏差 ${R.dev_pct != null ? R.dev_pct + '%/' + R.bucket : '—'}）`
-      + `　· 灰虚线=昨天的路径，点线=今天的重预测`;
+      + `　· 冷灰蓝长虚线=昨天的路径，浅紫点线=今天的重预测`;
   } else if (R) {
     extra = `　· 首次查看，今天这条就是重预测结果（下个周期起开始继承）`;
   }
@@ -1070,15 +1071,17 @@ function drawMain(el, d) {
     const paths = scenPaths(d.trendpath);
     // 继承（昨天滚动过来）与今天重预测：各画一条细参考线
     if (ROLL && ROLL.has_prev) {
-      const rl = (arr, col, op, dash) => {
+      const rl = (arr, col, w, op, dash, tip) => {
         if (!arr || arr.length < 2) return '';
         let dd2 = `M ${X(arr[0].step)} ${Y(arr[0].price)}`;
         for (let i = 1; i < arr.length; i++) dd2 += ` L ${X(arr[i].step)} ${Y(arr[i].price)}`;
-        return `<path d="${dd2}" fill="none" stroke="${col}" stroke-width="1.3" opacity="${op}"
-          ${dash ? `stroke-dasharray="${dash}"` : ''}/>`;
+        return `<path d="${dd2}" fill="none" stroke="${col}" stroke-width="${w}" opacity="${op}"
+          ${dash ? `stroke-dasharray="${dash}"` : ''}><title>${tip}</title></path>`;
       };
-      s += rl(ROLL.inherited, '#a9a294', .8, '5 4');
-      s += rl(ROLL.fresh, '#ab8fc7', .75, '2 3');
+      s += rl(ROLL.inherited, '#4f6b78', 1.5, .9, '6 4',
+              `昨天的路径（${ROLL.prev_as_of || ''}，只作参考）`);
+      s += rl(ROLL.fresh, '#9b7bc4', 1.3, .8, '1.5 3',
+              '今天的重预测（不继承昨天）');
     }
     const sel = Math.max(0, Math.min(paths.length - 1, d.scenIdx | 0));
     const line = (arr, col, w, op, idx) => {
@@ -1088,7 +1091,7 @@ function drawMain(el, d) {
       return `<path data-scen="${idx}" d="${dd}" fill="none" stroke="${col}" stroke-width="${w}"
         opacity="${op}" style="cursor:pointer"/>`;
     };
-    paths.forEach((p, i) => { if (i !== sel) s += line(p.arr, '#c2b0d8', 1, .32, i); });
+    paths.forEach((p, i) => { if (i !== sel) s += line(p.arr, '#cbbfe0', 1, .26, i); });
     const cur = paths[sel].arr;
     // 主路径先垫一层极淡的粗线，让它从网格里浮起来
     if (cur && cur.length > 1) {
