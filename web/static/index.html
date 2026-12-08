@@ -208,6 +208,7 @@ body{background:#f6f7f9}
  background:#fbfcfd;color:#4b5563}
 .rpstat .chip.bad{border-color:#f0c9c4;background:#fdf6f5;color:#b03a3a}
 .rpstat .chip.good{border-color:#cfe6d8;background:#f4faf6;color:#1e8449}
+.rpstat .chip.warn{border-color:#f5e0b8;background:#fdf9f2;color:#9a6b1f}
 details.rep-fold{margin-top:18px;border:1px solid var(--line);border-radius:12px;padding:11px 15px;background:#fff}
 details.rep-fold>summary{cursor:pointer;font-size:13.5px;font-weight:600;color:#374151;list-style:none}
 details.rep-fold>summary::-webkit-details-marker{display:none}
@@ -880,7 +881,10 @@ async function loadTrack() {
       (j.roll && j.roll.all && j.roll.all.mae_new != null)
         ? `<span class="chip ${(1 - j.roll.all.mae_final / j.roll.all.mae_new) > 0 ? 'good' : 'bad'}">继承${(1 - j.roll.all.mae_final / j.roll.all.mae_new) > 0 ? '更好' : '更差'}：误差 ${j.roll.all.mae_final} vs 纯重预测 ${j.roll.all.mae_new}（${j.roll.all.n_both} 条线上样本）</span>`
         : '',
-      (j.roll && j.roll.verdict) ? `<span class="chip">${j.roll.verdict}</span>` : ''
+      (j.roll && j.roll.verdict) ? `<span class="chip">${j.roll.verdict}</span>` : '',
+      ...[...(j.health || []), ...((j.roll && j.roll.health) || [])].map(a =>
+        `<span class="chip ${a.level === 'bad' ? 'bad' : (a.level === 'warn' ? 'warn' : '')}">${
+          a.level === 'bad' ? '⚠ ' : (a.level === 'warn' ? '! ' : '')}${a.msg}</span>`)
     ].filter(Boolean);
     box.innerHTML = chips.join('');
   } catch (e) {
@@ -1225,6 +1229,11 @@ function drawMain(el, d) {
     paths.forEach((p, i) => { if (i !== sel) s += line(p.arr, '#c9a8dd', 1.1, .5, i); });
     const cur = paths[sel].arr;
     s += line(cur, '#8e44ad', 2.6, .97, sel);
+    // 悬停说明：把当前趋势阶段与结构原因带进每个节点
+    const ST = (d.trendpath && d.trendpath.stage) || null;
+    const why = ST ? `当时判断：${ST.label}｜高点${ST.hh ? '抬高' : (ST.lh ? '降低' : '—')}·`
+      + `低点${ST.hl ? '抬高' : (ST.ll ? '降低' : '—')}｜回调 ${ST.pullback_pct}%｜`
+      + `ATR 历史 ${ST.atr_rank} 分位${ST.false_break ? '｜疑似假突破' : ''}` : '';
     const first = cur[0], last = cur[cur.length - 1];
     const lastIdx = cur.length - 1, lastX = X(cur[lastIdx].step);
     const everyM = Math.max(1, Math.round((cur.length - 1) / 5));
@@ -1240,7 +1249,9 @@ function drawMain(el, d) {
       const above = (ord++ % 2 === 0);
       s += `<text x="${cx + (isLast ? -6 : 0)}" y="${above ? Y(q.price) - 8 : Y(q.price) + 14}"
         font-size="10.5" fill="#8e44ad" text-anchor="${isLast ? 'end' : 'middle'}"
-        font-variant-numeric="tabular-nums">${pct > 0 ? '+' : ''}${pct.toFixed(1)}%</text>`;
+        font-variant-numeric="tabular-nums">${pct > 0 ? '+' : ''}${pct.toFixed(1)}%`
+        + `<title>第 ${q.step} ${d.unit}后 · 价 ${q.price}（${pct > 0 ? '+' : ''}${pct.toFixed(1)}%）`
+        + `${why ? '\n' + why : ''}</title></text>`;
     });
     // 最高点：加一个点并标出手数
     let hi = cur[0];
@@ -1249,8 +1260,11 @@ function drawMain(el, d) {
       <title>这条路径最高 ${hi.price}（${((hi.price / first.price - 1) * 100).toFixed(1)}%，第 ${hi.step} ${d.unit}）</title></circle>`;
     s += `<text x="${X(hi.step)}" y="${Y(hi.price) - 13}" font-size="10.5" fill="#6b3b8f"
       text-anchor="middle" font-variant-numeric="tabular-nums">最高 ${hi.price.toFixed(2)}</text>`;
+    const RW = (d.trendpath && d.trendpath.roll) || null;
+    const rtxt = (RW && RW.has_prev)
+      ? `　融合 w=${(RW.w * 100).toFixed(0)}%（昨天偏差 ${RW.dev_pct != null ? RW.dev_pct + '%/' + RW.bucket : '—'}）` : '';
     s += `<circle cx="${X(last.step)}" cy="${Y(last.price)}" r="3.2" fill="#8e44ad" class="pulseNode">
-      <title>${paths[sel].name} 终点 ${last.price}（${((last.price / first.price - 1) * 100).toFixed(1)}%）</title></circle>`;
+      <title>${paths[sel].name} 终点 ${last.price}（${((last.price / first.price - 1) * 100).toFixed(1)}%）${rtxt}${why ? '\n' + why : ''}</title></circle>`;
   }
   // 真实后续
   const realBars = (d.target.real || []);

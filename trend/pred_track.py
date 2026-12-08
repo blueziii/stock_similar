@@ -171,7 +171,31 @@ def evaluate(period=None, recent_n=30, save=True):
         worse_err = recg["mae_med"] > allg["mae_med"] * 1.25
         verdict = ("近期在变差" if (worse_dir or worse_err) else
                    ("近期还算稳定" if not (worse_dir or worse_err) else "样本不足"))
+    # ---- 健康度告警：方向、稳定性、样本量 ----
+    alarms = []
+
+    def _alarm(level, msg):
+        alarms.append({"level": level, "msg": msg})
+
+    if allg:
+        if allg["dir_hit"] < 45:
+            _alarm("bad", "方向命中 %.1f%%，低于抛硬币" % allg["dir_hit"])
+        elif allg["dir_hit"] < 50:
+            _alarm("warn", "方向命中 %.1f%%，略低于抛硬币" % allg["dir_hit"])
+        if recg and allg.get("n", 0) >= 20:
+            if recg["dir_hit"] < allg["dir_hit"] - 8:
+                _alarm("warn", "最近 %d 条方向命中比总体低 %.1f 个百分点" %
+                       (recg["n"], allg["dir_hit"] - recg["dir_hit"]))
+            if recg["mae_med"] > allg["mae_med"] * 1.25:
+                _alarm("warn", "最近 %d 条路径误差比总体高 %.0f%%" %
+                       (recg["n"], (recg["mae_med"] / max(1e-9, allg["mae_med"]) - 1) * 100))
+    else:
+        _alarm("info", "还没有已结算的样本")
+    if len(items) < 30:
+        _alarm("info", "已结算样本只有 %d 条，结论暂不可靠（建议 ≥30）" % len(items))
+
     res = dict(period=period, n=len(rows), matured=len(items),
+               health=alarms,
                generated_at=time.strftime("%Y-%m-%d %H:%M"),
                all=allg, recent=recg, recent_n=min(recent_n, len(items)),
                verdict=verdict, worst=sorted(items, key=lambda x: -x["end_err"])[:5])
@@ -263,6 +287,16 @@ def evaluate_roll(recent_n=30, save=True):
         gain = (1 - a["mae_final"] / a["mae_new"]) * 100
         res["verdict"] = ("继承让误差降低 %.1f%%（线上样本 %d 条）" % (gain, a.get("n_both") or 0)
                           if gain > 0 else "继承暂时没有降低误差，需要更多样本")
+    ra = []
+    if a.get("mae_new") and a.get("mae_final"):
+        gain = (1 - a["mae_final"] / a["mae_new"]) * 100
+        if gain <= 0:
+            ra.append({"level": "warn", "msg": "继承没有降低误差（%.1f%%），考虑把 w 调回 0" % gain})
+        elif gain < 3:
+            ra.append({"level": "info", "msg": "继承收益微弱（%.1f%%）" % gain})
+    if (a.get("n_both") or 0) < 30:
+        ra.append({"level": "info", "msg": "继承可比样本只有 %d 条，需继续积累" % (a.get("n_both") or 0)})
+    res["health"] = ra
     if save:
         try:
             with open(os.path.join(ROOT, "data", "trend", "roll_track.json"), "w",

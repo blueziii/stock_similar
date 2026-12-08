@@ -302,6 +302,73 @@ def roll_forward(td, code, H, sim_now, as_of_index=None):
                 weight_source=wcfg.get("source", ""), weight_n=wcfg.get("n"))
 
 
+def seed(period="w", H=26, codes=None, back=14, step=1, verbose=True):
+    """批量生成快照链：对一批股票按时间升序跑一遍，让"线上样本"立刻有积累。
+
+    只做前向推理（不训练）。返回成功生成的快照数。
+    """
+    from trend.data import TrendData
+    from trend.path_sim import simulate
+    td = TrendData(period)
+    d = td.d
+    if codes is None:
+        rng = np.random.default_rng(11)
+        pool = [c for c in d.codes if np.isfinite(d.Lg[-1, int(d.idx[c])])]
+        codes = list(rng.choice(pool, size=min(8, len(pool)), replace=False))
+    idxs = list(range(max(90, d.T - 1 - back), d.T - 1, max(1, step)))
+    n_ok = 0
+    for c in codes:
+        for i in idxs:
+            try:
+                sim = simulate(td, c, as_of_index=i, H=H, n_paths=200)
+                if not sim:
+                    continue
+                r = roll_forward(td, c, H, sim, as_of_index=i)
+                record(period, c, dict(
+                    as_of=r["as_of"], p0=r["p0"], w=r["w"], bucket=r["bucket"],
+                    dev_pct=r["dev_pct"], prev_as_of=r["prev_as_of"],
+                    prev_new=[{"step": int(q["step"]), "price": float(q["price"])} for q in r["fresh"]],
+                    inherited=[{"step": int(q["step"]), "price": float(q["price"])} for q in r["inherited"]],
+                    final=[{"step": int(q["step"]), "price": float(q["price"])} for q in r["final"]],
+                    n_final=len(r["final"]), seeded=True,
+                    ts=time.strftime("%Y-%m-%d %H:%M")))
+                n_ok += 1
+            except Exception:
+                pass
+        if verbose:
+            print(f"  {c}: 累计 {n_ok} 条", flush=True)
+    print(f"[seed] {period} H={H}：{len(codes)} 只 × {len(idxs)} 个时点 → 写入 {n_ok} 条快照", flush=True)
+    return n_ok
+
+
+def snapshot_status():
+    """快照积累情况：文件数、总条数、覆盖股票数、时间跨度。"""
+    if not os.path.isdir(SNAP_DIR):
+        return {"files": 0, "rows": 0, "codes": 0}
+    files, rows, codes, spans = 0, 0, set(), []
+    for fn in os.listdir(SNAP_DIR):
+        if not fn.endswith(".jsonl"):
+            continue
+        files += 1
+        codes.add(fn[:-6])
+        with open(os.path.join(SNAP_DIR, fn), encoding="utf-8") as fh:
+            dates = []
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                rows += 1
+                try:
+                    dates.append(json.loads(line).get("as_of"))
+                except Exception:
+                    pass
+            if dates:
+                spans.append((min(dates), max(dates)))
+    return dict(files=files, rows=rows, codes=len(codes),
+                earliest=min((s[0] for s in spans), default=None),
+                latest=max((s[1] for s in spans), default=None))
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--period", default="w")
@@ -309,7 +376,16 @@ if __name__ == "__main__":
     ap.add_argument("--code", default=None)
     ap.add_argument("--fit", action="store_true")
     ap.add_argument("--dates", type=int, default=18)
+    ap.add_argument("--seed", action="store_true", help="批量生成快照链，积累线上样本")
+    ap.add_argument("--status", action="store_true", help="看快照积累情况")
+    ap.add_argument("--stocks", type=int, default=8)
+    ap.add_argument("--back", type=int, default=14)
     a = ap.parse_args()
+    if a.status:
+        print(json.dumps(snapshot_status(), ensure_ascii=False, indent=1))
+    if a.seed:
+        seed(a.period, a.H, back=a.back)
+        print(json.dumps(snapshot_status(), ensure_ascii=False, indent=1))
     if a.fit:
         fit_weight(a.period, a.H, n_dates=a.dates)
     if a.code:
