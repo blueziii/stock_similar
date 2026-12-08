@@ -467,9 +467,8 @@ function render(d) {
         <div id="chart1"></div>
         <div class="legend">
           <span><i style="background:#c0392b"></i>阳线</span><span><i style="background:#1e8449"></i>阴线</span>
-          <span><i style="background:#8e44ad"></i>代表性走势情景（粗线）</span>
+          <span><i style="background:#8e44ad"></i>代表性走势情景</span>
           <span><i style="background:#c9a8dd"></i>其他情景（6 条）</span>
-          <span><i style="background:#b9a6c9"></i>趋势骨架（无波动，点线）</span>
           <span><i style="background:#c0392b"></i>相似片段结局 25~75 分位（历史参考，与紫线同期）</span>
           <span><i style="background:#f0c9c4"></i>相似片段结局 10~90 分位</span>
           <span id="lgscen" style="display:none"><i style="background:#d9c6e8"></i>情景轨迹（残差重抽样，非概率）</span>
@@ -562,8 +561,8 @@ async function loadTrendPath() {
       const SM = j.sim || null;
       cap.innerHTML = `左：你选的 ${REND.target.L} ${REND.unit}真实K线　`
         + (SM
-          ? `右：<b>粗紫线=代表性走势情景</b>（从 ${SM.n_paths} 条里按终点收益/波动/回撤/距离选出的 medoid，逐期 ${SM.H} 点、块长 ${SM.block}）　`
-            + `<b>细紫线=其他情景</b>　<b>点线=趋势骨架</b>（无波动）　<span style="color:#b03a3a">情景不是概率、不是点预测</span>`
+          ? `右：<b>粗紫线=代表性走势情景</b>（逐期 ${SM.H} 点、块长 ${SM.block}、从 ${SM.n_paths} 条中取中心）　`
+            + `<b>细紫线=其他情景 6 条</b>　<span style="color:#b03a3a">情景不是概率、不是点预测</span>`
           : `右：<b>紫线=趋势模型价格路径</b>（当前价 × exp(预测的截面超额)，水平按随机游走）`)
         + (V2.ic_mean != null ? `　样本外 RankIC ${V2.ic_mean.toFixed(3)}` : '') + rp_txt;
     }
@@ -750,7 +749,6 @@ function drawMain(el, d) {
     if (SIM0) {
       (SIM0.medoid || []).forEach(q => ys.push(q.price));
       (SIM0.scenarios || []).forEach(sc => sc.forEach(q => ys.push(q.price)));
-      (SIM0.trend_path || []).forEach(q => ys.push(q.price));
     }
   }
   if (fc['10'] && d.showAnalog) ys.push(...fc['10'], ...fc['90']);
@@ -884,7 +882,6 @@ function drawMain(el, d) {
         ${dash ? `stroke-dasharray="${dash}"` : ''}/>`;
     };
     (SIM.scenarios || []).forEach(sc => { s += line(sc, '#c9a8dd', 1, .55); });
-    s += line(SIM.trend_path, '#8e44ad', 1.1, .5, '3 3');
     s += line(SIM.medoid, '#8e44ad', 2.6, .97);
     const md = SIM.medoid, last = md[md.length - 1], first = md[0];
     const everyM = Math.max(1, Math.round((md.length - 1) / 5));
