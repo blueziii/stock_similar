@@ -396,8 +396,12 @@ svg{display:block;width:100%;height:auto}
 @media (prefers-reduced-motion:reduce){
   #result *,#result *::before,#result *::after{animation:none !important}
   .kpi,.case,.v2tab td,.seg button,.ghost,.lgbtn,.mtfcard{transition:none !important}
-  /* 加载转圈是必要反馈，保留但放慢 */
-  .chload .ring{animation:chspin 1.7s linear infinite !important}
+  /* 加载转圈是必要反馈，系统开"减少动效"时也要转。上面 #result * 是 id 级选择器，
+     必须用同样带 id 的选择器才压得住——原来只写 .chload .ring，特异性 (0,2,0) 输给 (1,0,0)，
+     于是被 animation:none 关掉，看起来就是静态的 */
+  #result .chload .ring,
+  #pickerwrap .chload .ring,
+  .chload .ring{animation:chspin 1.6s linear infinite !important}
 }
 
 /* ============================ 窄屏 ============================ */
