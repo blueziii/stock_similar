@@ -806,7 +806,8 @@ function drawMain(el, d) {
     for (let i = n - 1; i >= 0; i--) dd += ` L ${X0(bd[i].step)} ${Y(bd[i].lo)}`;
     s += `<path d="${dd} Z" fill="#8e44ad" opacity=".13"/>`;
   }
-  if (tp) {
+  const useRank = !!(tp && d.trendpath.rank_pct && d.trendpath.rank_pct.length);
+  if (tp && !useRank) {
     // 节点之间用单调三次（Fritsch–Carlson）平滑连接：只是画法，中间点不是独立预测
     const H = d.horizon, nodes = tp;
     const xs = nodes.map(q => q.step), ys2 = nodes.map(q => q.price);
@@ -873,8 +874,7 @@ function drawMain(el, d) {
       s += `<text x="${W - pad.r + 34}" y="${pad.t - 4}" font-size="9.5" fill="#8e44ad">分位</text>`;
       let dp4 = `M ${X(rp[0].step)} ${Y2(rp[0].pct)}`;
       for (let i = 1; i < rp.length; i++) dp4 += ` L ${X(rp[i].step)} ${Y2(rp[i].pct)}`;
-      s += `<path d="${dp4}" fill="none" stroke="#8e44ad" stroke-width="2.2" opacity=".95"
-        stroke-dasharray="0"/>`;
+      s += `<path id="tpline" d="${dp4}" fill="none" stroke="#8e44ad" stroke-width="2.4" opacity=".95"/>`;
       rp.forEach(q => { s += `<circle cx="${X(q.step)}" cy="${Y2(q.pct)}" r="2.2" fill="#8e44ad">
         <title>${q.step} 期：相对强弱分位 ${q.pct}</title></circle>`; });
       const last = rp[rp.length - 1];
