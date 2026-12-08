@@ -10,7 +10,7 @@ app = Flask(__name__, static_folder=os.path.join(HERE, "static"), static_url_pat
 E = Engine("w")
 print("engine ready:", [(p, s.T, s.N) for p, s in E.sets.items()], flush=True)
 
-# ---- prediction_v2（独立预测/验证引擎，见 README「V2.1」~「V2.3」）----
+# ---- prediction_v2（独立预测/验证引擎，见 docs/experiments.md「V2.1」~「V2.3」）----
 sys.path.insert(0, os.path.join(HERE, ".."))
 _P2 = {}
 
