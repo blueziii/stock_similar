@@ -184,9 +184,10 @@ body{background:#f6f7f9}
 .kpi .s{font-size:11.5px;color:var(--gray);margin-top:5px;line-height:1.55}
 .kpinote{grid-column:1/-1;font-size:12px;color:var(--gray);background:#fbfcfd;border:1px dashed var(--line);
  border-radius:10px;padding:10px 13px;line-height:1.65}
-.segmini{width:auto;margin-left:auto}
-.segmini button{flex:none;padding:5px 11px;font-size:12px;border-radius:8px}
-.segmini button.on{background:#8e44ad;border-color:#8e44ad;color:#fff}
+.lgbtn{cursor:pointer;padding:3px 10px;border:1px solid #c9a8dd;border-radius:20px;color:#8e44ad;
+ font-size:11.5px;background:#faf6fd;user-select:none;transition:background .15s ease}
+.lgbtn:hover{background:#f0e6f8}
+#chart1 path[data-scen]:hover{stroke-width:2.4 !important;opacity:.95 !important}
 details.rep-fold{margin-top:18px;border:1px solid var(--line);border-radius:12px;padding:11px 15px;background:#fff}
 details.rep-fold>summary{cursor:pointer;font-size:13.5px;font-weight:600;color:#374151;list-style:none}
 details.rep-fold>summary::-webkit-details-marker{display:none}
@@ -534,16 +535,13 @@ function render(d) {
       <span class="sig ${sigCls}">${sigTxt}</span>
       <span id="tpbadge">模型倾向 计算中…</span>
       <span id="tpcap" class="vcap">正在载入未来路径…</span>
-      <span class="seg segmini" id="segLine">
-        <button data-m="sim" class="on">代表性情景</button>
-        <button data-m="median">中位路径</button>
-        <button data-m="rank">相对强弱</button>
-      </span>
+      <span class="lgbtn" id="lgscenToggle">看另外 6 种 ↻</span>
     </div>
     <div id="chart1"></div>
     <div class="legend">
       <span><i style="background:#c0392b"></i>阳线</span><span><i style="background:#1e8449"></i>阴线</span>
-      <span id="lgline"></span>
+      <span><i style="background:#8e44ad"></i><b id="lgsimname">最有可能的样子</b>（模拟，可点线切换）</span>
+      <span><i style="background:#c9a8dd"></i>另外 6 种可能</span>
       <span id="lgscen" style="display:none"><i style="background:#d9c6e8"></i>其他可能（模拟，非概率）</span>
       <span id="lgband" style="display:none"><i style="background:#e3d3f0"></i>经过检验的波动范围（仅日线）</span>
       ${(t.later && (t.real||[]).some(b=>b))?'<span><i style="background:#555"></i>该股真实后续</span>':''}
@@ -554,12 +552,9 @@ function render(d) {
       <div id="v2detail"><div class="idle">正在算…</div></div>
     </details>`;
   d.showAnalog = false;                // 相似片段的结局分布带已按需求移除（只保留模型路径与已检验区间）
-  d.lineMode = LINEMODE;
-  document.querySelectorAll('#segLine button').forEach(b => {
-    b.classList.toggle('on', b.dataset.m === LINEMODE);
-    b.onclick = () => applyLineMode(b.dataset.m);
-  });
-  paintLineLegend();
+  d.scenIdx = SCENIDX;
+  const tog = document.getElementById('lgscenToggle');
+  if (tog) tog.onclick = () => selectScen(SCENIDX + 1);
   REND = d;
   drawMain($('#chart1'), d);
   $('#v2w').onchange = () => { loadV2(); if (REND) { REND.horizon = +$('#v2w').value; delete REND.trendpath; loadTrendPath(); } };
@@ -608,6 +603,50 @@ function hideChartLoad() {
 
 // ---------- 趋势模型路径（紫色线）----------
 let REND = null;
+
+// 情景切换：0 = 最有可能的样子（medoid），1..6 = 另外 6 种
+let SCENIDX = 0;
+
+function scenPaths(tp) {
+  if (!tp || !tp.sim) return [];
+  return [{ name: '最有可能的样子', arr: tp.sim.medoid }]
+    .concat((tp.sim.scenarios || []).map((sc, i) => ({ name: '可能 ' + (i + 1), arr: sc })));
+}
+
+function paintSimCaption() {
+  const cap = document.getElementById('tpcap');
+  const tp = (REND && REND.trendpath) || null;
+  if (!cap || !tp || !tp.sim) return;
+  const paths = scenPaths(tp);
+  if (!paths.length) return;
+  const i = Math.max(0, Math.min(paths.length - 1, SCENIDX));
+  const arr = paths[i].arr, a0 = arr[0].price, a1 = arr[arr.length - 1].price;
+  const chg = (a1 / a0 - 1) * 100;
+  const nm = document.getElementById('lgsimname');
+  if (nm) nm.textContent = paths[i].name;
+  cap.innerHTML = `正在看：<b>${paths[i].name}</b>（终点 ${a1.toFixed(2)}，${chg > 0 ? '+' : ''}${chg.toFixed(1)}%）　`
+    + `点图上任意一条线，或点右边按钮，都能换一条　`
+    + `<span style="color:#b03a3a">都是“可能的样子”，不是预测、也不是概率</span>`;
+}
+
+function bindScenClicks() {
+  document.querySelectorAll('#chart1 path[data-scen]').forEach(p => {
+    p.style.cursor = 'pointer';
+    p.onclick = () => selectScen(+p.dataset.scen);
+  });
+}
+
+function selectScen(i) {
+  const tp = (REND && REND.trendpath) || null;
+  const n = scenPaths(tp).length;
+  if (!n) return;
+  SCENIDX = ((i % n) + n) % n;
+  REND.scenIdx = SCENIDX;
+  drawMain(document.getElementById('chart1'), REND);
+  bindScenClicks();
+  paintSimCaption();
+}
+
 async function loadTrendPath() {
   if (!REND || !OV || !CUR) return;
   const H = REND.horizon;
@@ -635,7 +674,8 @@ async function loadTrendPath() {
     if (j.band) { const lb = document.getElementById('lgband'); if (lb) lb.style.display = ''; }
     if (j.scenarios && j.scenarios.length) { const ls = document.getElementById('lgscen'); if (ls) ls.style.display = ''; }
     if (LASTV2) { const dt2 = document.getElementById('v2detail'); if (dt2) dt2.innerHTML = v2detail(LASTV2); }
-    if (cap) { REND.lineMode = LINEMODE; paintLineCaption(); }
+    paintSimCaption();
+    bindScenClicks();
   } catch (e) {
     hideChartLoad();
     if (cap) cap.innerHTML = `左：你选的 ${REND.target.L} ${REND.unit}真实K线　右：<b>紫色线=相似片段平均后续路径</b>`
@@ -804,18 +844,13 @@ function candles(bars, X, Y, bw) {  let s = '';
 }
 function drawMain(el, d) {
   const L = d.target.L, H = d.horizon, bars = d.target.ohlc || [], fc = d.forecast || {};
-  // 紫线模式：sim 代表性情景 / median 逐节点中位路径 / rank 相对强弱分位
-  let MODE = d.lineMode || 'sim';
-  if (MODE === 'sim' && !(d.trendpath && d.trendpath.sim)) MODE = 'median';
-  if (MODE === 'rank' && !(d.trendpath && d.trendpath.rank_pct)) MODE = 'median';
-  const W = 1280, HH = 470, pad = {l: 62, r: MODE === 'rank' ? 82 : 56, t: 16, b: 34};
+  const W = 1280, HH = 470, pad = {l: 62, r: 56, t: 16, b: 34};
   const xmin = -(L - 1), xmax = H;
   let ys = [];
   bars.forEach(b => { if (b) ys.push(b[1], b[2]); });
   const tp = (d.trendpath && d.trendpath.path && d.trendpath.path.length) ? d.trendpath.path : null;
-  const SIM = MODE === 'sim' ? (d.trendpath.sim || null) : null;
-  const RANKP = MODE === 'rank' ? (d.trendpath.rank_pct || []).filter(q => q.pct != null) : null;
-  if (tp && MODE === 'median') {
+  const SIM = (d.trendpath && d.trendpath.sim) ? d.trendpath.sim : null;
+  if (tp && !SIM) {
     tp.forEach(q => ys.push(q.price));
     if (d.trendpath.band) d.trendpath.band.forEach(q => ys.push(q.lo, q.hi));
   }
@@ -883,7 +918,7 @@ function drawMain(el, d) {
       s += `<path d="${dp2}" fill="none" stroke="#b58fd0" stroke-width="1" opacity=".55"/>`;
     });
   }
-  if (tp && d.trendpath.band && MODE === 'median') {
+  if (tp && d.trendpath.band && !SIM) {
     const bd = d.trendpath.band, n = bd.length;
     const X0 = i => X(i);
     let dd = `M ${X0(0)} ${Y(bd[0].hi)}`;
@@ -891,7 +926,7 @@ function drawMain(el, d) {
     for (let i = n - 1; i >= 0; i--) dd += ` L ${X0(bd[i].step)} ${Y(bd[i].lo)}`;
     s += `<path d="${dd} Z" fill="#8e44ad" opacity=".13"/>`;
   }
-  if (tp && MODE === 'median') {
+  if (tp && !SIM) {
     // 节点之间用单调三次（Fritsch–Carlson）平滑连接：只是画法，中间点不是独立预测
     const H = d.horizon, nodes = tp;
     const xs = nodes.map(q => q.step), ys2 = nodes.map(q => q.price);
@@ -945,48 +980,34 @@ function drawMain(el, d) {
     });
   }
   s += gapMarks(bars, i => X(xmin + i), Y, d.unit);
-  if (MODE === 'rank' && RANKP && RANKP.length > 1) {
-    const Y2 = v => scale(v, [0, 100], [HH - pad.b, pad.t]);
-    [0, 25, 50, 75, 100].forEach(v => {
-      s += `<text x="${W - pad.r + 38}" y="${Y2(v) + 3.5}" font-size="9.5" fill="#a97fc4"
-        text-anchor="start">${v}</text>`;
-    });
-    s += `<text x="${W - pad.r + 38}" y="${pad.t - 3}" font-size="9.5" fill="#8e44ad">分位</text>`;
-    let dp4 = `M ${X(RANKP[0].step)} ${Y2(RANKP[0].pct)}`;
-    for (let i = 1; i < RANKP.length; i++) dp4 += ` L ${X(RANKP[i].step)} ${Y2(RANKP[i].pct)}`;
-    s += `<path id="tpline" d="${dp4}" fill="none" stroke="#8e44ad" stroke-width="2.4" opacity=".95"/>`;
-    RANKP.forEach(q => {
-      s += `<circle cx="${X(q.step)}" cy="${Y2(q.pct)}" r="2.2" fill="#8e44ad">
-        <title>${q.step} ${d.unit}后：比 ${q.pct}% 的股票强</title></circle>`;
-    });
-    const lq = RANKP[RANKP.length - 1];
-    s += `<text x="${X(lq.step) - 3}" y="${Y2(lq.pct) - 8}" font-size="10.5" fill="#8e44ad"
-      text-anchor="end">第 ${lq.pct.toFixed(0)} 百分位</text>`;
-  }
   if (SIM) {
-    const line = (arr, col, w, op, dash) => {
+    const paths = [{ name: '最有可能的样子', arr: SIM.medoid }]
+      .concat((SIM.scenarios || []).map((sc, i) => ({ name: '可能 ' + (i + 1), arr: sc })));
+    const sel = Math.max(0, Math.min(paths.length - 1, d.scenIdx | 0));
+    const line = (arr, col, w, op, idx) => {
       if (!arr || arr.length < 2) return '';
       let dd = `M ${X(arr[0].step)} ${Y(arr[0].price)}`;
       for (let i = 1; i < arr.length; i++) dd += ` L ${X(arr[i].step)} ${Y(arr[i].price)}`;
-      return `<path d="${dd}" fill="none" stroke="${col}" stroke-width="${w}" opacity="${op}"
-        ${dash ? `stroke-dasharray="${dash}"` : ''}/>`;
+      return `<path data-scen="${idx}" d="${dd}" fill="none" stroke="${col}" stroke-width="${w}"
+        opacity="${op}" style="cursor:pointer"/>`;
     };
-    (SIM.scenarios || []).forEach(sc => { s += line(sc, '#c9a8dd', 1, .55); });
-    s += line(SIM.medoid, '#8e44ad', 2.6, .97);
-    const md = SIM.medoid, last = md[md.length - 1], first = md[0];
-    const everyM = Math.max(1, Math.round((md.length - 1) / 5));
-    md.forEach((q, idx) => {
-      if (idx === 0 || idx % everyM === 0 || idx === md.length - 1) {
+    paths.forEach((p, i) => { if (i !== sel) s += line(p.arr, '#c9a8dd', 1.1, .5, i); });
+    const cur = paths[sel].arr;
+    s += line(cur, '#8e44ad', 2.6, .97, sel);
+    const first = cur[0], last = cur[cur.length - 1];
+    const everyM = Math.max(1, Math.round((cur.length - 1) / 5));
+    cur.forEach((q, idx) => {
+      if (idx === 0 || idx % everyM === 0 || idx === cur.length - 1) {
         const pct = (q.price / first.price - 1) * 100;
         const above = idx % 2 === 0;
-        const anch = idx === md.length - 1 ? 'end' : 'middle';
+        const anch = idx === cur.length - 1 ? 'end' : 'middle';
         s += `<text x="${X(q.step)}" y="${above ? Y(q.price) - 7 : Y(q.price) + 13}"
           font-size="10.5" fill="#8e44ad" text-anchor="${anch}"
           font-variant-numeric="tabular-nums">${pct > 0 ? '+' : ''}${pct.toFixed(1)}%</text>`;
       }
     });
     s += `<circle cx="${X(last.step)}" cy="${Y(last.price)}" r="3.2" fill="#8e44ad" class="pulseNode">
-      <title>代表性情景终点 ${last.price}（${((last.price / first.price - 1) * 100).toFixed(1)}%）</title></circle>`;
+      <title>${paths[sel].name} 终点 ${last.price}（${((last.price / first.price - 1) * 100).toFixed(1)}%）</title></circle>`;
   }
   // 真实后续
   const realBars = (d.target.real || []);
