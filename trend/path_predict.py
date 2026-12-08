@@ -25,7 +25,7 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "web"))
 
 from trend.data import TrendData, FEATURE_ORDER  # noqa: E402
-from trend.path_model import nodes_for, make_regressor, predict_path  # noqa: E402
+from trend.path_model import nodes_for, dense_nodes, make_regressor, predict_path  # noqa: E402
 from trend.model import make_model  # noqa: E402
 from trend.calib import (fit_grouped, apply_grouped, regime_edges,  # noqa: E402
                          regime_of)
@@ -149,10 +149,13 @@ def features_row(td, i, code):
     return x
 
 
-def build_cache(td, H=13, seed=0, n_jobs=6, verbose=True):
+def build_cache(td, H=13, seed=0, n_jobs=6, verbose=True, stride=None, dense=True):
+    """stride 默认按周期取：周线 3、日线 10、月线 1（日线按 3 会生成 300 万行，没必要）。"""
     """用全部"标签已成熟"的样本训练路径回归 + 状态分类，并固化分组概率标定，存盘。"""
     d = td.d
-    P = td.panel(H=H, stride=3)
+    if stride is None:
+        stride = {"d": 10, "w": 3, "m": 1}.get(td.period, 3)
+    P = td.panel(H=H, stride=stride, min_hist=min(80, max(40, H)))
     X, didx, jidx = P["X"], P["didx"], P["jidx"]
     ok_tr = didx + H <= td.T - 1
     # 训练段内部切出末尾 20% 时点做概率校准（标签同样成熟）
@@ -162,7 +165,8 @@ def build_cache(td, H=13, seed=0, n_jobs=6, verbose=True):
     cal_mask = ok_tr & (didx >= thr)
     Xtr = X[ok_tr]
     reg = {}
-    for k in nodes_for(H):
+    node_list = dense_nodes(H) if dense else nodes_for(H)
+    for k in node_list:
         y = np.full(len(didx), np.nan)
         ok = didx + k < td.T
         idx = didx[ok] + k
@@ -198,6 +202,7 @@ def build_cache(td, H=13, seed=0, n_jobs=6, verbose=True):
     os.makedirs(CACHE_DIR, exist_ok=True)
     import joblib
     joblib.dump(dict(reg=reg, cls=cls, prior=prior, H=H, period=td.period,
+                     features=list(FEATURE_ORDER), dense=bool(dense),
                      cal=cal_params, cal_edges=[float(v) for v in edges],
                      cal_col=int(col_mom),
                      n_train=len(Xtr),
@@ -206,19 +211,29 @@ def build_cache(td, H=13, seed=0, n_jobs=6, verbose=True):
     return dict(reg=reg, cls=cls, prior=prior)
 
 
-def get_cache(td, H=13, max_age_days=7, verbose=False):
+def get_cache(td, H=13, max_age_days=7, verbose=False, dense=True):
+    """取模型缓存；特征清单/列数不一致（代码改过特征集）或过期就重建。"""
     fp = cache_path(td.period, H)
     if os.path.exists(fp):
         try:
             import joblib
             b = joblib.load(fp)
-            if time.time() - b.get("trained_at", 0) < max_age_days * 86400:
+            fresh = time.time() - b.get("trained_at", 0) < max_age_days * 86400
+            same_feats = list(b.get("features") or []) == list(FEATURE_ORDER)
+            same_mode = bool(b.get("dense", False)) == bool(dense)
+            ncol_ok = all(getattr(m, "n_features_in_", len(FEATURE_ORDER)) == len(FEATURE_ORDER)
+                          for m in (b.get("reg") or {}).values())
+            if fresh and same_feats and ncol_ok and same_mode:
                 return b
+            if verbose:
+                why = ("特征集变了" if not same_feats or not ncol_ok
+                       else "节点密度变了" if not same_mode else "缓存过期")
+                print(f"缓存 {os.path.basename(fp)} {why}，重建", flush=True)
         except Exception:
             pass
     if verbose:
         print("构建路径模型缓存…", flush=True)
-    return build_cache(td, H=H, verbose=verbose)
+    return build_cache(td, H=H, verbose=verbose, dense=dense)
 
 
 def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
@@ -227,7 +242,7 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
     j = int(d.idx[code])
     ok = np.where(np.isfinite(d.Lg[:, j]))[0]
     i = int(ok[-1] if as_of_index is None else min(int(as_of_index), ok[-1]))
-    b = get_cache(td, H=H, verbose=verbose)
+    b = get_cache(td, H=H, verbose=verbose, dense=True)
     x = features_row(td, i, code)
     nodes = sorted(b["reg"].keys())
     rs = predict_path(b["reg"], x)
@@ -292,7 +307,15 @@ if __name__ == "__main__":
     ap.add_argument("--code", default="sz300979")
     ap.add_argument("--period", default="w")
     ap.add_argument("--H", type=int, default=13)
+    ap.add_argument("--build", action="store_true", help="只为这个档位构建模型缓存（不预测）")
     a = ap.parse_args()
+    if a.build:
+        import time as _t
+        td = TrendData(a.period)
+        t0 = _t.time()
+        b = build_cache(td, H=a.H, verbose=True)
+        print(f"{a.period} H={a.H} 缓存完成：{len(b['reg'])} 个节点，{_t.time()-t0:.0f}s -> {cache_path(a.period, a.H)}")
+        raise SystemExit(0)
     t0 = time.time()
     td = TrendData(a.period)
     r = predict(td, a.code, H=a.H, verbose=True)

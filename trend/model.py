@@ -27,16 +27,8 @@ def make_model(kind="lgbm", seed=0, n_jobs=4):
             ("sc", StandardScaler()),
             ("clf", LogisticRegression(max_iter=1000, class_weight="balanced", C=1.0)),
         ])
-    if not HAS_LGB:
-        raise RuntimeError("lightgbm 未安装")
-    return lgb.LGBMClassifier(
-        objective="multiclass", num_class=3,
-        n_estimators=400, learning_rate=0.05, num_leaves=31,
-        min_child_samples=300, subsample=0.8, subsample_freq=1,
-        colsample_bytree=0.8, reg_lambda=1.0,
-        class_weight="balanced", n_jobs=n_jobs, random_state=seed,
-        verbose=-1,
-    )
+    from trend.backend import classifier
+    return classifier(n_jobs=n_jobs, seed=seed)
 
 
 def fit_predict(kind, Xtr, ytr, Xte, seed=0, n_jobs=4):

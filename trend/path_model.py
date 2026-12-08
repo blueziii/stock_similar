@@ -28,15 +28,26 @@ def nodes_for(H):
     return NODES.get(int(H)) or (1, max(1, H // 4), max(1, H // 2), int(H))
 
 
-def make_regressor(seed=0, n_jobs=4):
-    import lightgbm as lgb
-    return lgb.LGBMRegressor(
-        objective="quantile", alpha=0.5,
-        n_estimators=300, learning_rate=0.05, num_leaves=31,
-        min_child_samples=300, subsample=0.8, subsample_freq=1,
-        colsample_bytree=0.8, reg_lambda=1.0,
-        n_jobs=n_jobs, random_state=seed, verbose=-1,
-    )
+def dense_nodes(H):
+    """细节点：让曲线不再只有 4 段。控制在约 12~14 个点（每点都是一个真模型）。
+
+    注意（实测，见 README）：把周线 26 期拆成 26 个逐期模型，测试段 MAE 18.94，
+    反而比"5 个粗节点 + 线性连接"的 18.67 更差——相邻期目标高度相关，多训只是加噪。
+    所以这里取中间密度：13 期逐期、26 期每 2 期、60 期每 5 期，视觉上够细、模型数不失控。
+    """
+    H = int(H)
+    if H <= 13:
+        return tuple(range(1, H + 1))
+    if H <= 26:
+        return tuple(sorted(set(list(range(2, H + 1, 2)) + [H])))
+    step = 5 if H <= 60 else 10
+    return tuple(sorted(set(list(range(5, H + 1, step)) + [H])))
+
+
+def make_regressor(seed=0, n_jobs=4, alpha=0.5):
+    """中位/分位回归：GPU(XGBoost CUDA) 优先，回退 LightGBM CPU。"""
+    from trend.backend import regressor
+    return regressor(quantile=True, alpha=alpha, n_jobs=n_jobs, seed=seed)
 
 
 def train_path_models(X, Y, H, seed=0, n_jobs=4, verbose=False):

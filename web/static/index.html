@@ -450,6 +450,7 @@ async function loadTrendPath() {
   const i1 = OV.offset + SEL.i1;
   const cap = document.getElementById('tpcap');
   const badge = document.getElementById('tpbadge');
+  if (cap) cap.innerHTML = '正在计算趋势模型路径…（该档位首次分析要构建模型，约 1~2 分钟）';
   try {
     const r = await fetch(`/api/trend/path?period=${PERIOD}&code=${CUR.code}&horizon=${H}&as_of_index=${i1}`);
     const j = await r.json();
@@ -464,7 +465,7 @@ async function loadTrendPath() {
     if (j.band) { const lb = document.getElementById('lgband'); if (lb) lb.style.display = ''; }
     if (LASTV2) { const dt2 = document.getElementById('v2detail'); if (dt2) dt2.innerHTML = v2detail(LASTV2); }
     if (cap) {
-      cap.innerHTML = `左：你选的 ${REND.target.L} ${REND.unit}真实K线　右：<b>紫色实线=趋势模型预测路径</b>（${j.nodes.length} 个节点，节点间为可视化连线）　`
+      cap.innerHTML = `左：你选的 ${REND.target.L} ${REND.unit}真实K线　右：<b>紫色实线=趋势模型预测路径</b>（${j.nodes.length} 个节点，节点间为平滑连线）　`
         + `<span style="color:#b03a3a">实验性：绝对水平不比随机游走好，只有截面排序有信息（样本外 IC≈0.12）</span>`;
     }
   } catch (e) {
@@ -686,20 +687,42 @@ function drawMain(el, d) {
     s += `<path d="${dd} Z" fill="#8e44ad" opacity=".13"/>`;
   }
   if (tp) {
-    // 节点之间线性连接：可视化连线，不是独立预测
+    // 节点之间用单调三次（Fritsch–Carlson）平滑连接：只是画法，中间点不是独立预测
     const H = d.horizon, nodes = tp;
+    const xs = nodes.map(q => q.step), ys2 = nodes.map(q => q.price);
     const px = [];
-    let kk = 0;
+    const n = xs.length;
+    const dl = [];
+    for (let i = 0; i < n - 1; i++) dl.push((ys2[i+1] - ys2[i]) / (xs[i+1] - xs[i]));
+    const m = new Array(n).fill(0);
+    for (let i = 1; i < n - 1; i++) {
+      if (dl[i-1] * dl[i] <= 0) m[i] = 0;
+      else {
+        const h0 = xs[i] - xs[i-1], h1 = xs[i+1] - xs[i];
+        m[i] = (dl[i-1] + dl[i]) / 2;   // 简化：加权平均后再做单调限幅
+        const lim = 3 * Math.min(Math.abs(dl[i-1]), Math.abs(dl[i]));
+        if (Math.abs(m[i]) > lim) m[i] = Math.sign(m[i]) * lim;
+      }
+    }
+    m[0] = dl[0]; m[n-1] = dl[n-2];
+    let seg = 0;
     for (let i = 0; i <= H; i++) {
-      while (kk < nodes.length - 1 && nodes[kk + 1].step < i) kk++;
-      const a = nodes[kk], b = nodes[Math.min(kk + 1, nodes.length - 1)];
-      const t = (b.step === a.step) ? 0 : (i - a.step) / (b.step - a.step);
-      px.push(a.price + (b.price - a.price) * Math.max(0, Math.min(1, t)));
+      while (seg < n - 2 && xs[seg+1] < i) seg++;
+      const h = xs[seg+1] - xs[seg], t = Math.max(0, Math.min(1, (i - xs[seg]) / h));
+      const t2 = t*t, t3 = t2*t;
+      const v = (2*t3 - 3*t2 + 1) * ys2[seg] + (t3 - 2*t2 + t) * h * m[seg]
+              + (-2*t3 + 3*t2) * ys2[seg+1] + (t3 - t2) * h * m[seg+1];
+      px.push(v);
     }
     let dp = `M ${X(0)} ${Y(px[0])}`;
     for (let i = 1; i < px.length; i++) dp += ` L ${X(i)} ${Y(px[i])}`;
     s += `<path d="${dp}" fill="none" stroke="#8e44ad" stroke-width="2.8" opacity=".95"/>`;
-    nodes.forEach(q => { s += `<circle cx="${X(q.step)}" cy="${Y(q.price)}" r="2.6" fill="#8e44ad"/>`; });
+    const every = Math.max(1, Math.ceil(nodes.length / 8));
+    nodes.forEach((q, i) => {
+      if (i % every === 0 || i === nodes.length - 1) {
+        s += `<circle cx="${X(q.step)}" cy="${Y(q.price)}" r="2.4" fill="#8e44ad"/>`;
+      }
+    });
   }
   s += gapMarks(bars, i => X(xmin + i), Y, d.unit);
   // 真实后续
