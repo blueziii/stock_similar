@@ -460,8 +460,19 @@ let BANDMODE = false;
 function legendHTML(t) {
   const real = (t && t.later && (t.real || []).some(b => b))
     ? '<span><i style="background:#4a463c"></i>真实后续</span>' : '';
+  // 图例里的日期：同年只写「12-04」，跨年写全「2026-12-31」；旧格式（2026W49）原样
+  const refY = String(((REND && REND.trendpath && REND.trendpath.as_of)
+    || (REND && REND.band && REND.band.as_of) || '')).slice(0, 4);
+  const shortD = (v) => {
+    const tx = String(v || '');
+    const m = tx.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!m) return tx;
+    return (refY && m[1] === refY) ? `${m[2]}-${m[3]}` : tx;
+  };
   if (BANDMODE) {
-    return `<span><i style="background:#4a463c"></i><b>零漂移中心</b>（不涨不跌）</span>
+    const bAsOf = (REND && REND.band && REND.band.as_of) || '';
+    return `<span><i style="background:#4a463c"></i><b>零漂移中心</b>（不涨不跌）${
+      bAsOf ? `<em class="lgdate">${shortD(bAsOf)}</em>` : ''}</span>
       <span><i style="background:#c9bcd8"></i>波动范围 80%（该股 EWMA 波动放大到 k 期）</span>${real}
       <button type="button" class="lgbtn" id="bandToggle" style="margin-left:auto">换回模型路径</button>`;
   }
@@ -471,9 +482,15 @@ function legendHTML(t) {
       return (sp && sp[0] && sp[0].name) || '融合路径';
     } catch (e) { return '融合路径'; }
   })();
-  return `<span><i style="background:#6b3fa0"></i><b id="lgsimname">${baseNm}</b>（点线可切换）</span>
-    <span><i style="background:repeating-linear-gradient(90deg,#4f6b78 0 5px,transparent 5px 8px)"></i>昨天的路径</span>
-    <span><i style="background:repeating-linear-gradient(90deg,#9b7bc4 0 2px,transparent 2px 5px)"></i>今天的重预测</span>
+  const tp0 = (REND && REND.trendpath) || null;
+  const asOf = (tp0 && tp0.as_of) || '';
+  const prevAsOf = (tp0 && tp0.roll && tp0.roll.prev_as_of) || '';
+  return `<span><i style="background:#6b3fa0"></i><b id="lgsimname">${baseNm}</b>（点线可切换）${
+    asOf ? `<em class="lgdate">${shortD(asOf)}</em>` : ''}</span>
+    <span><i style="background:repeating-linear-gradient(90deg,#4f6b78 0 5px,transparent 5px 8px)"></i>昨天的路径${
+      prevAsOf ? `<em class="lgdate">${shortD(prevAsOf)}</em>` : ''}</span>
+    <span><i style="background:repeating-linear-gradient(90deg,#9b7bc4 0 2px,transparent 2px 5px)"></i>今天的重预测${
+      asOf ? `<em class="lgdate">${shortD(asOf)}</em>` : ''}</span>
     <span class="lgwrap"><i style="background:#cbbfe0"></i>其他可能${
       [1, 2, 3].map(i => `<button type="button" class="scenchip${SCENIDX === i ? ' on' : ''}" data-scen="${i}">可能 ${i}</button>`).join('')
     }<button type="button" class="lgbtn" id="lgscenToggle">换一条 ↻</button></span>
@@ -582,6 +599,8 @@ function paintSimCaption() {
   cap.innerHTML = `正在看：<b>${paths[i].name}</b>（终点 ${a1.toFixed(2)}，${chg > 0 ? '+' : ''}${chg.toFixed(1)}%）`
     + extra
     + `　<span style="color:#b03a3a">是“可能的样子”，不是预测</span>`;
+  // 图例里的名字与日期依赖 trendpath（模板里先渲染过一次时还没有），这里补一次
+  refreshLegend();
 }
 
 function bindScenClicks() {
@@ -1173,6 +1192,11 @@ function drawMain(el, d) {
   s += `</g>`;
   s += `<line x1="${X(0)}" x2="${X(0)}" y1="${pad.t}" y2="${HH-pad.b}" stroke="#555" stroke-dasharray="4 3"/>`;
   s += `<text x="${X(0)+4}" y="${pad.t+11}" font-size="11.5" fill="#555">此时 →</text>`;
+  const asOfTxt = (d.trendpath && d.trendpath.as_of) ? String(d.trendpath.as_of) : '';
+  if (asOfTxt) {
+    s += `<text x="${X(0)+4}" y="${pad.t+24}" font-size="10" fill="#a9a294"
+      font-variant-numeric="tabular-nums">${asOfTxt}</text>`;
+  }
   s += `<text x="${X(xmin)}" y="${HH-5}" font-size="11.5" fill="#a9a294">${d.target.start}</text>`;
   s += `</svg>`;
   el.innerHTML = s;
