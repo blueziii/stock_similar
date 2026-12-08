@@ -32,7 +32,8 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
 from trend.data import TrendData  # noqa: E402
-from trend.path_roll import _one_date, deviation_bucket, fuse, WGRID  # noqa: E402
+from trend.path_roll import (mature_start, pick_dates, split_by_date,  # noqa: E402
+                             _one_date, deviation_bucket, fuse, WGRID, MAX_LOG_ERR)
 
 OUT = os.path.join(ROOT, "data", "trend")
 KS = (5, 10, 20, 40, 80)
@@ -47,7 +48,9 @@ def err_of(w_or_fn, subset):
         for q in fused:
             a = s["act"].get(int(q["step"]))
             if a:
-                errs.append(abs(np.log(max(1e-9, q["price"]) / a)))
+                e = abs(np.log(max(1e-9, q["price"]) / a))
+                if e <= MAX_LOG_ERR:            # 与 _sane 同一条线，防个别脏样本主导均值
+                    errs.append(e)
     return float(np.mean(errs)) if errs else np.nan
 
 
@@ -58,33 +61,49 @@ def run(period="w", H=26, n_dates=20, n_stocks=10, n_paths=120, seed=7, save=Tru
     rng = np.random.default_rng(seed)
     pool = [c for c in d.codes if np.isfinite(d.Lg[-1, int(d.idx[c])])]
     codes = list(rng.choice(pool, size=min(n_stocks, len(pool)), replace=False))
-    ud = sorted(set(list(d.dates)))
-    oos = ud[int(round(len(ud) * 0.7)):]
-    step = max(1, len(oos) // n_dates)
-    picks = oos[::step][:n_dates]
+
+    # 取样起点：不再拍"70%"，而是"残差池里已成熟样本够用"的第一个时点。
+    # 早于它的时点 simulate() 会因残差不足返回 None（不许拿未来残差兜底）。
+    from trend.path_sim import _load_cache, cache_ok
+    b = _load_cache(td, H)
+    ok_b, why_b = cache_ok(b, td, H)
+    start_i = mature_start(b, H) if ok_b else None
+    if start_i is None:
+        print(f"[shrink] 没有可用的 path_sim 缓存（{why_b or '缺 pool_didx'}）——"
+              f"先跑 scripts/rebuild_trend_cache.py，否则本结果不可信", flush=True)
+        start_i = int(round(len(d.dates) * 0.7))
+    picks = pick_dates(d, n_dates, start_i)
+    idx_of = {ds: i for i, ds in enumerate(d.dates)}
+    print(f"[shrink] {period} H={H}：起点 {d.dates[start_i]}，取 {len(picks)} 个时点 × "
+          f"{len(codes)} 只", flush=True)
 
     samples = []
+    n_skip = 0
     for ds in picks:                       # 注意：按日期在外层，保证能按时间切
-        try:
-            i = list(d.dates).index(ds)
-        except ValueError:
+        i = idx_of.get(ds)
+        if i is None:
             continue
         for c in codes:
             r = _one_date(td, c, i, H, n_paths)
             if r:
                 r["i"] = i
                 samples.append(r)
+            else:
+                n_skip += 1
     if not samples:
         print("没有样本")
         return None
     samples.sort(key=lambda s: s["i"])
-    print(f"[shrink] {period} H={H}：{len(samples)} 个样本外样本，"
-          f"{samples[0]['as_of']} ~ {samples[-1]['as_of']}", flush=True)
+    print(f"[shrink] {len(samples)} 个样本外样本，{samples[0]['as_of']} ~ {samples[-1]['as_of']}"
+          f"（作废 {n_skip} 个：价格趋零/极端复权/残差不足）", flush=True)
 
-    cut = int(len(samples) * 2 / 3)
-    fit_s, test_s = samples[:cut], samples[cut:]
+    # 按**唯一日期**切分：同一天有 8 只股票时，不能让切分点落在这 8 条中间
+    fit_s, test_s = split_by_date(samples, 2.0 / 3.0)
+    if not test_s:
+        print("检验段为空（唯一日期太少）")
+        return None
     print(f"  拟合段 {len(fit_s)}（~{fit_s[-1]['as_of']}）／检验段 {len(test_s)}"
-          f"（{test_s[0]['as_of']} ~）", flush=True)
+          f"（{test_s[0]['as_of']} ~，按唯一日期切）", flush=True)
 
     # 1) 全局 w：拟合段网格
     grid = [(w, err_of(w, fit_s)) for w in WGRID]

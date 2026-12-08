@@ -143,6 +143,80 @@ def load_weight(period, H):
     return {"w": 0.0, "source": "未拟合（默认 0，即完全用今天的重预测）"}
 
 
+def split_by_date(samples, frac=2.0 / 3.0):
+    """按**唯一交易日期**切分拟合/检验段，同一天绝不拆到两边。
+
+    旧实现是 `samples[:cut]`（按样本条数切）：同一天有 8 只股票时，切分点可能落在这 8 条
+    中间，于是同一天的样本同时出现在拟合段和检验段——那不是时间顺序样本外，是泄漏。
+    """
+    if not samples:
+        return [], []
+    samples = sorted(samples, key=lambda s: int(s.get("i", 0)))
+    uniq = sorted({int(s.get("i", 0)) for s in samples})
+    if len(uniq) < 3:
+        return samples, samples
+    k = int(round(len(uniq) * frac))
+    k = max(1, min(len(uniq) - 1, k))
+    cut_i = uniq[k]
+    fit_s = [s for s in samples if int(s.get("i", 0)) < cut_i]
+    test_s = [s for s in samples if int(s.get("i", 0)) >= cut_i]
+    return fit_s, test_s
+
+
+def mature_start(b, H, min_rows=None, min_frac=0.2):
+    """第一个"已成熟残差够用"的时点下标。
+
+    残差行 r 的预测窗口是 [pool_didx_r, pool_didx_r + H]，所以它在 as_of >= pool_didx_r + H
+    时才算成熟。取"第 min_rows 个成熟时刻"作为回测起点：早于它的时点，simulate() 会因残差
+    不足返回 None（这是对的，不该拿未来残差兜底）。
+
+    min_rows 默认取池子的 min_frac（20%）：太少的话，条件化分档的三分位没有代表性。
+    """
+    if not b or b.get("pool_didx") is None:
+        return None
+    pd_ = np.asarray(b["pool_didx"], dtype=np.int64) + int(H)
+    pd_ = np.sort(pd_)
+    if pd_.size == 0:
+        return None
+    need = int(min_rows) if min_rows else max(2000, int(round(pd_.size * float(min_frac))))
+    need = min(need, pd_.size - 1) if pd_.size > 1 else pd_.size
+    return int(pd_[max(need - 1, 0)])
+
+
+def pick_dates(d, n_dates, start_i):
+    """在 [start_i, T-1) 里均匀取 n_dates 个时点（返回日期字符串）。"""
+    ud = list(d.dates)
+    pool = [ds for i, ds in enumerate(ud) if i >= start_i]
+    if not pool:
+        return []
+    step = max(1, len(pool) // max(1, int(n_dates)))
+    return pool[::step][:int(n_dates)]
+
+
+MAX_LOG_ERR = 3.0          # |ln(预测/实际)| 超过这个就当样本不可比（≈20 倍价差）
+MIN_PX = 0.5               # 参与评估的收盘价下限（元）
+
+
+def _sane(p0, act):
+    """样本卫生检查：复权价趋 0、极端跳变的样本不计入误差统计。
+
+    实测踩到过：sh603248 某两个时点的 |对数误差| 高达 23.96（价差 e^24 倍），
+    因为它复权后价格趋近 0。这种样本不是"模型不准"，是数据不可比——
+    混进去会把 0.165 的平均误差拉到 0.703，等于用一个坏点否掉整批结论。
+    """
+    if not p0 or not np.isfinite(p0) or p0 < MIN_PX:
+        return False
+    if not act:
+        return False
+    px = np.asarray(list(act.values()), dtype=float)
+    px = px[np.isfinite(px)]
+    if px.size == 0 or px.min() < MIN_PX:
+        return False
+    if px.max() / max(px.min(), 1e-9) > 50:      # 窗口内 50 倍价差 → 极端复权/换板
+        return False
+    return True
+
+
 def _pred_step1(path):
     """取一条路径里 step=1 的价格（=对"下一期"的预测）。
 
@@ -196,6 +270,8 @@ def _one_date(td, code, i, H, n_paths=120):
             dev = abs(p0_now / p1_prev - 1) * 100
     except Exception:
         pass
+    if not _sane(p0_now, act):
+        return None
     return dict(i=i, as_of=str(td.d.dates[i]), p0=p0_now, old=old, new=new, act=act, dev=dev)
 
 
@@ -203,32 +279,42 @@ def fit_weight(period="w", H=26, codes=None, n_dates=18, n_paths=120, save=True,
     """网格搜索 w：在历史时点上同时评估"继承路径/新路径"的融合效果。
 
     评估口径：融合路径与真实收盘价的对数误差（等价于相对误差），只算有真实数据的步。
+
+    取样起点不再拍"70%"，而是取"残差池里已成熟样本够用"的第一个时点
+    （`mature_start`）：早于它的时候 simulate() 拿不到足够成熟残差，会返回 None。
+    拟合/检验按**唯一日期**切（`split_by_date`），同一天不会同时落在两边。
     """
     from trend.data import TrendData
+    from trend.path_sim import _load_cache, cache_ok
     td = TrendData(period)
     d = td.d
     if codes is None:
         rng = np.random.default_rng(7)
         pool = [c for c in d.codes if np.isfinite(d.Lg[-1, int(d.idx[c])])]
         codes = list(rng.choice(pool, size=min(8, len(pool)), replace=False))
-    ud = sorted(set(list(d.dates)))
-    oos = ud[int(round(len(ud) * 0.7)):]
-    step = max(1, len(oos) // n_dates)
-    picks = oos[::step][:n_dates]
+    b = _load_cache(td, H)
+    ok_b, why_b = cache_ok(b, td, H)
+    start_i = mature_start(b, H) if ok_b else None
+    if start_i is None:
+        if verbose:
+            print(f"[roll] 没有可用的 path_sim 缓存（{why_b or '缺 pool_didx'}），"
+                  f"退回按 70% 取起点——结论不可信，先跑 rebuild_trend_cache.py", flush=True)
+        start_i = int(round(len(d.dates) * 0.7))
+    picks = pick_dates(d, n_dates, start_i)
+    idx_of = {ds: i for i, ds in enumerate(d.dates)}
     samples = []
     for c in codes:
         for ds in picks:
-            try:
-                i = list(d.dates).index(ds)
-            except ValueError:
+            i = idx_of.get(ds)
+            if i is None:
                 continue
             r = _one_date(td, c, i, H, n_paths)
             if r:
                 samples.append(r)
     samples.sort(key=lambda r: int(r.get("i", 0)))
     if verbose:
-        print(f"[roll] 回测样本 {len(samples)} 个（{len(codes)} 只 × {len(picks)} 个时点，已按日期排序）",
-              flush=True)
+        print(f"[roll] 回测样本 {len(samples)} 个（{len(codes)} 只 × {len(picks)} 个时点，"
+              f"起点 {d.dates[start_i]}，已按日期排序）", flush=True)
     if not samples:
         return None
 
@@ -239,13 +325,15 @@ def fit_weight(period="w", H=26, codes=None, n_dates=18, n_paths=120, save=True,
             for q in fused:
                 a = s["act"].get(int(q["step"]))
                 if a:
-                    errs.append(abs(np.log(max(1e-9, q["price"]) / a)))
+                    e = abs(np.log(max(1e-9, q["price"]) / a))
+                    if e <= MAX_LOG_ERR:        # 安全阀：和 _sane 同一条线
+                        errs.append(e)
         return float(np.mean(errs)) if errs else np.nan
 
-    # 全局最优 w（前 2/3 拟合，后 1/3 检验）
-    # 按时间排序再切分（原来 samples 是"先股票后日期"，切 2/3 等于按股票切）
-    cut = max(1, int(len(samples) * 2 / 3))
-    fit_s, test_s = samples[:cut], samples[cut:] or samples[:cut]
+    # 全局最优 w（前 2/3 拟合，后 1/3 检验）；按**唯一日期**切，同一天不拆开
+    fit_s, test_s = split_by_date(samples, 2.0 / 3.0)
+    if not test_s:
+        test_s = fit_s
     grid = [(w, score(w, fit_s), score(w, test_s)) for w in WGRID]
     best = min(grid, key=lambda x: x[1] if np.isfinite(x[1]) else 9e9)
     # 按"昨天偏差"分档的最优 w：**只在拟合段上拟合**（原来用了全部样本，等于样本内自评）
@@ -260,12 +348,18 @@ def fit_weight(period="w", H=26, codes=None, n_dates=18, n_paths=120, save=True,
                                note="仅诊断，不参与融合（见 trend/path_roll_shrink.py）")
     w_best, err_w0 = float(best[0]), float(score(0.0, test_s))
     guard = None
+    # 闸门 0：样本太少直接不启用（月线 H=12 曾出现"拟合段=检验段、只有 8 个样本"的自评）
+    if len(fit_s) < 10 or len(test_s) < 10:
+        guard = ("样本太少（拟合 %d / 检验 %d，按唯一日期切），不启用继承（w=0）"
+                 % (len(fit_s), len(test_s)))
+        w_best = 0.0
     # 闸门：融合必须在检验段真的优于"纯重预测"，否则一律退回 w=0（不为了继承而继承）
-    if not (np.isfinite(best[2]) and best[2] < err_w0):
+    elif not (np.isfinite(best[2]) and best[2] < err_w0):
         guard = ("检验段融合误差 %.5f 不优于纯重预测 %.5f → 该档位不启用继承（w=0）"
                  % (best[2], err_w0))
         w_best = 0.0
-    res = dict(period=period, H=H, n=len(samples), n_fit=cut, n_test=len(test_s),
+    res = dict(period=period, H=H, n=len(samples), n_fit=len(fit_s), n_test=len(test_s),
+               start_date=str(d.dates[start_i]), split="by_unique_date",
                w=w_best, guard=guard,
                fit_err=round(float(best[1]), 5),
                test_err=round(float(best[2]), 5),
