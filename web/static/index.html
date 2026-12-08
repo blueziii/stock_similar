@@ -876,7 +876,11 @@ async function loadTrack() {
       a.end_err_med != null ? `<span class="chip">终点误差中位 ${a.end_err_med}%</span>` : '',
       a.mae_med != null ? `<span class="chip">路径误差中位 ${a.mae_med}pt</span>` : '',
       r.dir_hit != null ? `<span class="chip">最近 ${j.recent_n} 条：方向 ${r.dir_hit}%、路径误差 ${r.mae_med}pt</span>` : '',
-      j.verdict ? `<span class="chip ${j.verdict === '近期在变差' ? 'bad' : 'good'}">${j.verdict}</span>` : ''
+      j.verdict ? `<span class="chip ${j.verdict === '近期在变差' ? 'bad' : 'good'}">${j.verdict}</span>` : '',
+      (j.roll && j.roll.all && j.roll.all.mae_new != null)
+        ? `<span class="chip ${(1 - j.roll.all.mae_final / j.roll.all.mae_new) > 0 ? 'good' : 'bad'}">继承${(1 - j.roll.all.mae_final / j.roll.all.mae_new) > 0 ? '更好' : '更差'}：误差 ${j.roll.all.mae_final} vs 纯重预测 ${j.roll.all.mae_new}（${j.roll.all.n_both} 条线上样本）</span>`
+        : '',
+      (j.roll && j.roll.verdict) ? `<span class="chip">${j.roll.verdict}</span>` : ''
     ].filter(Boolean);
     box.innerHTML = chips.join('');
   } catch (e) {

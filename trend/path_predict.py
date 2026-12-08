@@ -583,6 +583,7 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
                 as_of=roll["as_of"], p0=roll["p0"], w=roll["w"], bucket=roll["bucket"],
                 dev_pct=roll["dev_pct"], prev_as_of=roll["prev_as_of"],
                 prev_new=[{"step": int(q["step"]), "price": float(q["price"])} for q in roll["fresh"]],
+                inherited=[{"step": int(q["step"]), "price": float(q["price"])} for q in roll["inherited"]],
                 final=[{"step": int(q["step"]), "price": float(q["price"])} for q in roll["final"]],
                 n_final=len(roll["final"]), model_trained=str(b.get("sig") or ""),
                 ts=time.strftime("%Y-%m-%d %H:%M")))

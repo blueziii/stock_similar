@@ -184,6 +184,95 @@ def evaluate(period=None, recent_n=30, save=True):
     return res
 
 
+def evaluate_roll(recent_n=30, save=True):
+    """结算滚动继承：同一批快照上比较「融合 / 纯重预测 / 纯继承」谁更准。"""
+    from trend.data import TrendData
+    snap_dir = os.path.join(ROOT, "data", "trend", "snapshots")
+    if not os.path.isdir(snap_dir):
+        return {"n": 0, "note": "还没有快照（打开一次页面就会生成）"}
+    tds = {}
+    items = []
+    for fn in sorted(os.listdir(snap_dir)):
+        if not fn.endswith(".jsonl"):
+            continue
+        period, code2 = fn[:-6].split("_", 1)
+        if period not in tds:
+            try:
+                tds[period] = TrendData(period).d
+            except Exception:
+                tds[period] = None
+        d = tds[period]
+        if d is None or code2 not in d.idx:
+            continue
+        j = int(d.idx[code2])
+        with open(os.path.join(snap_dir, fn), encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    r = json.loads(line)
+                except Exception:
+                    continue
+                as_of = r.get("as_of")
+                try:
+                    i = list(d.dates).index(as_of)
+                except ValueError:
+                    continue
+                p0 = float(r.get("p0") or 0)
+                if p0 <= 0:
+                    continue
+                def mae(arr):
+                    errs = []
+                    for q in (arr or []):
+                        t2 = i + int(q["step"])
+                        if t2 >= d.T or not np.isfinite(d.Lg[t2, j]):
+                            continue
+                        a = float(np.exp(d.Lg[t2, j]))
+                        errs.append(abs(np.log(max(1e-9, float(q["price"])) / a)))
+                    return (float(np.mean(errs)), len(errs)) if errs else (None, 0)
+                mf, nf = mae(r.get("final"))
+                mn, nn = mae(r.get("prev_new"))
+                mi, ni = mae(r.get("inherited"))
+                if mf is None or nf < 3:
+                    continue
+                items.append(dict(period=period, code=code2, as_of=as_of, n=nf,
+                                  w=r.get("w"), dev=r.get("dev_pct"),
+                                  mae_final=round(mf, 5),
+                                  mae_new=None if mn is None else round(mn, 5),
+                                  mae_old=None if mi is None else round(mi, 5)))
+    if not items:
+        return {"n": 0, "note": "快照还没走满（需要行情继续走一段时间才能结算）"}
+
+    def agg(sub):
+        if not sub:
+            return {}
+        both = [x for x in sub if x["mae_new"] is not None and x["mae_old"] is not None]
+        return dict(n=len(sub),
+                    mae_final=round(float(np.mean([x["mae_final"] for x in sub])), 5),
+                    mae_new=round(float(np.mean([x["mae_new"] for x in both])), 5) if both else None,
+                    mae_old=round(float(np.mean([x["mae_old"] for x in both])), 5) if both else None,
+                    final_beats_new=round(float(np.mean([x["mae_final"] < x["mae_new"] for x in both])) * 100, 1) if both else None,
+                    n_both=len(both))
+    items.sort(key=lambda x: str(x["as_of"]))
+    res = dict(n=len(items), all=agg(items), recent=agg(items[-recent_n:]),
+               recent_n=min(recent_n, len(items)),
+               generated_at=time.strftime("%Y-%m-%d %H:%M"))
+    a = res["all"]
+    if a.get("mae_new") and a.get("mae_final"):
+        gain = (1 - a["mae_final"] / a["mae_new"]) * 100
+        res["verdict"] = ("继承让误差降低 %.1f%%（线上样本 %d 条）" % (gain, a.get("n_both") or 0)
+                          if gain > 0 else "继承暂时没有降低误差，需要更多样本")
+    if save:
+        try:
+            with open(os.path.join(ROOT, "data", "trend", "roll_track.json"), "w",
+                      encoding="utf-8") as fh:
+                json.dump(res, fh, ensure_ascii=False, indent=1)
+        except Exception:
+            pass
+    return res
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--period", default=None)

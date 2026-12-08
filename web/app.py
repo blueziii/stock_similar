@@ -112,8 +112,13 @@ def trend_track():
     period = request.args.get("period")
     recent = int(request.args.get("recent", 30))
     try:
-        from trend.pred_track import evaluate
-        return jsonify(evaluate(period, recent))
+        from trend.pred_track import evaluate, evaluate_roll
+        out = evaluate(period, recent)
+        try:
+            out["roll"] = evaluate_roll(recent)
+        except Exception as e:
+            out["roll"] = {"n": 0, "note": repr(e)}
+        return jsonify(out)
     except Exception as e:
         return jsonify({"error": repr(e)})
 
