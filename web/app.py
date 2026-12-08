@@ -398,16 +398,48 @@ def update_status():
 
 @app.route("/")
 def index():
-    # 前端改动频繁：明确禁止缓存，避免浏览器拿着旧 JS 看旧图
-    r = make_response(send_from_directory(os.path.join(HERE, "static"), "index.html"))
-    r.headers["Cache-Control"] = "no-store, max-age=0"
+    """页面骨架。顺手做两件事，专治"改了前端但浏览器还在用旧文件"：
+
+    1. 给 app.js / app.css 的 URL 加 `?v=<文件 mtime>`——文件一改 URL 就变，
+       浏览器必然重新下载，不依赖任何缓存头；
+    2. 在报头渲染构建时间，出问题时一眼能看出当前跑的是哪一版。
+    """
+    fp = os.path.join(HERE, "static", "index.html")
+    try:
+        with open(fp, encoding="utf-8") as fh:
+            html = fh.read()
+    except OSError:
+        return "index.html 缺失", 500
+    static_dir = os.path.join(HERE, "static")
+
+    def _vt(name):
+        try:
+            return int(os.path.getmtime(os.path.join(static_dir, name)))
+        except OSError:
+            return 0
+
+    v_js, v_css = _vt("app.js"), _vt("app.css")
+    stamp = time.strftime("%m-%d %H:%M", time.localtime(max(v_js, v_css)))
+    html = html.replace('href="/app.css"', 'href="/app.css?v=%d"' % v_css)
+    html = html.replace('src="/app.js"', 'src="/app.js?v=%d"' % v_js)
+    html = html.replace("__BUILD__", "构建 %s" % stamp)
+    r = make_response(html)
+    r.headers["Content-Type"] = "text/html; charset=utf-8"
+    r.headers["Cache-Control"] = "no-store, max-age=0, must-revalidate"
     return r
 
 
 @app.after_request
 def _no_cache_api(resp):
-    if request.path.startswith("/api/") or request.path == "/":
-        resp.headers["Cache-Control"] = "no-store, max-age=0"
+    # 前端改动频繁：页面、JS、CSS 一律禁止缓存。
+    # 只给 "/" 和 /api/* 加 no-store 不够——/app.js 走的是 Flask 默认的
+    # "Cache-Control: no-cache + ETag"，浏览器可能直接复用 bfcache 或启发式缓存，
+    # 于是前端改了样式、用户刷新后看到的还是旧代码（"是不是没重启服务端"就是这么来的）。
+    p = request.path
+    if p.startswith("/api/") or p == "/" or p.endswith((".js", ".css", ".html")):
+        resp.headers["Cache-Control"] = "no-store, max-age=0, must-revalidate"
+        resp.headers["Pragma"] = "no-cache"
+        resp.headers.pop("ETag", None)          # 去掉 ETag，避免 304 拿回旧版本
     return resp
 
 

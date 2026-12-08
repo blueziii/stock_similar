@@ -490,15 +490,35 @@ function legendHTML(t) {
   const baseNm = (() => {
     try {
       const sp = scenPaths(REND && REND.trendpath);
-      return (sp && sp[0] && sp[0].name) || '融合路径';
-    } catch (e) { return '融合路径'; }
+      return (sp && sp[0] && sp[0].name) || '最有可能的样子';
+    } catch (e) { return '最有可能的样子'; }
   })();
   const tp0 = (REND && REND.trendpath) || null;
-  const asOf = (tp0 && tp0.as_of) || '';
-  const prevAsOf = (tp0 && tp0.roll && tp0.roll.prev_as_of) || '';
-  return `<span><i style="background:#6b3fa0"></i><b id="lgsimname">${baseNm}</b>（点线可切换）</span>
-    <span><i style="background:repeating-linear-gradient(90deg,#4f6b78 0 5px,transparent 5px 8px)"></i>昨天的路径</span>
-    <span><i style="background:repeating-linear-gradient(90deg,#9b7bc4 0 2px,transparent 2px 5px)"></i>今天的重预测</span>
+  const SIM0 = (tp0 && tp0.sim) ? tp0.sim : null;
+  const ROLL0 = (tp0 && tp0.roll) || null;
+  const hasRoll = !!(ROLL0 && ROLL0.has_prev && (ROLL0.inherited || []).length > 1);
+
+  // 图例必须跟着**实际画法**走：以前不管有没有情景路径，都把
+  // 「昨天的路径 / 今天的重预测」列出来，于是"节点插值 + 市场条件情景"那张图上，
+  // 深绿的条件情景虚线会被误认为"昨天的路径"。
+  const modeChip = SIM0
+    ? `<span class="lgmode">画法：情景路径</span>`
+    : `<span class="lgmode">画法：节点插值（该时点没有可用情景）</span>`;
+
+  if (!SIM0) {
+    return `${modeChip}
+      <span><i style="background:#6b3fa0"></i><b id="lgsimname">${baseNm}</b></span>
+      ${real}
+      <button type="button" class="lgbtn" id="bandToggle" style="margin-left:auto">看波动带（零漂移）</button>`;
+  }
+
+  const rollLegend = hasRoll
+    ? `<span><i style="background:repeating-linear-gradient(90deg,#3f5866 0 5px,transparent 5px 7.5px)"></i>昨天的路径（只作对照）</span>
+       <span><i style="background:repeating-linear-gradient(90deg,#8a6db8 0 4px,transparent 4px 6px)"></i>今天的重预测</span>`
+    : `<span class="lgmode">首次查看，暂时没有"昨天的路径"可对照</span>`;
+  return `${modeChip}
+    <span><i style="background:#6b3fa0"></i><b id="lgsimname">${baseNm}</b>（点线可切换）</span>
+    ${rollLegend}
     <span class="lgwrap"><i style="background:#cbbfe0"></i>其他可能${
       [1, 2, 3].map(i => `<button type="button" class="scenchip${SCENIDX === i ? ' on' : ''}" data-scen="${i}">可能 ${i}</button>`).join('')
     }<button type="button" class="lgbtn" id="lgscenToggle">换一条 ↻</button></span>
@@ -1028,17 +1048,9 @@ function drawMain(el, d) {
     s += `<circle cx="${X(0)}" cy="${Y(p0)}" r="3" fill="#4a463c"/>`;
   }
   s += candles(bars, i => X(xmin+i), Y, Math.max(1.5, step*.66));
-  if (tp && !SIM && d.trendpath.cond_scenarios) {
-    const COL = { '市场偏强': '#b02a1f', '市场中性': '#8a8377', '市场偏弱': '#1c6b4a' };
-    d.trendpath.cond_scenarios.filter(sc => sc.name !== '市场中性').forEach(sc => {
-      const pp = sc.path || [];
-      if (pp.length < 2) return;
-      let dp3 = `M ${X(pp[0].step)} ${Y(pp[0].price)}`;
-      for (let i = 1; i < pp.length; i++) dp3 += ` L ${X(pp[i].step)} ${Y(pp[i].price)}`;
-      s += `<path d="${dp3}" fill="none" stroke="${COL[sc.name] || '#8a8377'}" stroke-width="1.3"
-        stroke-dasharray="5 4" opacity=".7"><title>${sc.name}（条件情景，非概率）</title></path>`;
-    });
-  }
+  // 「市场偏强 / 偏弱」条件情景已删除（2026-12）：
+  // 它只是"假设大盘 ±1σ 会怎样"，不是预测，`path_market.py` 又已经否决了市场漂移的
+  // 可预测性；画在图上反而被当成目标价，与"不给目标价"的立场冲突。
   if (tp && !SIM && d.trendpath.band) {
     const bd = d.trendpath.band, n = bd.length;
     const X0 = i => X(i);
@@ -1115,18 +1127,20 @@ function drawMain(el, d) {
   if (SIM && !BD) {
     const paths = scenPaths(d.trendpath);
     // 继承（昨天滚动过来）与今天重预测：各画一条细参考线
+    // dash 用 viewBox 单位、会跟着图一起缩放，所以这里给得比"看起来合适"的更密一点；
+    // 原来的 6 4 + 1.5px 线宽在常见缩放下像断成几截，容易被误认为数据缺失。
     if (ROLL && ROLL.has_prev) {
       const rl = (arr, col, w, op, dash, tip) => {
         if (!arr || arr.length < 2) return '';
         let dd2 = `M ${X(arr[0].step)} ${Y(arr[0].price)}`;
         for (let i = 1; i < arr.length; i++) dd2 += ` L ${X(arr[i].step)} ${Y(arr[i].price)}`;
         return `<path d="${dd2}" fill="none" stroke="${col}" stroke-width="${w}" opacity="${op}"
-          ${dash ? `stroke-dasharray="${dash}"` : ''}><title>${tip}</title></path>`;
+          stroke-linecap="round" ${dash ? `stroke-dasharray="${dash}"` : ''}><title>${tip}</title></path>`;
       };
-      s += rl(ROLL.inherited, '#4f6b78', 1.5, .9, '6 4',
-              `昨天的路径（${ROLL.prev_as_of || ''}，只作参考）`);
-      s += rl(ROLL.fresh, '#9b7bc4', 1.3, .8, '1.5 3',
-              '今天的重预测（不继承昨天）');
+      s += rl(ROLL.inherited, '#3f5866', 2.2, .95, '3 2',
+              `昨天的路径（${ROLL.prev_as_of || ''}，只作对照，不参与今天的预测）`);
+      s += rl(ROLL.fresh, '#8a6db8', 1.8, .9, '2 2',
+              '今天的重预测（主路径的另一种画法）');
     }
     const sel = Math.max(0, Math.min(paths.length - 1, d.scenIdx | 0));
     const line = (arr, col, w, op, idx) => {

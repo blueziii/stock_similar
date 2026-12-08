@@ -214,27 +214,16 @@ def rank_percentile(td, i, b, nodes, code):
 
 
 def cond_scenarios(td, i, nodes, p0, rs, sig_m=None):
-    """条件价格情景：给定三种大盘假设（强/中/弱），个股超额叠加假设的市场漂移。
+    """已删除（2026-12，V3.5）：原来给「市场偏强/中性/偏弱」三条假设价格线。
 
-    市场漂移 = ±1σ_m·√k（σ_m 用 as_of 之前 20 期市场波动），**这是假设，不是预测**。
+    去掉的理由：
+      1. 它只是"假设大盘按 ±1σ·√k 漂移会怎样"，不是预测；而 `trend/path_market.py`
+         已经在三个周期上都否决了市场漂移的可预测性；
+      2. 画在图上会被当成目标价，与"不提供目标价"的产品立场冲突；
+      3. 页面没有为它做图例，用户会把那条深绿虚线误认成"昨天的路径"。
+    保留函数只为让外部调用方不至于 ImportError，永远返回空。
     """
-    try:
-        m = np.asarray(td.p2.mkt_lg, dtype=float)
-        lo = max(0, i - 20)
-        sig = float(np.nanstd(np.diff(m[lo:i + 1]))) if i - lo > 5 else 0.0
-    except Exception:
-        sig = 0.0
-    out = []
-    for name, mult in (("市场偏强", 1.0), ("市场中性", 0.0), ("市场偏弱", -1.0)):
-        path = [{"step": 0, "price": round(p0, 2)}]
-        for k in nodes:
-            drift = mult * sig * np.sqrt(int(k))
-            path.append({"step": int(k), "price": round(p0 * float(np.exp(rs[k] + drift)), 2)})
-        out.append({"name": name, "sigma_mult": mult,
-                    "market_drift_pct": round(float(np.expm1(mult * sig * np.sqrt(max(nodes)))) * 100, 1),
-                    "path": path})
-    return out, dict(sigma_per_period=round(sig * 100, 2),
-                     note="三条线是「假设大盘强/中/弱」下的条件情景，不是模型对大盘的预测，也不是概率")
+    return None, None
 
 
 def scenarios(period, H, code, as_of, nodes, p0, n_show=6):
@@ -835,7 +824,8 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
                 block=sim.get("block"), pool_cond=bool(sim.get("pool_cond"))))
     except Exception:
         pass
-    cond_scen, cond_meta = cond_scenarios(td, i, nodes, p0, rs)
+    # 「市场偏强/偏弱」条件情景已删除（V3.5）：它只是假设，不是预测，见 cond_scenarios 的说明
+    cond_scen, cond_meta = None, None
     # ---- 趋势概率：按 as_of 选分类器（折内用折模型）----
     entry, cls_basis = _cls_for(b, i)
     if entry is None and b.get("cls_blocks") is None:
