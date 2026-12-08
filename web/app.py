@@ -508,7 +508,14 @@ def trend_band():
         td = _td(period)
         H = int(hv) if hv else 26
         as_of = int(av) if av else None
-        return jsonify(ewma_band(td, code, H=H, as_of_index=as_of))
+        out = ewma_band(td, code, H=H, as_of_index=as_of)
+        # 横轴日期（和数据里已有的那几期用真实日期，其余外推）
+        try:
+            from trend.path_predict import _future_dates
+            out["future_dates"] = _future_dates(td, int(out.get("as_of_index")), H)
+        except Exception:
+            pass
+        return jsonify(out)
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
     except Exception as e:

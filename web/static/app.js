@@ -471,8 +471,7 @@ function legendHTML(t) {
   };
   if (BANDMODE) {
     const bAsOf = (REND && REND.band && REND.band.as_of) || '';
-    return `<span><i style="background:#4a463c"></i><b>零漂移中心</b>（不涨不跌）${
-      bAsOf ? `<em class="lgdate">${shortD(bAsOf)}</em>` : ''}</span>
+    return `<span><i style="background:#4a463c"></i><b>零漂移中心</b>（不涨不跌）</span>
       <span><i style="background:#c9bcd8"></i>波动范围 80%（该股 EWMA 波动放大到 k 期）</span>${real}
       <button type="button" class="lgbtn" id="bandToggle" style="margin-left:auto">换回模型路径</button>`;
   }
@@ -485,12 +484,9 @@ function legendHTML(t) {
   const tp0 = (REND && REND.trendpath) || null;
   const asOf = (tp0 && tp0.as_of) || '';
   const prevAsOf = (tp0 && tp0.roll && tp0.roll.prev_as_of) || '';
-  return `<span><i style="background:#6b3fa0"></i><b id="lgsimname">${baseNm}</b>（点线可切换）${
-    asOf ? `<em class="lgdate">${shortD(asOf)}</em>` : ''}</span>
-    <span><i style="background:repeating-linear-gradient(90deg,#4f6b78 0 5px,transparent 5px 8px)"></i>昨天的路径${
-      prevAsOf ? `<em class="lgdate">${shortD(prevAsOf)}</em>` : ''}</span>
-    <span><i style="background:repeating-linear-gradient(90deg,#9b7bc4 0 2px,transparent 2px 5px)"></i>今天的重预测${
-      asOf ? `<em class="lgdate">${shortD(asOf)}</em>` : ''}</span>
+  return `<span><i style="background:#6b3fa0"></i><b id="lgsimname">${baseNm}</b>（点线可切换）</span>
+    <span><i style="background:repeating-linear-gradient(90deg,#4f6b78 0 5px,transparent 5px 8px)"></i>昨天的路径</span>
+    <span><i style="background:repeating-linear-gradient(90deg,#9b7bc4 0 2px,transparent 2px 5px)"></i>今天的重预测</span>
     <span class="lgwrap"><i style="background:#cbbfe0"></i>其他可能${
       [1, 2, 3].map(i => `<button type="button" class="scenchip${SCENIDX === i ? ' on' : ''}" data-scen="${i}">可能 ${i}</button>`).join('')
     }<button type="button" class="lgbtn" id="lgscenToggle">换一条 ↻</button></span>
@@ -1198,6 +1194,31 @@ function drawMain(el, d) {
       font-variant-numeric="tabular-nums">${asOfTxt}</text>`;
   }
   s += `<text x="${X(xmin)}" y="${HH-5}" font-size="11.5" fill="#a9a294">${d.target.start}</text>`;
+  // 未来区的横轴日期：4 等分点 + 末点。数据里已有的就是真实日期，越界的按周期外推
+  const FD = (d.trendpath && d.trendpath.future_dates) || (d.band && d.band.future_dates) || [];
+  if (FD.length) {
+    const Hn = FD.length;
+    const picks = [...new Set([1, 2, 3, 4].map(t => Math.round(Hn * t / 4))
+      .filter(k => k >= 1 && k <= Hn))];
+    if (picks[picks.length - 1] !== Hn) picks.push(Hn);
+    const fmtD = (v) => {
+      const m = String(v || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      if (m) return `${m[2]}-${m[3]}`;
+      const w = String(v || '').match(/^(\d{4})W(\d+)$/);     // 旧周标签
+      return w ? `${w[1].slice(2)}W${w[2]}` : String(v || '');
+    };
+    picks.forEach((k, idx) => {
+      const q = FD[k - 1] || [];
+      const txt = fmtD(q[0]);
+      if (!txt) return;
+      const x = X(k), isLast = (k === Hn);
+      s += `<line x1="${x}" x2="${x}" y1="${HH-pad.b}" y2="${HH-pad.b+3}" stroke="#d9d3c4"/>`;
+      s += `<text x="${isLast ? x - 2 : x}" y="${HH-5}" font-size="10.5" fill="#8d8878"
+        text-anchor="${isLast ? 'end' : 'middle'}"
+        font-variant-numeric="tabular-nums">${txt}<title>第 ${k} ${d.unit}后${
+          q[1] ? '（按周期外推）' : '（真实日期）'}：${q[0]}</title></text>`;
+    });
+  }
   s += `</svg>`;
   el.innerHTML = s;
   // 紫线描线动画（只在支持 getTotalLength 时做，失败不影响显示）

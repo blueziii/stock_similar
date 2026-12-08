@@ -369,6 +369,31 @@ def load_or_build_panel(td, H, stride, min_hist, verbose=False):
     return P
 
 
+def _future_dates(td, i, H):
+    """未来 H 期各自对应的日期，用于横轴标注。
+
+    数据里已经有的那几期用真实日期（est=0），越界的按周期外推（est=1，
+    前端加「≈」前缀，不假装是真实交易日）。
+    """
+    import re as _re2
+    dates = [str(v) for v in td.d.dates]
+    T = len(dates)
+    out = []
+    for k in range(1, int(H) + 1):
+        if i + k < T:
+            v = dates[i + k]
+            if _re2.match(r"^\d{4}W\d+$", v):
+                try:
+                    from web.engine import iso_from_week as _iso2
+                    v = _iso2(v)
+                except Exception:
+                    pass
+            out.append([v, 0])
+        else:
+            out.append([_future_label(dates[i], k, td.period), 1])
+    return out
+
+
 def _future_label(last_label, k, period):
     """把"最后一根 K 线的标签"往后推 k 期，得到预测节点的日期（未来没有真实 K 线）。"""
     import datetime
@@ -647,6 +672,7 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
         "horizon": int(H),
         "as_of": d.dates[i],
         "as_of_index": i,
+        "future_dates": _future_dates(td, i, H),
         "symbol": code,
         "name": d.names[j],
         "current_price": round(p0, 2),

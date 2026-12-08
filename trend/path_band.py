@@ -313,7 +313,8 @@ def ewma_band(td, code, H=60, as_of_index=None):
                         lo=round(float(p0 * np.exp(lo_z * s)), 2),
                         mid=round(p0, 2),
                         hi=round(float(p0 * np.exp(hi_z * s)), 2)))
-    return dict(symbol=code, name=d.names[j], as_of=str(d.dates[i]), price=round(p0, 2),
+    return dict(symbol=code, name=d.names[j], as_of=str(d.dates[i]), as_of_index=int(i),
+                price=round(p0, 2),
                 horizon=int(H), sigma_pct=round(sigma * 100, 2), lam=LAM, alpha=ALPHA,
                 fitted_to=z.get("fitted_to"), n_fit=z.get("fitted_rows"),
                 points=pts,

@@ -269,11 +269,7 @@ svg{display:block;width:100%;height:auto}
 }
 .legend i{display:inline-block;width:15px;height:2px;border-radius:1px;margin-right:5px;vertical-align:3px}
 .legend b{color:var(--ink-2);font-weight:600}
-/* 图例里跟在名字后面的日期（等宽小字，别抢主线） */
-.legend .lgdate{
-  font-style:normal;font-family:var(--mono);font-size:calc(9.5px * var(--k));
-  color:var(--mute-2);margin-left:calc(3px * var(--k));letter-spacing:0;
-}
+
 /* 「其他可能」那一组：可能1/2/3 可以直接点选，换一条在它右边 */
 .lgwrap{display:inline-flex;align-items:center;gap:calc(3px * var(--k))}
 .scenchip{
