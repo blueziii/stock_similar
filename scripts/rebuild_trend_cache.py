@@ -16,6 +16,9 @@
     python scripts/rebuild_trend_cache.py --period w      # 只做周线
     python scripts/rebuild_trend_cache.py --period w --horizon 26 --only sim
     python scripts/rebuild_trend_cache.py --skip band     # 不动波动带
+    python scripts/rebuild_trend_cache.py --jobs 3        # 按档位并行（建议 2~3）
+
+已有效的缓存会自动跳过（三处都有签名校验），所以重复跑只有秒级。
 """
 import os
 import sys
@@ -34,6 +37,10 @@ for _f in (sys.stdout, sys.stderr):
         pass
 
 HORIZONS = {"d": [5, 20, 60, 120], "w": [4, 13, 26, 52], "m": [1, 3, 6, 12]}
+# 建库顺序：先建最常被打开的（页面默认周线 26、日线 60），冷门档位排后面。
+# 后台重建时用户先看到的是这些，剩下的慢慢补齐。
+PRIORITY = [("w", 26), ("w", 52), ("w", 13), ("d", 60), ("d", 20),
+            ("w", 4), ("d", 5), ("d", 120), ("m", 3), ("m", 6), ("m", 12), ("m", 1)]
 
 
 def main():
@@ -42,36 +49,82 @@ def main():
     ap.add_argument("--horizon", type=int, default=0, help="只做一个档位")
     ap.add_argument("--only", default="cache,sim,band", help="cache,sim,band 的子集")
     ap.add_argument("--skip", default="", help="要跳过的步骤，逗号分隔")
+    ap.add_argument("--jobs", type=int, default=1,
+                    help="并行进程数。**实测不划算**（月线三档 28.7s → 33.7s）："
+                         "每进程都要重新 import + 建数据视图 + 读面板，还要抢显存。默认 1")
     a = ap.parse_args()
     want = {x.strip() for x in a.only.split(",") if x.strip()}
     want -= {x.strip() for x in a.skip.split(",") if x.strip()}
 
+    periods = [a.period] if a.period else ["w", "d", "m"]
+    if a.horizon:
+        tasks = [(p, a.horizon) for p in periods]
+    else:                                    # 按 PRIORITY 排序，先建常用的
+        sel = set(periods)
+        tasks = [(p, H) for p, H in PRIORITY if p in sel]
+        # 补上 PRIORITY 里没列到的档位（防止以后加档位忘了同步）
+        for p in periods:
+            for H in HORIZONS.get(p, []):
+                if (p, H) not in tasks:
+                    tasks.append((p, H))
+
+    t_all = time.time()
+    if a.jobs > 1 and len(tasks) > 1:
+        import subprocess
+        import concurrent.futures as cf
+
+        def run_one(period, H):
+            cmd = [sys.executable, os.path.abspath(__file__),
+                   "--period", period, "--horizon", str(H),
+                   "--only", ",".join(sorted(want))]
+            t0 = time.time()
+            p = subprocess.run(cmd, capture_output=True, text=True,
+                               encoding="utf-8", errors="replace")
+            tail = [ln.strip() for ln in (p.stdout or "").splitlines()
+                    if ("就绪" in ln or "跳过" in ln or "失败" in ln)]
+            return period, H, time.time() - t0, p.returncode, tail
+
+        print(f"并行 {a.jobs} 进程 × {len(tasks)} 个档位", flush=True)
+        with cf.ThreadPoolExecutor(max_workers=a.jobs) as ex:
+            for period, H, dt, rc, tail in ex.map(lambda t: run_one(*t), tasks):
+                print(f"  {period} H={H:<4} {dt:6.0f}s rc={rc} " + " | ".join(tail), flush=True)
+        print(f"\n全部完成，合计 {time.time()-t_all:.0f}s", flush=True)
+        return
+
     from engine import Engine
     from trend.data import TrendData
     E = Engine("w")                         # 三个周期共用一个 Engine，省一半内存
-    periods = [a.period] if a.period else ["w", "d", "m"]
-    t_all = time.time()
-    for period in periods:
-        hs = [a.horizon] if a.horizon else HORIZONS.get(period, [])
+    for period, H in tasks:
         td = TrendData(period, engine=E)
-        for H in hs:
-            t0 = time.time()
-            print(f"\n=== {period} H={H} ===", flush=True)
-            if "cache" in want:
-                from trend.path_predict import get_cache
-                b = get_cache(td, H=H, verbose=True)
-                print(f"  path_cache 就绪：{len(b.get('reg') or {})} 个节点，"
-                      f"{time.time()-t0:.0f}s", flush=True)
-            if "sim" in want:
-                from trend.path_sim import build, sim_path
+        t0 = time.time()
+        print(f"\n=== {period} H={H} ===", flush=True)
+        if "cache" in want:
+            from trend.path_predict import get_cache
+            b = get_cache(td, H=H, verbose=True)
+            print(f"  path_cache 就绪：{len(b.get('reg') or {})} 个节点，"
+                  f"{time.time()-t0:.0f}s", flush=True)
+        if "sim" in want:
+            from trend.path_sim import build, sim_path, _load_cache, cache_ok
+            b0 = _load_cache(td, H)
+            ok0, why0 = cache_ok(b0, td, H)
+            if ok0:
+                print(f"  path_sim 已有效（{os.path.getsize(sim_path(period, H))/1e6:.1f} MB），跳过",
+                      flush=True)
+            else:
+                print(f"  重建 path_sim：{why0 or '无缓存'}", flush=True)
                 build(period, H, verbose=True)
-                print(f"  path_sim 就绪：{os.path.getsize(sim_path(period, H))/1e6:.1f} MB", flush=True)
-            if "band" in want:
-                from trend.path_band import calibrate_z
+                print(f"  path_sim 就绪：{os.path.getsize(sim_path(period, H))/1e6:.1f} MB",
+                      flush=True)
+        if "band" in want:
+            from trend.path_band import calibrate_z, try_z
+            z = try_z(period, H, td=td)
+            if z is not None:
+                print(f"  band z 已有效（{z.get('calibrated_at')}），跳过", flush=True)
+            else:
                 z = calibrate_z(period, H, verbose=False)
-                print(f"  band z 就绪：{z['fitted_rows']:,} 行，"
-                      f"标定到 {z['fitted_to']}", flush=True)
-            print(f"  本档位共 {time.time()-t0:.0f}s", flush=True)
+                print(f"  band z 就绪：{z['fitted_rows']:,} 行，标定到 {z['fitted_to']}",
+                      flush=True)
+        print(f"  本档位共 {time.time()-t0:.0f}s", flush=True)
     print(f"\n全部完成，合计 {time.time()-t_all:.0f}s", flush=True)
 
 

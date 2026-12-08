@@ -40,7 +40,12 @@ def human(n):
 
 def live_panels():
     """当前代码真正会读到的面板文件名集合（不能靠"留最新"猜——同一 (周期,H,stride)
-    可能同时有两份在用：path_cache 要标签成熟的面板，path_sim/path_band 不要）。"""
+    可能同时有两份在用：口径变了会换指纹）。
+
+    V3.2 起 path_cache 也用"每周期一份、不要求标签成熟"的面板（分类标签现算），
+    所以 panel_H 用 PANEL_H、require_label 一律 False，只有 min_hist 随 H 变
+    （min(80, max(40, H))，H=52/60/120 时等于 H）。
+    """
     from trend.path_predict import _panel_sig, data_sig, PANEL_H
     from trend.data import TrendData
     live = set()
@@ -48,16 +53,11 @@ def live_panels():
         t = TrendData(period)
         stride = {"d": 10, "w": 3, "m": 1}.get(period, 3)
         dsig = data_sig(t)
-        # path_cache：每个界面档位一份（require_label=True）
-        for H in hs:
+        ph = PANEL_H.get(period, hs[-1])
+        for H in set(hs) | {ph}:
             mh = min(80, max(40, H))
-            sig = _panel_sig(period, H, stride, mh, dsig, True)
-            live.add(f"panel_{period}_{H}_{stride}_{sig}.npz")
-        # path_sim / path_band：每周期共用 panel_H，但 min_hist 随 H 变（40 / H 较大时 = H）
-        for H in hs + [PANEL_H.get(period, hs[-1])]:
-            mh = min(80, max(40, H))
-            sig = _panel_sig(period, PANEL_H.get(period, H), stride, mh, dsig, False)
-            live.add(f"panel_{period}_{PANEL_H.get(period, H)}_{stride}_{sig}.npz")
+            sig = _panel_sig(period, ph, stride, mh, dsig, False)
+            live.add(f"panel_{period}_{ph}_{stride}_{sig}.npz")
     return live
 
 

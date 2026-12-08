@@ -51,6 +51,7 @@ import sys
 import time
 import hashlib
 import argparse
+import warnings
 
 import numpy as np
 
@@ -136,6 +137,11 @@ def _xsec_mean_full(d, i_uniq, H):
 
     与训练标签同口径（`labels()` 里 y 减去的是同一观测日全市场同 k 期收益的均值），
     旧实现拿"池内这几百行"自己 demean，是不够格的近似。
+
+    试过按 t 向量化成"一次算一张 (时点数 × 股票数) 的矩阵"，**反而更慢**
+    （w26：20ms → 57ms），因为每次只要算一行、每行只有 5000 个数，
+    numpy 的 nanmean 已经是 C 循环，向量化多出来的大数组分配/掩码复制才是开销。
+    保持逐时点实现，只把警告静音和"稀疏时点不给值"的守卫写清楚。
     """
     i_uniq = np.asarray(i_uniq, dtype=int)
     out = np.full((i_uniq.size, H), np.nan, dtype=np.float64)

@@ -472,19 +472,41 @@ def features_row(td, i, code):
     return x
 
 
+def _panel_labels(td, P, H, c=0.5):
+    """按面板行现算 H 期的三分类标签（0/1/2，无效 -1）。
+
+    为什么不在面板里存：面板的 X（42 个特征）与 H 无关，只有这份分类标签依赖 H。
+    原来为了拿标签，每个档位都重建一份面板——日线 4 个档位 = 4 次全市场特征工程，
+    每次约 50 秒，纯浪费。现在面板每周期只建一份，标签在这里按需算（0.5 秒级）。
+    """
+    y = np.full(len(P["didx"]), -1, dtype=np.int8)
+    cache = {}
+    for i in np.unique(P["didx"]):
+        yi, _, _, _ = td.labels(int(i), H, c=c)
+        cache[int(i)] = yi
+    for k in range(len(P["didx"])):
+        y[k] = cache[int(P["didx"][k])][P["jidx"][k]]
+    return y
+
+
 def build_cache(td, H=13, seed=0, n_jobs=6, verbose=True, stride=None, dense=True,
                 neutral=None):
-    """stride 默认按周期取：周线 3、日线 10、月线 1（日线按 3 会生成 300 万行，没必要）。"""
-    """用全部"标签已成熟"的样本训练路径回归 + 状态分类，并固化分组概率标定，存盘。"""
+    """训练路径回归 + 状态分类，并固化分组概率标定，存盘。
+
+    stride 默认按周期取：周线 3、日线 10、月线 1（日线按 3 会生成 300 万行，没必要）。
+    面板按"每周期一份"共用（`require_label=False`），分类标签用 `_panel_labels` 现算。
+    """
     if neutral is None:
         neutral = _sw("TREND_PATH_NEUTRAL")
     d = td.d
     if stride is None:
         stride = {"d": 10, "w": 3, "m": 1}.get(td.period, 3)
     mh = min(80, max(40, H))
-    P = load_or_build_panel(td, H, stride, mh, verbose=verbose)
+    P = load_or_build_panel(td, PANEL_H.get(td.period, H), stride, mh, verbose=verbose,
+                            require_label=False)
     X, didx, jidx = P["X"], P["didx"], P["jidx"]
-    ok_tr = didx + H <= td.T - 1
+    YCLS = _panel_labels(td, P, H)          # 分类标签随 H 变，不存面板里
+    ok_tr = (didx + H <= td.T - 1) & (YCLS >= 0)
     # 训练段内部切出末尾 20% 时点做概率校准（标签同样成熟）
     tr_i = didx[ok_tr]
     thr = float(np.quantile(tr_i, 0.8))
@@ -509,18 +531,18 @@ def build_cache(td, H=13, seed=0, n_jobs=6, verbose=True, stride=None, dense=Tru
         reg[int(k)] = m
         if verbose:
             print(f"  节点 {k}: {int(sel.sum())} 行", flush=True)
-    ycls = P["y"][ok_tr]
+    ycls = YCLS[ok_tr]
     # ---- 分组概率标定（temp+prior，按市场 20 期动量分 5 档）----
     col_mom = FEATURE_ORDER.index("mkt_mom20")
-    prior = np.bincount(P["y"][fit_mask], minlength=3) / max(1, fit_mask.sum())
+    prior = np.bincount(YCLS[fit_mask], minlength=3) / max(1, fit_mask.sum())
     edges = regime_edges(X[fit_mask][:, col_mom])
     cal_params = {"global": [1.0, 0.5], "groups": {}}
     try:
         cls_fit = make_model("lgbm", seed=seed, n_jobs=n_jobs)
-        cls_fit.fit(X[fit_mask], P["y"][fit_mask])
+        cls_fit.fit(X[fit_mask], YCLS[fit_mask])
         p_cal = cls_fit.predict_proba(X[cal_mask])
         g_cal = regime_of(X[cal_mask][:, col_mom], edges)
-        cal_params = fit_grouped(p_cal, P["y"][cal_mask], g_cal, prior)
+        cal_params = fit_grouped(p_cal, YCLS[cal_mask], g_cal, prior)
         if verbose:
             print(f"  标定：全局 T={cal_params['global'][0]:.2f} λ={cal_params['global'][1]:.2f}，"
                   f"分组 {len(cal_params['groups'])} 个", flush=True)
