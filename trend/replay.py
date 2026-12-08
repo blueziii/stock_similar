@@ -26,17 +26,16 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
 
-def _mdd(prices):
-    p = np.asarray(prices, dtype=float)
-    if p.size < 2:
-        return 0.0
-    peak = np.maximum.accumulate(p)
-    return float(np.min(p / peak - 1.0))
-
-
 def replay(td, code, back=13, H=26):
-    """返回一次回放的预测路径、真实路径与误差指标。"""
+    """返回一次回放的预测路径、真实路径与误差指标。
+
+    因果性：`simulate(as_of=i)` 只允许用"训练标签全部早于 i 成熟"的模型
+    （见 trend/path_sim.py::_models_for），残差池也按成熟度隔离。所以这里的回放
+    是货真价实的"当时会画成什么样"，不是拿见过未来的模型事后描出来的。
+    `model_used` 会告出这次用的是哪套权重，页面照原样显示。
+    """
     from trend.path_sim import simulate
+    from trend.path_eval import compare
     d = td.d
     j = int(d.idx[code])
     ok = np.where(np.isfinite(d.Lg[:, j]))[0]
@@ -48,7 +47,8 @@ def replay(td, code, back=13, H=26):
         return {"error": "回放位置太早，样本不足以算结构特征"}
     pred = simulate(td, code, as_of_index=i, H=H)
     if not pred:
-        return {"error": "该档位还没有情景缓存，请先进入该档位构建一次"}
+        return {"error": "这一档在 %s 还没有可用的因果模型或成熟残差（重建缓存后再试）"
+                         % str(d.dates[max(0, i)])}
 
     med = [{"step": int(q["step"]), "price": float(q["price"])} for q in pred["medoid"]]
     p0 = float(pred["p0"])
@@ -61,45 +61,39 @@ def replay(td, code, back=13, H=26):
     if len(act) < 3:
         return {"error": "回放点之后没有足够的真实行情"}
 
-    # 误差（只算重叠步）
+    # 误差（只算重叠步）：口径统一走 trend/path_eval.py，并附带与零漂移基准的对照
     amap = {q["step"]: q["price"] for q in act}
     pairs = [(q["price"], amap[q["step"]]) for q in med if q["step"] in amap]
     pv = np.array([a for a, _ in pairs], dtype=float)
     av = np.array([b for _, b in pairs], dtype=float)
-    mae_pt = float(np.mean(np.abs(pv - av)) / p0 * 100)
-    end_err = float(abs(pv[-1] - av[-1]) / av[-1] * 100)
-    pred_ret = float(pv[-1] / p0 - 1)
-    act_ret = float(av[-1] / p0 - 1)
-    dir_ok = bool(np.sign(pred_ret) == np.sign(act_ret))
-
-    # 训练切点（与 path_sim.build 相同：前 75% 时点）
-    dates = list(d.dates)
-    cut_i = None
-    try:
-        ud = sorted(set(dates))
-        cut = ud[int(round(len(ud) * 0.75))]
-        cut_i = dates.index(cut)
-    except Exception:
-        pass
+    cmp = compare(pv, av, p0=p0)
+    if not cmp.get("ok"):
+        return {"error": "误差计算失败：%s" % cmp.get("reason")}
 
     return {
         "period": td.period, "code": code,
         "as_of": str(d.dates[i]), "as_of_index": int(i),
         "price": round(p0, 2), "H": int(pred["H"]), "back": int(back),
-        "in_train": bool(cut_i is not None and i < cut_i),   # True = 该点早于训练切点（更干净的样本外）
-        "cut_date": str(d.dates[cut_i]) if cut_i is not None else None,
+        "model_used": pred.get("model_used"),        # 这次用的是哪套权重（当时可用的）
+        "causal": True,
+        "pool_matured": pred.get("pool_matured"),
         "pred": med, "actual": act,
         "metrics": {
-            "end_err_pct": round(end_err, 2),
-            "path_mae_pt": round(mae_pt, 2),
-            "pred_ret_pct": round(pred_ret * 100, 2),
-            "actual_ret_pct": round(act_ret * 100, 2),
-            "dir_ok": dir_ok,
-            "mdd_pred_pct": round(_mdd(pv) * 100, 2),
-            "mdd_actual_pct": round(_mdd(av) * 100, 2),
+            "end_err_pct": cmp["end_err_pct"],
+            "path_mae_pt": cmp["mae_pt"],
+            "pred_ret_pct": cmp["pred_ret_pct"],
+            "actual_ret_pct": cmp["act_ret_pct"],
+            "dir_ok": cmp["dir_ok"],
+            "mdd_pred_pct": cmp["mdd_pred_pct"],
+            "mdd_actual_pct": cmp["mdd_actual_pct"],
+            # 与"假设不涨不跌"对照：skill > 0 才说明模型比零漂移更有用
+            "zd_path_mae_pt": cmp["zd_mae_pt"],
+            "zd_end_err_pct": cmp["zd_end_err_pct"],
+            "mae_skill": cmp["mae_skill"],
+            "end_skill": cmp["end_skill"],
         },
-        "note": ("回放只把特征截到那一天；模型权重训练于 %s，因此晚于该日期的回放属于"
-                 "「参数见过这段行情」，误差会偏乐观" % (str(d.dates[cut_i]) if cut_i is not None else "未知")),
+        "note": ("回放严格因果：模型只用 %s 之前已成熟的标签训练，残差池只用 %s 之前"
+                 "走完预测窗口的样本" % (str(d.dates[i]), str(d.dates[i]))),
     }
 
 

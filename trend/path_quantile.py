@@ -40,13 +40,18 @@ Q = (0.1, 0.5, 0.9)          # 分位
 MIN_TRAIN = 20_000           # 训练行数下限，不够就直接判证据不足
 
 
-def build_targets(td, H=60, stride=10, ks=None, min_hist=80, max_rows=None, seed=0):
+def build_targets(td, H=60, stride=10, ks=None, min_hist=80, max_rows=None, seed=0,
+                  panel=None):
     """面板特征 + 逐期累计对数收益矩阵。
+
+    panel：可传入已经建好的面板（`load_or_build_panel(..., require_label=False)`），
+    避免每次标定都重跑一遍特征工程。
 
     返回 dict(X, Y, didx, dates, ks, features)；Y[:, q] 对应 ks[q] 期的 R_{t,k}。
     标签用对数价格直接相减（cache 里存的就是 ln 价），t+k 越界或停牌 → NaN，训练/验收各自过滤。
     """
-    P = td.panel(H=H, stride=stride, min_hist=min_hist)
+    P = panel if panel is not None else td.panel(H=H, stride=stride, min_hist=min_hist,
+                                                 require_label=False)
     d = td.d
     j = P["jidx"]
     i = P["didx"]

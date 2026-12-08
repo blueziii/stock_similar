@@ -747,7 +747,10 @@ function drawReplay(box, r) {
     (act.length < pred.length
       ? `<span class="chip">实际只走到 ${act[act.length-1] ? act[act.length-1].step : 0} 期（后面还没发生），误差只算重叠部分</span>`
       : ''),
-    `<span class="chip">${r.in_train ? '该点早于训练切点（样本外）' : '该点在训练切点之后（参数见过，误差偏乐观）'}</span>`
+    `<span class="chip">严格因果：${r.model_used || '当时可用的模型'}</span>`,
+    (m.zd_path_mae_pt != null
+      ? `<span class="chip ${m.mae_skill > 0 ? 'good' : 'bad'}">比「不涨不跌」${m.mae_skill > 0 ? '更准' : '更差'} ${Math.abs((m.mae_skill || 0) * 100).toFixed(1)}%</span>`
+      : '')
   ];
   box.innerHTML = svg + `<div class="rpstat">${chips.join('')}</div>`;
 }
@@ -1024,16 +1027,7 @@ function drawMain(el, d) {
         stroke-dasharray="5 4" opacity=".7"><title>${sc.name}（条件情景，非概率）</title></path>`;
     });
   }
-  if (tp && !SIM && d.trendpath.scenarios) {
-    d.trendpath.scenarios.forEach(sc => {
-      if (!sc || sc.length < 2) return;
-      const xs2 = sc.map(q => q.step), ys3 = sc.map(q => q.price);
-      let dp2 = `M ${X(xs2[0])} ${Y(ys3[0])}`;
-      for (let i = 1; i < sc.length; i++) dp2 += ` L ${X(xs2[i])} ${Y(ys3[i])}`;
-      s += `<path d="${dp2}" fill="none" stroke="#ab8fc7" stroke-width="1" opacity=".55"/>`;
-    });
-  }
-  if (tp && d.trendpath.band && !SIM) {
+  if (tp && !SIM && d.trendpath.band) {
     const bd = d.trendpath.band, n = bd.length;
     const X0 = i => X(i);
     let dd = `M ${X0(0)} ${Y(bd[0].hi)}`;

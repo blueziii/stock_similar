@@ -24,6 +24,7 @@ import os
 import sys
 import json
 import time
+import hashlib
 
 import numpy as np
 
@@ -34,6 +35,24 @@ sys.path.insert(0, ROOT)
 OUT = os.path.join(ROOT, "data", "trend")
 LAM = 0.94                  # EWMA 衰减（与 prediction_v2/baseline.py 一致）
 ALPHA = 0.2                 # 名义覆盖率 80%
+Z_SMOOTH = 5                # z 序列滑动平均窗口（只平滑参数，不动数据）
+# 标定口径版本：z 的算法、平滑窗口、口径常量任一改动都要 bump
+BAND_VERSION = "band-v2.0-2026-12"
+
+
+def band_payload(td, H, stride=None):
+    """z 标定结果能不能复用的全部输入。"""
+    from trend import ENGINE_VERSION
+    from trend.path_predict import data_sig
+    from trend.data import FEATURE_ORDER
+    stride = stride or {"d": 10, "w": 3, "m": 1}.get(td.period, 3)
+    return "|".join([BAND_VERSION, ENGINE_VERSION, td.period, str(int(H)),
+                     "stride=%d" % int(stride), "alpha=%s" % ALPHA, "lam=%s" % LAM,
+                     "smooth=%d" % Z_SMOOTH, ",".join(FEATURE_ORDER), data_sig(td)])
+
+
+def band_sig(td, H, stride=None):
+    return hashlib.md5(band_payload(td, H, stride).encode("utf-8")).hexdigest()
 
 
 def winkler(y, lo, hi, alpha=ALPHA):
@@ -210,12 +229,18 @@ def calibrate_z(period="d", H=60, stride=None, seed=0, verbose=True):
 
     这一步不需要模型：只有 λ 和两个分位点。窗口用"所有标签已成熟的时点"，
     不做样本内外切分——切分已在 path_band 的折里验过。
+
+    面板走 `load_or_build_panel` 的落盘缓存（且 require_label=False，不截断最新行情），
+    所以数据更新后重新标定只要几秒，而不是重跑一遍特征工程。
     """
     from trend.data import TrendData
     from trend.path_quantile import build_targets
+    from trend.path_predict import load_or_build_panel, PANEL_H
     td = TrendData(period)
     stride = stride or {"d": 10, "w": 3, "m": 1}.get(period, 3)
-    P = build_targets(td, H=H, stride=stride, ks=list(range(1, H + 1)))
+    panel = load_or_build_panel(td, PANEL_H.get(period, H), stride,
+                               min(80, max(40, H)), verbose=verbose, require_label=False)
+    P = build_targets(td, H=H, stride=stride, ks=list(range(1, H + 1)), panel=panel)
     d = td.d
     VOL = ewma_vol(d)
     i, j = P["didx"], P["jidx"]
@@ -247,9 +272,12 @@ def calibrate_z(period="d", H=60, stride=None, seed=0, verbose=True):
     for q, a, b in zip(z, zl_s, zh_s):
         q["z_lo_raw"], q["z_hi_raw"] = q["z_lo"], q["z_hi"]
         q["z_lo"], q["z_hi"] = float(a), float(b)
-    out = dict(period=period, H=H, stride=stride, alpha=ALPHA, lam=LAM, z_smooth=5,
-               fitted_rows=int(sig.size), fitted_from=str(d.dates[i.min()]), fitted_to=str(d.dates[i.max()]),
-               z=z)
+    out = dict(period=period, H=H, stride=stride, alpha=ALPHA, lam=LAM,
+               z_smooth=Z_SMOOTH, version=BAND_VERSION,
+               sig=band_sig(td, H, stride), sig_payload=band_payload(td, H, stride),
+               fitted_rows=int(sig.size),
+               fitted_from=str(d.dates[int(i.min())]), fitted_to=str(d.dates[int(i.max())]),
+               calibrated_at=time.strftime("%Y-%m-%d %H:%M"), z=z)
     fp = _zfile(period, H)
     old = {}
     if os.path.exists(fp):
@@ -271,17 +299,36 @@ def calibrate_z(period="d", H=60, stride=None, seed=0, verbose=True):
     return out
 
 
-def ensure_z(period, H):
-    """取已标定的 z；没有就现标（几秒），保证接口随时可用。"""
+def try_z(period, H, td=None, stride=None):
+    """只读已标定的 z：签名对不上（数据更新过/口径变过）就返回 None，不在请求里现标。"""
     fp = _zfile(period, H)
-    if os.path.exists(fp):
-        try:
-            z = (json.load(open(fp, encoding="utf-8")) or {}).get("production_z")
-            if z and len(z.get("z") or []) == H:
-                return z
-        except Exception:
-            pass
-    return calibrate_z(period, H, verbose=False)
+    if not os.path.exists(fp):
+        return None
+    try:
+        z = (json.load(open(fp, encoding="utf-8")) or {}).get("production_z")
+    except Exception:
+        return None
+    if not z or len(z.get("z") or []) != int(H):
+        return None
+    try:
+        if td is None:
+            from trend.data import TrendData
+            td = TrendData(period)
+        if z.get("sig") != band_sig(td, H, stride):
+            return None
+        if z.get("version") != BAND_VERSION:
+            return None
+    except Exception:
+        return None
+    return z
+
+
+def ensure_z(period, H, td=None, stride=None):
+    """取已标定的 z；没有或已过期就现标（几秒，面板走落盘缓存），保证接口随时可用。"""
+    z = try_z(period, H, td=td, stride=stride)
+    if z is not None:
+        return z
+    return calibrate_z(period, H, stride, verbose=False)
 
 
 def ewma_band(td, code, H=60, as_of_index=None):
@@ -303,7 +350,7 @@ def ewma_band(td, code, H=60, as_of_index=None):
             continue
         var = v ** 2 if not np.isfinite(var) else LAM * var + (1 - LAM) * v ** 2
     sigma = float(np.sqrt(var)) if np.isfinite(var) and var > 0 else np.nan
-    z = ensure_z(td.period, H)
+    z = ensure_z(td.period, H, td=td)
     zz = {(int(q["k"])): (float(q["z_lo"]), float(q["z_hi"])) for q in z["z"]}
     pts = []
     for k in range(1, H + 1):
@@ -317,6 +364,7 @@ def ewma_band(td, code, H=60, as_of_index=None):
                 price=round(p0, 2),
                 horizon=int(H), sigma_pct=round(sigma * 100, 2), lam=LAM, alpha=ALPHA,
                 fitted_to=z.get("fitted_to"), n_fit=z.get("fitted_rows"),
+                calibrated_at=z.get("calibrated_at"), basis="path_band:EwmaBand",
                 points=pts,
                 note="中心是零漂移（不预测涨跌）；上下界是该股自身 EWMA 波动放大到 k 期的 80% 分位")
 

@@ -143,6 +143,21 @@ def load_weight(period, H):
     return {"w": 0.0, "source": "未拟合（默认 0，即完全用今天的重预测）"}
 
 
+def _pred_step1(path):
+    """取一条路径里 step=1 的价格（=对"下一期"的预测）。
+
+    注意不能用 path[0]：那是 step 0，就是当天的收盘价。用错了的话
+    "昨天预测偏了多少"会退化成"昨天到今天的涨跌幅"，分档也就全错了。
+    """
+    for q in (path or []):
+        try:
+            if int(q.get("step", -1)) == 1:
+                return float(q["price"])
+        except Exception:
+            continue
+    return None
+
+
 def deviation_bucket(dev_pct):
     """按"昨天 1 期预测偏差"分档：偏差越大，旧路径越不可信。"""
     if dev_pct is None or not np.isfinite(dev_pct):
@@ -173,11 +188,12 @@ def _one_date(td, code, i, H, n_paths=120):
         t = i + k
         if t < td.d.T and np.isfinite(td.d.Lg[t, j]):
             act[k] = float(np.exp(td.d.Lg[t, j]))
-    # 昨天 1 期预测的偏差（用于分档）
+    # 昨天对"今天这一期"的预测偏差（用于分档）：取 step=1 的预测价，不是 step=0 的昨收
     dev = None
     try:
-        p1_prev = float(sim_prev["medoid"][0]["price"])
-        dev = abs(p0_now / p1_prev - 1) * 100
+        p1_prev = _pred_step1(sim_prev["medoid"])
+        if p1_prev:
+            dev = abs(p0_now / p1_prev - 1) * 100
     except Exception:
         pass
     return dict(i=i, as_of=str(td.d.dates[i]), p0=p0_now, old=old, new=new, act=act, dev=dev)
@@ -294,8 +310,8 @@ def roll_forward(td, code, H, sim_now, as_of_index=None):
         old = inherit({"p0": prev.get("p0"), "path": prev.get("prev_new") or prev.get("final") or []},
                       p0, elapsed=elapsed)
         try:
-            p1 = float((prev.get("prev_new") or [])[0]["price"])
-            dev = abs(p0 / p1 - 1) * 100
+            p1 = _pred_step1(prev.get("prev_new") or [])
+            dev = abs(p0 / p1 - 1) * 100 if p1 else None
         except Exception:
             dev = None
     new = [{"step": int(q["step"]), "price": float(q["price"])} for q in (sim_now.get("medoid") or [])]

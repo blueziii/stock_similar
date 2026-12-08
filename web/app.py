@@ -301,9 +301,14 @@ def trend_track():
     recent = int(request.args.get("recent", 30))
     try:
         from trend.pred_track import evaluate, evaluate_roll
-        out = evaluate(period, recent)
+        td = None
         try:
-            out["roll"] = evaluate_roll(recent)
+            td = _td(period or "w")        # 复用同一份数据视图，别再 new 一个全量 DataSet
+        except Exception:
+            td = None
+        out = evaluate(period, recent, td=td)
+        try:
+            out["roll"] = evaluate_roll(recent, td=td)
         except Exception as e:
             out["roll"] = {"n": 0, "note": repr(e)}
         return jsonify(out)

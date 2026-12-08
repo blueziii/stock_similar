@@ -17,6 +17,7 @@
 """
 import os
 import sys
+import warnings
 
 import numpy as np
 
@@ -196,17 +197,23 @@ class TrendData:
         # 均线距离
         for k in (20, 60):
             if i >= k:
-                ma = np.nanmean(d.Lg[i - k + 1:i + 1], axis=0)
+                with warnings.catch_warnings():          # 全 NaN 列（次新/长期停牌）不必刷警告
+                    warnings.simplefilter("ignore", RuntimeWarning)
+                    ma = np.nanmean(d.Lg[i - k + 1:i + 1], axis=0)
                 out["dist_ma%d" % k] = np.where(np.isfinite(ma) & np.isfinite(lp), lp - ma, np.nan)
             else:
                 out["dist_ma%d" % k] = np.full(N, np.nan)
         # 距离一年高点
         look = min(250, i + 1)
-        hi = np.nanmax(d.Lg[i - look + 1:i + 1], axis=0)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            hi = np.nanmax(d.Lg[i - look + 1:i + 1], axis=0)
         out["dd_from_high"] = np.where(np.isfinite(hi) & np.isfinite(lp), lp - hi, np.nan)
         # 波动状态（近 120 期 std，与标签用的 σ 一致）
         seg = d.Lg[max(0, i - 120):i + 1].astype(np.float64)
-        out["vol_state"] = np.nanstd(np.diff(seg, axis=0), axis=0)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            out["vol_state"] = np.nanstd(np.diff(seg, axis=0), axis=0)
         # 量能：量比与量比变化（feat 通道 0 = 量比）
         if d.feat is not None:
             vr = d.feat[:, i, 0].astype(np.float64)   # feat 形状是 (N, T, 4)
@@ -232,23 +239,38 @@ class TrendData:
         out["rel_ind26"] = r26 - ind26
         # 突破：收盘创 60 期新高
         if i >= 60:
-            hi60 = np.nanmax(d.Lg[i - 59:i + 1], axis=0)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                hi60 = np.nanmax(d.Lg[i - 59:i + 1], axis=0)
             out["breakout"] = np.where(np.isfinite(hi60), (lp >= hi60 - 1e-12).astype(float), np.nan)
         else:
             out["breakout"] = np.full(N, np.nan)
         return out
 
     # ---------- 面板 ----------
-    def panel(self, H=13, stride=2, min_hist=80, tau_c=0.5, start=None, end=None):
-        """组装面板：返回 dict(X, y, dates, codes, groups)。"""
+    def panel(self, H=13, stride=2, min_hist=80, tau_c=0.5, start=None, end=None,
+              require_label=True):
+        """组装面板：返回 dict(X, y, dates, codes, groups)。
+
+        require_label=True（默认）：只保留**标签已成熟且有值**的观测（y≥0），
+            分类验收（trend/validate.py）用这个口径。
+        require_label=False：只要求特征所在时点有价格，标签可以是 -1（未成熟）。
+            路径类实验（path_sim / path_band / path_quantile）只需要 X，
+            它们自己按 Lg 造 Y；用 False 才能把**最近几期**的行情取进面板，
+            否则面板会被 panel_H 的标签成熟条件截在前面（周线白丢 52 周最新行情）。
+        """
         d = self.d
         k_of = self.p2.k_of
         start = int(start if start is not None else min_hist)
-        end = int(end if end is not None else self.T - H - 1)
+        end = int(end if end is not None else (self.T - 1 if not require_label
+                                               else self.T - H - 1))
         rows, ys, dts, cds, didx, jidx = [], [], [], [], [], []
         for i in range(start, end + 1, stride):
             y, R, tau, sig = self.labels(i, H, c=tau_c)
-            ok = y >= 0
+            if require_label:
+                ok = y >= 0
+            else:
+                ok = np.isfinite(d.Lg[i])
             if ok.sum() < 50:
                 continue
             mf = self.market_feats(i)

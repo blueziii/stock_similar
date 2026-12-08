@@ -1,0 +1,30 @@
+V3.0：修 P0 残差池未来信息泄漏 + walk-forward 重训 + 缓存签名 + 四项自动测试
+
+P0（审计漏项，用户复审时指出）：path_sim.simulate(as_of_index=过去) 把整池残差拿来抽样，
+历史预测会用上 as_of 之后才发生的波动；replay / path_roll / path_roll_shrink 全部受污染。
+- 残差池每条存 pool_didx，只用 pool_didx + H <= as_of 的样本；条件化分档三分位也只用筛选后的池
+- 筛选后不足 500 行直接返回 None，不伪造
+- walk-forward：时点切 1+n_blocks 段，第 b 段用截至段起点、标签已成熟的数据训练再段内预测，
+  得到真样本外残差，并留档该段模型
+- 骨架用全部成熟数据重训，记 reg_causal_from，只有 as_of >= 它才允许用最终模型（实盘即如此）
+- 面板改 require_label=False，不再被 panel_H 的标签成熟条件截断（周线白丢最近 52 周）
+- 训练目标补回同日全市场截面去均值（v3.0 漏掉，骨架会带市场漂移，周线 52 档误差 0.30→2.01）
+- 块长自相关改成按行统计（原来 ravel 把行边界当连续时间）
+
+缓存签名：path_predict 校验 ENGINE_VERSION（七项），path_sim 一个 md5 覆盖版本/特征/参数/行情/事件，
+path_band 的 z 带数据签名与口径版本，try_z 只读不算、过期才重标（复用落盘面板）。
+
+口径统一：predict() 下发的浅紫带改调 path_band.ewma_band（与「看波动带」同一套数字）；
+删除 path_predict.scenarios（只叠残差、不加中位路径，且残差未按 as_of 隔离）。
+
+追踪：log_prediction 带 live 标记，evaluate 只结算线上预测，单列 n_replay；
+回放的 in_train 反向文案改为 model_used（原文案把样本内说成样本外）。
+
+新增：trend/path_eval.py（路径口径一处定义）、tests/（25 用例，无需 pytest）、
+scripts/rebuild_trend_cache.py、eval_trend_path.py、prune_trend_cache.py。
+
+因果口径重算（12 个界面档位全部重建并重新验收）：
+- 继承：周线 0.18985 vs 纯重预测 0.20713（好 8.3%）、日线 0.12007 vs 0.12406（好 3.2%）
+- 紫线 vs 零漂移：逐期 MAE 15.8pt vs 9.9pt（skill -0.54）、终点误差 12.9% vs 12.7%、方向命中 54.8%
+- 泄漏口径的 pred_log / snapshots / roll_weight 已归档到 data/trend/legacy/（pre-causal）
+- 清理 18 份孤儿面板 1.95GB（data/trend 4.30→2.39GB）

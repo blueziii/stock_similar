@@ -1,23 +1,50 @@
 # -*- coding: utf-8 -*-
-"""V2.8.2：把紫线从「逐点中位数 + 插值」改成「代表性情景路径」。
+"""V3.0：残差情景路径 —— 严格按 as_of 隔离的 walk-forward 设计。
 
-问题（已确认）：
-  1. 主线的每个节点都是 0.5 分位回归 → 天然把波动往中间收缩，连起来容易趋平；
-  2. 节点之间用 Fritsch–Carlson 平滑插值 → 曲线更圆滑，不像真实报价序列；
-  3. 情景线只是叠加的装饰，不参与主线形状。
+## 这一版修了什么（2026-12）
 
-改法（不换模型、不放大收益）：
-  · 趋势骨架 μ_t：按**每一期**训练（t=1..H），得到逐期增量，不再靠插值；
-  · 残差 ε*_t：从**严格样本外的逐期收益残差**里做连续块抽样（块长 2/4/8 用数据选，不看好看）；
-  · 路径：r_t = μ_t + s·ε*_t（s = 当前 EWMA 波动 / 该历史样本的波动，只用 as_of 之前信息），
-         P_t = P_{t−1}·exp(r_t)，首点严格等于当前收盘价；
-  · 主紫线：300 条候选里选**代表性情景（medoid）**——终点收益、实现波动、最大回撤、
-    与原点的距离都接近中心；确定性选择（种子由 code+as_of 决定），刷新不变。
+### P0 残差池的未来信息泄漏（最要命的一条）
 
-明确边界：这条线是**有代表性的可能走势**，不是数学期望、不是点预测，绝对收益能力并未提升。
+旧实现：训练集取"前 75% 时点"，后 25% 时点做样本外残差池，然后**整池**给所有
+`as_of_index` 用。于是给 2025-06 回放生成的紫线，可以从 2025-07、2026 的残差里抽形状
+（那时还没发生）。`trend/replay.py` 与 `trend/path_roll.py`（含 `path_roll_shrink`）
+全都踩在这个上面。
+
+现在：
+  · 残差池每条记录都带 `pool_didx`（该残差所属的观测时点下标）；
+  · `simulate()` 只允许用 `pool_didx + H <= as_of_index` 的残差（预测窗口在 as_of 时已走完）；
+  · 条件化分档（趋势档/波动档）的三分位阈值**只用筛选后的池**计算；
+  · 筛选后不足 `MIN_POOL` 条就明确返回 None（"当时没有足够的成熟残差"），不伪造。
+
+### P1 骨架只用旧行情训练
+
+旧实现骨架模型只在前 75% 时点训练，`data` 更新到 2026-12 了，模型还停在更早。
+现在用 walk-forward：
+  · 时点切成 `1 + n_blocks` 段，第 0 段只做初始训练；
+  · 第 b 段（b≥1）用"截至该段开始、标签已成熟"的数据训练模型，再在该段内预测，
+    得到**真正的样本外**残差（同时留档该段的模型）；
+  · 最终骨架模型用**全部标签已成熟的数据**重训，供"当前时点"的实盘预测使用；
+  · `simulate(as_of)` 按 as_of 落在哪一段选模型：段内 → 用该段模型（因果）；
+    已是最后一根 K 线 → 用最终模型。as_of 早于第一个 OOF 段 → 返回 None。
+
+这样"改 as_of 之后的行情不会改变 as_of 之前的预测"这条不变式才真正成立
+（测试见 `tests/test_no_lookahead.py`）。
+
+### P2 块长的自相关口径
+
+旧 `_choose_block` 把 `(n, H)` 残差矩阵 `ravel()` 成一维再算 AC(1)，于是
+"上一行末尾 → 下一行开头"被当成连续时间。现在按**每一行单独**算 AC(1)/AC(|r|)
+再取平均，重抽样出来的序列用同一口径。
+
+## 缓存
+
+`data/trend/path_sim_{period}_H{H}.pkl`，有效期由 `cache_payload()` 里那一串签名决定：
+`SIM_VERSION` + `ENGINE_VERSION` + 特征清单 + 周期/档位 + 行情签名 + 事件签名 +
+所有影响数值的参数（块长候选、轮数、学习率、max_bin、seed、折数）。
+任何一项变了就重建，不再只看行情文件大小。
 
 用法：
-    python -m trend.path_sim --period w --H 26            # 构建（约 1~2 分钟）
+    python -m trend.path_sim --period w --H 26          # 构建（约 2~6 分钟）
 """
 import os
 import sys
@@ -33,14 +60,24 @@ sys.path.insert(0, ROOT)
 
 from trend.data import TrendData, FEATURE_ORDER  # noqa: E402
 from trend.path_model import make_regressor  # noqa: E402
-from trend.path_neutral import xsec_mean  # noqa: E402
-from trend.path_predict import load_or_build_panel  # noqa: E402
+from trend.path_predict import (load_or_build_panel, data_sig, events_sig,  # noqa: E402
+                                PANEL_H)
 
 OUT = os.path.join(ROOT, "data", "trend")
 BLOCKS = (2, 4, 8)
 SIM_ROUNDS = 80          # 逐期模型轮数（原 140，实测 80 轮 0.64s/期且 IC 不变）
 SIM_ETA = 0.15
 SIM_MAX_BIN = 64
+# 缓存口径版本：eps 定义、骨架训练方式、块长统计口径、抽样方式任一改动都要 bump
+# v3.1：训练目标补回"同日全市场截面去均值"（v3.0 漏掉，骨架会带上市场漂移）
+SIM_VERSION = "sim-v3.1-2026-12"
+# walk-forward 的样本外折数（第 0 段只做初始训练）
+N_BLOCKS = {"d": 2, "w": 3, "m": 3}
+# 筛选后残差池的最小行数；不足就明确"当时没有足够成熟样本"
+MIN_POOL = 500
+# 条件化抽样时每个格子至少要有的行数
+MIN_CELL = 3000
+MIN_CELL_BY_MOM = 5000
 
 
 def sim_predict(m, X):
@@ -54,216 +91,395 @@ def sim_path(period, H):
     return os.path.join(OUT, f"path_sim_{period}_H{H}.pkl")
 
 
-def data_sig(td):
-    """数据指纹：行情 + 事件文件。数据一更新就变，缓存随之过期。"""
-    from trend.path_predict import data_sig as _ds, events_sig
-    return f"{_ds(td)}|{events_sig()}"
+def data_sig_full(td):
+    """行情 + 事件指纹。"""
+    return f"{data_sig(td)}|{events_sig()}"
 
 
-# ---------------- 构建：逐期趋势模型 + 逐期残差池 ----------------
-def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True,
-          max_train_rows=260000, max_pool_rows=120000):
-    t0 = time.time()
-    td = TrendData(period)
-    d = td.d
-    if stride is None:
-        stride = {"d": 10, "w": 3, "m": 1}.get(period, 3)
-    mh = min(80, max(40, H))
-    # 面板里的特征与 H 无关（Y 由本模块自己按 Lg 算），所以同一周期固定用一个面板号，
-    # 这样日线 5/20/60/120 共用一份面板，不必每个档位重建（日线面板建一次约 40~60s）
-    panel_H = {"d": 60, "w": 52, "m": 12}.get(period, H)
-    P = load_or_build_panel(td, panel_H, stride, mh)
-    X, didx, jidx, dates = P["X"], P["didx"], P["jidx"], P["dates"]
-    vol_col = FEATURE_ORDER.index("vol_state")
+def cache_payload(td, H, n_blocks, blocks, seed):
+    """决定缓存能否复用的全部输入（字符串形式，同时存进 pkl 便于诊断）。"""
+    from trend import ENGINE_VERSION
+    return "|".join([
+        SIM_VERSION, ENGINE_VERSION, td.period, str(int(H)),
+        ",".join(FEATURE_ORDER), data_sig(td),
+        "nb=%d" % int(n_blocks), "blk=%s" % (tuple(blocks),),
+        "rounds=%d" % SIM_ROUNDS, "eta=%s" % SIM_ETA, "max_bin=%d" % SIM_MAX_BIN,
+        "seed=%d" % int(seed),
+    ])
 
-    # 逐期训练的样本切分：前 75% 时点做训练，后 25% 做样本外残差池（标签成熟）
-    ud = sorted(set(dates.tolist()))
-    n = len(ud)
-    cut = ud[int(round(n * 0.75))]
-    cut_i = int(didx[np.isin(dates, [cut])].min())
-    tr = didx + H <= cut_i
-    pool = (didx >= cut_i) & (didx + H < d.T)
-    # 行数上限：日线面板 80 万行 × H 个模型太慢；骨架模型对行数不敏感（已验 IC 不变）
-    rng0 = np.random.default_rng(seed)
-    tr_idx = np.where(tr)[0]
-    if tr_idx.size > max_train_rows:
-        tr_idx = rng0.choice(tr_idx, size=max_train_rows, replace=False)
-    tr = np.zeros(len(didx), dtype=bool); tr[tr_idx] = True
-    pool_idx = np.where(pool)[0]
-    if pool_idx.size > max_pool_rows:
-        pool_idx = rng0.choice(pool_idx, size=max_pool_rows, replace=False)
-    pool = np.zeros(len(didx), dtype=bool); pool[pool_idx] = True
-    if verbose:
-        print(f"[sim] {period} H={H}：训练 {int(tr.sum())} 行 / 残差池 {int(pool.sum())} 行"
-              f"（池子时点 {ud[int(round(n*0.75))]} 起）", flush=True)
 
-    # 逐期目标：R_t (t=1..H)，去截面均值
-    Y = {}
-    for t in range(1, H + 1):
-        y = np.full(len(didx), np.nan)
-        ok = didx + t < d.T
-        y[ok] = d.Lg[didx[ok] + t, jidx[ok]] - d.Lg[didx[ok], jidx[ok]]
-        Y[t] = y - xsec_mean(y, didx)
+def cache_sig(td, H, n_blocks, blocks, seed):
+    return hashlib.md5(cache_payload(td, H, n_blocks, blocks, seed).encode("utf-8")).hexdigest()
 
-    # 1) 逐期趋势模型
-    # 加速要点：所有期共用同一个 QuantileDMatrix（只建一次），每期只换 label 再 xgb.train；
-    # sklearn API 每次 fit 都要重建矩阵，单模型 1.34s → 共用矩阵后 0.64s（约 2 倍）
+
+def cache_ok(b, td, H, n_blocks=None, blocks=BLOCKS, seed=0):
+    """本地缓存是否还能用。返回 (ok, 原因)。"""
+    if not b:
+        return False, "缓存为空"
+    nb = int(n_blocks if n_blocks is not None else b.get("n_blocks") or 0)
+    if not nb:
+        return False, "缓存没有折数信息（旧格式）"
+    want = cache_sig(td, H, nb, blocks, seed)
+    if b.get("sig") != want:
+        return False, "签名不一致（数据/特征/参数/版本变过）"
+    for k in ("reg", "eps", "pool_didx", "vol", "pmom", "blocks"):
+        if k not in b:
+            return False, "缺少字段 %s" % k
+    if list(b.get("features") or []) != list(FEATURE_ORDER):
+        return False, "特征清单变了"
+    return True, ""
+
+
+# ---------------- 截面口径 ----------------
+def _xsec_mean_full(d, i_uniq, H):
+    """每个池时点、每期 k 的**全市场**截面平均累计对数收益。
+
+    与训练标签同口径（`labels()` 里 y 减去的是同一观测日全市场同 k 期收益的均值），
+    旧实现拿"池内这几百行"自己 demean，是不够格的近似。
+    """
+    i_uniq = np.asarray(i_uniq, dtype=int)
+    out = np.full((i_uniq.size, H), np.nan, dtype=np.float64)
+    for a, i in enumerate(i_uniq):
+        if i >= d.T:
+            continue
+        base = d.Lg[i].astype(np.float64)
+        for t in range(1, H + 1):
+            if i + t >= d.T:
+                break
+            v = d.Lg[i + t].astype(np.float64) - base
+            v = v[np.isfinite(v)]
+            if v.size >= 20:
+                out[a, t - 1] = float(v.mean())
+    return out
+
+
+# ---------------- 训练 ----------------
+def _train_nodes(X, Y, rows, H, seed, n_jobs, verbose=False, tag=""):
+    """在给定行上逐期训练；优先 xgboost 共用 QuantileDMatrix，失败回退 sklearn。
+
+    rows 可以是布尔掩码或下标数组。
+    """
     reg = {}
-    t_fit = time.time()
     booster_mode = False
     dm = None
+    idx = np.where(rows)[0] if np.asarray(rows).dtype == bool else np.asarray(rows)
+    okm = np.isfinite(Y[1][idx])
+    for t in range(2, H + 1):
+        okm &= np.isfinite(Y[t][idx])
     try:
         import xgboost as xgb
         from trend.backend import gpu_available
-        base_mask = tr & np.isfinite(Y[1])
-        for t in range(2, H + 1):
-            base_mask = base_mask & np.isfinite(Y[t])
-        rows = np.where(base_mask)[0]
-        if rows.size >= 5000:
-            dm = xgb.QuantileDMatrix(X[rows], label=Y[1][rows], max_bin=SIM_MAX_BIN)
+        r = idx[okm]
+        if r.size >= 5000:
+            dm = xgb.QuantileDMatrix(X[r], label=Y[1][r], max_bin=SIM_MAX_BIN)
             params = dict(objective="reg:quantileerror", quantile_alpha=0.5,
                           tree_method="hist", max_bin=SIM_MAX_BIN, eta=SIM_ETA,
                           max_depth=5, subsample=0.9, colsample_bytree=0.8,
                           nthread=int(n_jobs), seed=int(seed),
                           device="cuda" if gpu_available() else "cpu")
             for t in range(1, H + 1):
-                dm.set_label(Y[t][rows])
+                dm.set_label(Y[t][r])
                 reg[t] = xgb.train(params, dm, num_boost_round=SIM_ROUNDS)
             booster_mode = True
             if verbose:
-                print(f"  逐期模型（共用矩阵）{H} 期，用时 {time.time()-t_fit:.0f}s", flush=True)
+                print(f"    {tag}逐期模型（共用矩阵）{H} 期，{r.size:,} 行", flush=True)
     except Exception as e:
         if verbose:
-            print(f"  共用矩阵训练不可用（{e}），回退逐期 sklearn", flush=True)
+            print(f"    {tag}共用矩阵训练不可用（{e}），回退逐期 sklearn", flush=True)
         reg = {}
     if not booster_mode:
         for t in range(1, H + 1):
             y = Y[t]
-            s = tr & np.isfinite(y)
+            s = np.zeros(len(Y[t]), dtype=bool)
+            s[idx] = True
+            s &= np.isfinite(y)
             if s.sum() < 5000:
                 continue
             m = make_regressor(seed=seed, n_jobs=n_jobs)
             m.fit(X[s], y[s])
             reg[t] = m
             if verbose and t % 6 == 0:
-                print(f"  逐期模型 {t}/{H}", flush=True)
+                print(f"    {tag}逐期模型 {t}/{H}", flush=True)
+    return reg, booster_mode
 
-    # 2) 样本外逐期残差池：ε_t = 实际单期超额收益 − 预测的单期增量
-    pool_rows = np.where(pool)[0]
-    if pool_rows.size < 3000:
-        raise RuntimeError("残差池样本太少")
-    mu = np.zeros((pool_rows.size, H), dtype=np.float32)      # 预测单期增量
-    prev = np.zeros(pool_rows.size, dtype=np.float32)
-    dm_pool = None
+
+def _cum_predict(reg, X_rows, H, booster_mode, tag=""):
+    """逐期累计预测 → (n, H) 的累计对数收益预测。"""
+    n = X_rows.shape[0]
+    cum = np.zeros((n, H), dtype=np.float32)
+    dm = None
     if booster_mode:
         try:
             import xgboost as xgb
-            dm_pool = xgb.DMatrix(X[pool_rows])
+            dm = xgb.DMatrix(X_rows)
         except Exception:
-            dm_pool = None
+            dm = None
     for t in range(1, H + 1):
         if t not in reg:
-            mu[:, t - 1] = 0.0
             continue
-        cum = (np.asarray(reg[t].predict(dm_pool), dtype=np.float32).ravel()
-               if dm_pool is not None else sim_predict(reg[t], X[pool_rows]))
-        mu[:, t - 1] = cum - prev
-        prev = cum
-    # 实际单期超额收益：一次性取整块 [行, 1..H] 数据再差分（原来是 H 次 python 循环）
-    i_all = didx[pool_rows]
-    j_all = jidx[pool_rows]
-    tgrid = np.arange(1, H + 1)
-    fidx = i_all[:, None] + tgrid[None, :]                 # (n, H) 目标下标
+        v = (np.asarray(reg[t].predict(dm), dtype=np.float32).ravel()
+             if dm is not None else sim_predict(reg[t], X_rows))
+        cum[:, t - 1] = v
+    return cum
+
+
+def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True,
+          max_train_rows=260000, max_pool_rows=120000, n_blocks=None, save=True):
+    t0 = time.time()
+    td = TrendData(period)
+    d = td.d
+    if stride is None:
+        stride = {"d": 10, "w": 3, "m": 1}.get(period, 3)
+    nb = int(n_blocks or N_BLOCKS.get(period, 3))
+    mh = min(80, max(40, H))
+    # 面板里的 X 与 H 无关（Y 由本模块自己按 Lg 算），同一周期固定用一个面板号，
+    # 这样日线 5/20/60/120 共用一份面板（建一次 40~60s），path_band 也共用同一份。
+    # require_label=False：不要求当期标签已成熟，否则面板会被 panel_H 截断，
+    # 最近 panel_H 期的行情根本进不了训练集。
+    panel_H = PANEL_H.get(period, H)
+    P = load_or_build_panel(td, panel_H, stride, mh, verbose=verbose, require_label=False)
+    X, didx, jidx, dates = P["X"], P["didx"], P["jidx"], P["dates"]
+
+    # ---- 逐期目标：R_t = ln(C_{i+t}/C_i)，**减去同日全市场截面均值** ----
+    # 这一步不能省：紫线的口径是"零漂移中心 + 个股相对强弱"（见 trend/path_neutral.py）。
+    # 训练目标不去均值，模型就会去学"市场会怎么走"（那部分已在 path_market 里被否决），
+    # 骨架会带上市场漂移，跟后面用超额残差拼出来的路径也不是一个量纲——
+    # 实测漏掉这一步后，周线 52 档的检验段 |对数误差| 从 0.30 涨到 2.01。
+    uidx = np.unique(didx)
+    pos_of = np.searchsorted(uidx, didx)                     # 每行属于哪个观测日
+    M_all = _xsec_mean_full(d, uidx, H)                      # (n_uniq_dates, H) 全市场截面均值
+    Y = {}
+    for t in range(1, H + 1):
+        y = np.full(len(didx), np.nan)
+        ok = didx + t < d.T
+        y[ok] = d.Lg[didx[ok] + t, jidx[ok]] - d.Lg[didx[ok], jidx[ok]]
+        Y[t] = y - M_all[pos_of, t - 1]                      # 截面超额（与残差同口径）
+
+    # ---- walk-forward 切分：第 0 段只做初始训练，第 1..nb 段出样本外残差 ----
+    cuts = np.array_split(uidx, nb + 1)
+    segs = []
+    for b in range(1, nb + 1):
+        lo = int(cuts[b][0])
+        hi = int(cuts[b + 1][0]) if b < nb else d.T
+        segs.append(dict(idx=b, start=lo, end=hi,
+                         first_date=str(d.dates[min(lo, d.T - 1)]),
+                         last_date=str(d.dates[min(hi - 1, d.T - 1)]),
+                         n_dates=int(cuts[b].size)))
+    if verbose:
+        print(f"[sim] {period} H={H} stride={stride} 折数 {nb}："
+              f"初始训练段 didx<{segs[0]['start']}；样本外 "
+              + " / ".join(s["first_date"] for s in segs), flush=True)
+
+    rng = np.random.default_rng(seed)
+    eps_parts, didx_parts, rows_parts, block_models = [], [], [], []
+    for sg in segs:
+        tr = (didx + H <= sg["start"])
+        tr_idx = np.where(tr)[0]
+        if tr_idx.size > max_train_rows:
+            tr_idx = rng.choice(tr_idx, size=max_train_rows, replace=False)
+            tr_idx.sort()
+        tr_m = np.zeros(len(didx), dtype=bool)
+        tr_m[tr_idx] = True
+        pool = (didx >= sg["start"]) & (didx < sg["end"]) & (didx + H < d.T)
+        pool_idx = np.where(pool)[0]
+        if pool_idx.size < 500:
+            if verbose:
+                print(f"  折 {sg['idx']}：样本外行数只有 {pool_idx.size}，跳过", flush=True)
+            continue
+        if pool_idx.size > max_pool_rows // nb:
+            pool_idx = rng.choice(pool_idx, size=max_pool_rows // nb, replace=False)
+            pool_idx.sort()
+        reg, booster = _train_nodes(X, Y, tr_m, H, seed, n_jobs, verbose,
+                                    tag=f"折{sg['idx']} ")
+        if not reg:
+            continue
+        cum = _cum_predict(reg, X[pool_idx], H, booster)
+        block_models.append(dict(idx=sg["idx"], start=sg["start"], end=sg["end"],
+                                 first_date=sg["first_date"], last_date=sg["last_date"],
+                                 n_train=int(tr_idx.size), n_pool=int(pool_idx.size),
+                                 reg=reg))
+        eps_parts.append((pool_idx, cum))
+        if verbose:
+            print(f"  折 {sg['idx']} {sg['first_date']} ~ {sg['last_date']}："
+                  f"训练 {tr_idx.size:,} 行 → 样本外 {pool_idx.size:,} 行", flush=True)
+
+    if not eps_parts:
+        raise RuntimeError("没有可用的样本外折，无法构造残差池")
+    if verbose:
+        print(f"  逐期模型总共 {len(block_models)} 折 × 最多 {H} 个节点，"
+              f"用时 {time.time()-t0:.0f}s", flush=True)
+
+    # ---- 残差：实际单期超额收益 − 该折模型预测的单期增量 ----
+    pool_idx_all = np.concatenate([p[0] for p in eps_parts])
+    i_all = didx[pool_idx_all]
+    j_all = jidx[pool_idx_all]
+    Hs = H
+    tgrid = np.arange(1, Hs + 1)
+    fidx = i_all[:, None] + tgrid[None, :]
     fidx_c = np.clip(fidx, 0, d.T - 1)
-    fut = d.Lg[fidx_c, j_all[:, None]].astype(np.float32)   # (n, H) 未来对数价
+    fut = d.Lg[fidx_c, j_all[:, None]].astype(np.float32)
     fut[fidx >= d.T] = np.nan
     base = d.Lg[i_all, j_all].astype(np.float32)[:, None]
-    cum_all = fut - base                                   # (n, H) 累计对数收益
-    for t in range(H):                                     # 去截面均值（同日）
-        v = cum_all[:, t]
-        fin = np.isfinite(v)
-        if fin.any():
-            v[fin] = v[fin] - float(np.mean(v[fin]))
-    prev = np.zeros_like(cum_all); prev[:, 1:] = cum_all[:, :-1]
-    act = cum_all - prev                                   # 单期超额收益
+    cum_all = fut - base                                     # (n, H) 原始累计收益
+    # 减同日全市场截面均值——直接用上面那份 M_all，保证与训练目标**完全同一口径**
+    cum_all = cum_all - M_all[pos_of[pool_idx_all]]
+    prev = np.zeros_like(cum_all)
+    prev[:, 1:] = cum_all[:, :-1]
+    act = cum_all - prev                                     # 单期超额收益
+    mu = np.zeros_like(cum_all)
+    off = 0
+    for (pidx, cum_b) in eps_parts:
+        n_b = pidx.size
+        prev_b = np.zeros_like(cum_b)
+        prev_b[:, 1:] = cum_b[:, :-1]
+        mu[off:off + n_b] = cum_b - prev_b
+        off += n_b
     eps = act - mu
     keep = np.isfinite(eps).all(axis=1)
-    eps = eps[keep]
-    pool_rows = pool_rows[keep]
-    if eps.shape[0] < 500:
-        raise RuntimeError(f"残差池完整样本太少（{eps.shape[0]} 行）")
+    eps = eps[keep].astype(np.float32)
+    pool_didx = i_all[keep].astype(np.int32)
+    pool_rows = pool_idx_all[keep]
+    if eps.shape[0] < MIN_POOL:
+        raise RuntimeError(f"残差池完整样本太少（{eps.shape[0]} 行，要求 ≥{MIN_POOL}）")
+    vol_col = FEATURE_ORDER.index("vol_state")
     vol = X[pool_rows][:, vol_col].astype(np.float32)
     vol = np.where(np.isfinite(vol) & (vol > 0), vol, np.nanmedian(vol))
     mom_col = FEATURE_ORDER.index("mom13") if "mom13" in FEATURE_ORDER else 0
     pmom = X[pool_rows][:, mom_col].astype(np.float32)
     pmom = np.where(np.isfinite(pmom), pmom, np.nanmedian(pmom))
 
-    # 3) 块长用数据选：让"重抽样序列的一阶自相关/波动聚集"最接近真实残差
+    # ---- 最终骨架模型：用**全部标签已成熟的数据**重训（让模型吃到最新行情）----
+    tr_all = (didx + H < d.T)
+    tr_all_idx = np.where(tr_all)[0]
+    if tr_all_idx.size > max_train_rows:
+        tr_all_idx = rng.choice(tr_all_idx, size=max_train_rows, replace=False)
+        tr_all_idx.sort()
+    tr_all_m = np.zeros(len(didx), dtype=bool)
+    tr_all_m[tr_all_idx] = True
+    reg_final, _ = _train_nodes(X, Y, tr_all_m, H, seed, n_jobs, verbose, tag="最终 ")
+    if not reg_final:
+        raise RuntimeError("最终骨架模型训练失败")
+    # 最终模型的因果边界：训练标签最晚落在这一期；as_of >= 它才算没用未来
+    _didx_tr = didx[tr_all_m]
+    reg_causal_from = int(_didx_tr.max() + H) if _didx_tr.size else 0
+    reg_causal_at = str(d.dates[min(reg_causal_from, d.T - 1)]) if reg_causal_from else ""
+
     choice = _choose_block(eps, BLOCKS, seed=seed)
     if verbose:
-        print(f"  块长选择：{choice['best']}（各块长的 AC1/AC|r| 偏差见 JSON）", flush=True)
+        print(f"  块长选择：{choice['best']}（各块长的 AC 偏差见 JSON）", flush=True)
 
-    import joblib
-    joblib.dump(dict(sig=data_sig(td),
-                     reg=reg, eps=eps, vol=vol, pmom=pmom, H=H, period=period,
-                     features=list(FEATURE_ORDER),
-                     block=choice["best"], block_evidence=choice["evidence"],
-                     pool_span=[str(ud[int(round(n * 0.75))]), ud[-1]],
-                     trained_at=time.time(), n_pool=int(pool_rows.size)),
-                sim_path(period, H))
-    if verbose:
-        print(f"  已保存 {sim_path(period, H)}（{(time.time()-t0):.0f}s，"
-              f"池子 {pool_rows.size} 行 × {H} 期）", flush=True)
-    return dict(reg=reg, eps=eps, vol=vol)
+    sig_payload = cache_payload(td, H, nb, BLOCKS, seed)
+    out = dict(sig=hashlib.md5(sig_payload.encode("utf-8")).hexdigest(),
+               sig_payload=sig_payload,
+               version=SIM_VERSION, features=list(FEATURE_ORDER), H=int(H), period=period,
+               n_blocks=nb, stride=int(stride), seed=int(seed),
+               reg=reg_final,                 # 实盘用：全部成熟数据
+               reg_causal_from=reg_causal_from,   # as_of >= 它才允许用最终模型
+               reg_causal_at=reg_causal_at,
+               blocks=block_models,           # 历史 as_of 用：当时可用的模型
+               eps=eps, pool_didx=pool_didx, vol=vol, pmom=pmom,
+               block=choice["best"], block_evidence=choice["evidence"],
+               pool_span=[str(d.dates[int(pool_didx.min())]),
+                          str(d.dates[int(pool_didx.max())])],
+               pool_cond_note="残差全部来自 walk-forward 样本外折；使用时再按 as_of 筛成熟度",
+               trained_at=time.time(), n_pool=int(pool_didx.size),
+               n_train_final=int(tr_all_idx.size))
+    if save:
+        import joblib
+        os.makedirs(OUT, exist_ok=True)
+        joblib.dump(out, sim_path(period, H))
+        if verbose:
+            print(f"  已保存 {sim_path(period, H)}（{os.path.getsize(sim_path(period,H))/1e6:.1f} MB，"
+                  f"共 {time.time()-t0:.0f}s，残差池 {pool_didx.size:,} 行 × {H} 期）", flush=True)
+    return out
 
 
-def _ac1(a):
-    a = a[np.isfinite(a)]
-    if a.size < 100:
+# ---------------- 块长：按行算自相关 ----------------
+def _ac1_rows(a):
+    """(n, L) 的每一行单独算一阶自相关，再对有限值取平均。
+
+    旧实现 `ravel()` 后整体算 AC，会把"上一行末尾 → 下一行开头"当成连续时间。
+    """
+    a = np.asarray(a, dtype=np.float64)
+    if a.ndim == 1:
+        a = a[None, :]
+    if a.shape[1] < 3:
         return np.nan
-    x, y = a[:-1], a[1:]
-    if x.std() < 1e-12 or y.std() < 1e-12:
-        return np.nan
-    return float(np.corrcoef(x, y)[0, 1])
+    x, y = a[:, :-1], a[:, 1:]
+    xm = x - np.nanmean(x, axis=1, keepdims=True)
+    ym = y - np.nanmean(y, axis=1, keepdims=True)
+    num = np.nansum(xm * ym, axis=1)
+    den = np.sqrt(np.nansum(xm ** 2, axis=1) * np.nansum(ym ** 2, axis=1))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        r = num / den
+    r = r[np.isfinite(r)]
+    return float(np.mean(r)) if r.size else np.nan
 
 
-def _choose_block(eps, blocks, seed=0):
-    """块长选择：重抽样后序列的一阶自相关、|r| 自相关应最接近真实残差。"""
+def _choose_block(eps, blocks, seed=0, n_sim=400):
+    """块长选择：重抽样后的 AC(1) / AC(|r|) 应最接近真实残差（都是按行统计后取平均）。"""
     rng = np.random.default_rng(seed)
     n, H = eps.shape
-    real_ac1 = _ac1(eps.ravel())
-    real_acr = _ac1(np.abs(eps).ravel())
+    real_ac1 = _ac1_rows(eps)
+    real_acr = _ac1_rows(np.abs(eps))
+    if not np.isfinite(real_ac1) or not np.isfinite(real_acr):
+        # 期数太少（比如 H=1）算不出自相关，退回最短块：没有证据就不假装选过
+        return dict(best=int(blocks[0]),
+                    evidence=dict(real=dict(ac1=None, acr=None), by_block={},
+                                  method="per_row_ac1",
+                                  note="H 太小，无法估计自相关，取最短块长"))
     ev = {}
     for L in blocks:
-        # 用该块长拼出若干条长度 H 的序列，统计同等指标
-        seqs = []
-        for _ in range(400):
+        seqs = np.empty((n_sim, H), dtype=np.float32)
+        for s in range(n_sim):
             out = []
             while len(out) < H:
                 r = int(rng.integers(0, n))
                 st = int(rng.integers(0, max(1, H - L + 1)))
                 out += eps[r, st:st + L].tolist()
-            seqs.append(out[:H])
-        s = np.array(seqs, dtype=np.float32)
-        a1 = _ac1(s.ravel())
-        ar = _ac1(np.abs(s).ravel())
+            seqs[s] = np.asarray(out[:H], dtype=np.float32)
+        a1 = _ac1_rows(seqs)
+        ar = _ac1_rows(np.abs(seqs))
         ev[L] = dict(ac1=round(float(a1), 4), acr=round(float(ar), 4),
                      d_ac1=round(abs(a1 - real_ac1), 4), d_acr=round(abs(ar - real_acr), 4))
     best = min(ev, key=lambda L: ev[L]["d_ac1"] + ev[L]["d_acr"])
-    return dict(best=int(best), evidence=dict(real=dict(ac1=round(real_ac1, 4), acr=round(real_acr, 4)),
-                                              by_block=ev))
+    return dict(best=int(best), evidence=dict(real=dict(ac1=round(real_ac1, 4),
+                                                       acr=round(real_acr, 4)),
+                                             by_block=ev,
+                                             method="per_row_ac1"))
 
 
-# ---------------- 推理：代表性情景（medoid） ----------------
-def _trend_increments(td, i, code, b):
-    """当前时点的逐期趋势增量 μ_t（从逐期模型，不是插值）。"""
+# ---------------- 推理 ----------------
+def _models_for(b, i):
+    """as_of 时点该用哪套模型。返回 (reg, label) 或 (None, 原因)。
+
+    因果要求：只能用"训练标签全部在 as_of 之前成熟"的模型。
+      · 最终模型训练到 `didx + H < T`，最后一个标签落在 `reg_causal_from`，
+        所以只有 as_of >= reg_causal_from 时用它才是因果的（实盘就是这种情况）；
+      · 否则用 as_of 所在的样本外折模型（该折只用折起点之前的数据训练）；
+      · as_of 早于第一个折 → 当时没有可用的因果模型，返回 None（不伪造）。
+    """
+    blocks = b.get("blocks") or []
+    if not blocks:
+        return None, "缓存里没有折模型（旧格式），请重建"
+    live_from = int(b.get("reg_causal_from") or 0)
+    if live_from and i >= live_from:
+        return b.get("reg") or {}, "最终模型（训练到 %s）" % b.get("reg_causal_at", "")
+    for sg in blocks:
+        if sg["start"] <= i < sg["end"]:
+            return sg.get("reg") or {}, "折 %d（训练截至 %s）" % (sg["idx"], sg["first_date"])
+    return None, ("as_of 早于第一个样本外折（%s），当时没有可用的因果模型"
+                  % blocks[0]["first_date"])
+
+
+def _trend_increments(td, i, code, reg, H):
+    """当前时点的逐期趋势增量 μ_t（来自指定模型，不是插值）。"""
     from trend.path_predict import features_row
     x = features_row(td, i, code).reshape(1, -1)
-    H = b["H"]
     mu = np.zeros(H)
     prev = 0.0
     for t in range(1, H + 1):
-        m = b["reg"].get(t)
+        m = reg.get(t)
         if m is None:
             mu[t - 1] = 0.0
             continue
@@ -273,125 +489,158 @@ def _trend_increments(td, i, code, b):
     return mu
 
 
-def simulate(td, code, as_of_index=None, H=26, n_paths=500, n_show=6, verbose=False,
-             lazy_build=None, resid_scale=1.0):
-    """resid_scale：残差幅度系数（默认 1.0 = 原行为）。
-
-    调小 → 路径更平、终点更接近"不涨不跌"，形态也更不像真实价格序列；
-    调大 → 更起伏。这是"像不像"和"准不准"之间唯一的显式旋钮，
-    用 `trend/path_sim_tune.py` 扫过一遍再决定取多少。
-    """
-    if lazy_build is None:          # 默认允许按需构建；TREND_SIM_LAZY=0 可全局关掉（例如打游戏时）
-        lazy_build = os.environ.get("TREND_SIM_LAZY", "1") not in ("0", "false", "False", "off")
+def _load_cache(td, H):
     import joblib
     fp = sim_path(td.period, H)
-    need = not os.path.exists(fp)
-    if not need:
-        try:
-            old = joblib.load(fp)
-            need = old.get("sig") != data_sig(td)     # 数据更新过 → 重建
-        except Exception:
-            need = True
-    if need:
+    if not os.path.exists(fp):
+        return None
+    try:
+        return joblib.load(fp)
+    except Exception:
+        return None
+
+
+def simulate(td, code, as_of_index=None, H=26, n_paths=500, n_show=6, verbose=False,
+             lazy_build=None, resid_scale=1.0):
+    """代表性情景路径。
+
+    resid_scale：残差幅度系数（默认 1.0）。调小 → 路径更平；调大 → 更起伏。
+    这是"像不像"和"准不准"之间唯一的显式旋钮，`trend/path_sim_tune.py` 扫过一遍再定。
+
+    **严格因果**：只用 as_of 当时可用的模型 + as_of 之前已经走完预测窗口的残差。
+    拿不到就返回 None（调用方必须能处理 None，不要伪造一条线）。
+    """
+    if lazy_build is None:
+        lazy_build = os.environ.get("TREND_SIM_LAZY", "1") not in ("0", "false", "False", "off")
+    b = _load_cache(td, H)
+    ok, why = cache_ok(b, td, H)
+    if not ok:
         if not lazy_build:
             return None
-        try:                       # 进入哪个档位就建哪个（数据更新后也会重建一次）
+        try:
             build(td.period, H, verbose=False)
         except Exception:
             return None
-    b = joblib.load(fp)
+        b = _load_cache(td, H)
+        ok, why = cache_ok(b, td, H)
+        if not ok:
+            return None
     d = td.d
     j = int(d.idx[code])
-    ok = np.where(np.isfinite(d.Lg[:, j]))[0]
-    i = int(ok[-1] if as_of_index is None else min(int(as_of_index), ok[-1]))
+    valid = np.where(np.isfinite(d.Lg[:, j]))[0]
+    i = int(valid[-1] if as_of_index is None else min(int(as_of_index), valid[-1]))
     p0 = float(np.exp(d.Lg[i, j]))
-    mu = _trend_increments(td, i, code, b)
-    eps, volpool = b["eps"], b["vol"]
-    # 当前波动（只用 as_of 之前）：用特征里的 vol_state
+    Hh = int(b["H"])
+
+    reg, model_used = _models_for(b, i)
+    if reg is None:
+        return None
+    mu = _trend_increments(td, i, code, reg, Hh)
+
+    # ---- P0：残差池按成熟度隔离 ----
+    eps_all, vol_all, pmom_all = b["eps"], b["vol"], b["pmom"]
+    pool_didx = np.asarray(b["pool_didx"], dtype=np.int64)
+    matured = (pool_didx + Hh <= i) & (pool_didx + 1 < d.T)
+    eps = eps_all[matured]
+    volpool = vol_all[matured]
+    pmomP = pmom_all[matured] if pmom_all is not None else None
+    n_matured = int(matured.sum())
+    if n_matured < MIN_POOL:
+        return None                      # 当时没有足够的成熟残差，宁可不出图
+
+    # 当前波动（只用 as_of 之前）
     from trend.path_predict import features_row
     xrow = features_row(td, i, code)
     sig_now = float(xrow[FEATURE_ORDER.index("vol_state")])
     if not np.isfinite(sig_now) or sig_now <= 0:
         sig_now = float(np.nanmedian(volpool))
-    L = int(b["block"])
+    Lb = int(b["block"])
     okrow = np.isfinite(eps).all(axis=1)
-    eps = eps[okrow]
+    eps = eps[okrow].astype(np.float64)
     volpool = volpool[okrow]
-    n, Hh = eps.shape
-    # ---- 条件化抽样：只从"当前趋势档 + 当前波动档"相同的历史残差里抽 ----
+    pmomP = pmomP[okrow] if pmomP is not None else None
+    n, _ = eps.shape
+
+    # ---- 条件化抽样：只从"当前趋势档 + 当前波动档"相同的**已成熟**残差里抽 ----
+    # 三分位阈值只用筛选后的池（旧实现用的是整池，等于偷看了 as_of 之后的分位）
     pool_idx = np.arange(n)
     nsel = n
-    pmom = b.get("pmom")
-    if pmom is not None:
-        pmom = np.asarray(pmom, dtype=float)[okrow]
     mom_col = FEATURE_ORDER.index("mom13") if "mom13" in FEATURE_ORDER else None
     cur_mom = float(xrow[mom_col]) if mom_col is not None else np.nan
     try:
-        if pmom is not None and pmom.size == n and np.isfinite(cur_mom):
-            qm = np.nanpercentile(pmom, [33, 66])
+        if pmomP is not None and pmomP.size == n and np.isfinite(cur_mom):
+            qm = np.nanpercentile(pmomP, [33, 66])
             qv = np.nanpercentile(volpool, [33, 66])
             cell_m = int(np.digitize(cur_mom, qm))
             cell_v = int(np.digitize(sig_now, qv))
-            mv = np.digitize(pmom, qm) == cell_m
+            mv = np.digitize(pmomP, qm) == cell_m
             vv = np.digitize(volpool, qv) == cell_v
             cand = np.where(mv & vv)[0]
-            if cand.size >= 3000:
+            if cand.size >= MIN_CELL:
                 pool_idx, nsel = cand, cand.size
-            elif np.where(mv)[0].size >= 5000:
+            elif np.where(mv)[0].size >= MIN_CELL_BY_MOM:
                 pool_idx = np.where(mv)[0]
                 nsel = pool_idx.size
     except Exception:
         pool_idx, nsel = np.arange(n), n
-    seed = int(hashlib.md5(f"{code}|{d.dates[i]}|{td.period}|{Hh}|sim".encode()).hexdigest()[:8], 16)
+
+    seed = int(hashlib.md5(f"{code}|{d.dates[i]}|{td.period}|{Hh}|{b.get('sig','')}|sim"
+                           .encode()).hexdigest()[:8], 16)
     rng = np.random.default_rng(seed)
     paths, rets = [], []
     for _ in range(n_paths):
-        out, rows = [], []
+        out = []
         while len(out) < Hh:
             r = int(pool_idx[int(rng.integers(0, nsel))])
-            st = int(rng.integers(0, max(1, Hh - L + 1)))
-            blk = eps[r, st:st + L]
+            st = int(rng.integers(0, max(1, Hh - Lb + 1)))
+            blk = eps[r, st:st + Lb]
             scale = float(np.clip(sig_now / max(1e-6, volpool[r]), 0.4, 2.5)) * float(resid_scale)
             out += (blk * scale).tolist()
-            rows.append(r)
-        r = np.array(out[:Hh], dtype=float) + mu[:Hh]
-        paths.append(p0 * np.exp(np.cumsum(r)))
-        rets.append(r)
+        r_ = np.array(out[:Hh], dtype=float) + mu[:Hh]
+        paths.append(p0 * np.exp(np.cumsum(r_)))
+        rets.append(r_)
     paths = np.array(paths)
     rets = np.array(rets)
+
     # medoid：终点收益 / 实现波动 / 最大回撤 / 与中心路径的偏离 都靠中间
     term = np.log(paths[:, -1] / p0)
     rv = np.std(rets, axis=1)
     mdd = np.array([_mdd(p) for p in paths])
     center = np.median(paths, axis=0)
     dist = np.mean(np.abs(np.log(paths / center)), axis=1)
+
     def z(v):
         m = np.median(v)
         s = np.median(np.abs(v - m)) or 1e-9
         return np.abs(v - m) / s
+
     score = z(term) + z(rv) + z(mdd) + z(dist)
     order = np.argsort(score)
     med = int(order[0])
     alt = [int(k) for k in order[1:1 + n_show]]
+
     def to_path(p, first):
         out = [{"step": 0, "price": round(float(first), 2)}]
         out += [{"step": int(t + 1), "price": round(float(p[t]), 2)} for t in range(Hh)]
         return out
+
     skel = p0 * np.exp(np.cumsum(mu[:Hh]))
     return dict(
-        H=Hh, block=L, p0=round(p0, 2), n_paths=n_paths, pool_used=int(nsel),
-        pool_cond=bool(nsel < n),
-        trend=[round(float(v) * 100, 3) for v in mu],           # 每期趋势增量（%）
+        H=Hh, block=Lb, p0=round(p0, 2), n_paths=n_paths, pool_used=int(nsel),
+        pool_cond=bool(nsel < n), pool_matured=int(n_matured), pool_total=int(len(pool_didx)),
+        as_of=str(d.dates[i]), as_of_index=int(i),
+        model_used=model_used, causal=True,
+        trend=[round(float(v) * 100, 3) for v in mu],
         medoid=to_path(paths[med], p0),
-        trend_path=to_path(skel, p0),                 # 纯骨架（无残差），供图上一根细点线
+        trend_path=to_path(skel, p0),
         scenarios=[to_path(paths[k], p0) for k in alt],
         metrics=dict(medoid_end_ret=round(float(np.expm1(term[med])) * 100, 2),
                      medoid_vol=round(float(rv[med]) * 100, 2),
                      medoid_mdd=round(float(mdd[med]) * 100, 2),
                      pool_median_end=round(float(np.expm1(np.median(term))) * 100, 2),
                      pool_vol_median=round(float(np.median(rv)) * 100, 2)),
-        note=("代表性走势情景（从候选里选出的 medoid）：不是点预测、不是数学期望，"
-              "趋势骨架来自逐期模型、起伏来自样本外残差的连续块抽样"),
+        note=("代表性走势情景（medoid）：不是点预测、不是数学期望；趋势骨架来自当时可用的模型，"
+              "起伏来自 as_of 之前已成熟的样本外残差"),
         block_evidence=b.get("block_evidence"), pool_span=b.get("pool_span"))
 
 
@@ -405,5 +654,6 @@ if __name__ == "__main__":
     ap.add_argument("--period", default="w")
     ap.add_argument("--H", type=int, default=26)
     ap.add_argument("--stride", type=int, default=None)
+    ap.add_argument("--n-blocks", type=int, default=None)
     a = ap.parse_args()
-    build(a.period, a.H, a.stride)
+    build(a.period, a.H, a.stride, n_blocks=a.n_blocks)

@@ -36,9 +36,12 @@ from trend import ENGINE_VERSION  # noqa: E402
 
 CACHE_DIR = os.path.join(ROOT, "data", "trend")
 
+# 同一周期的面板号：面板里的 X 与 H 无关（Y 各模块自己按 Lg 造），
+# 所以每个周期只需要一份面板文件，path_sim / path_band / path_quantile 共用。
+PANEL_H = {"d": 60, "w": 52, "m": 12}
+
 # ---- 回滚开关（环境变量，默认全开；出问题逐项关掉即可）----
 #   TREND_PATH_NEUTRAL=0  → 紫线改回"绝对收益"目标（旧版行为）
-#   TREND_PATH_SCEN=0     → 不画残差情景轨迹
 #   TREND_PATH_SIM=0      → 不生成逐期模拟路径（紫线退回节点中位数插值）
 def _sw(name, default="1"):
     return os.environ.get(name, default) not in ("0", "false", "False", "off")
@@ -177,36 +180,15 @@ def cond_scenarios(td, i, nodes, p0, rs, sig_m=None):
 
 
 def scenarios(period, H, code, as_of, nodes, p0, n_show=6):
-    """从残差块重抽样里抽若干条情景，叠到中位路径上（条件情景，不是概率区间）。"""
-    import json as _json
-    import hashlib
-    key = (period, H)
-    if key not in _SCEN:
-        fp = os.path.join(CACHE_DIR, f"path_scen_{period}_H{H}.json")
-        try:
-            _SCEN[key] = _json.load(open(fp, encoding="utf-8")) if os.path.exists(fp) else None
-        except Exception:
-            _SCEN[key] = None
-    obj = _SCEN[key]
-    if not obj:
-        return None, None
-    devs = obj.get("deviations") or []
-    if not devs:
-        return None, None
-    seed = int(hashlib.md5(f"{code}|{as_of}".encode()).hexdigest()[:8], 16)
-    rng = np.random.default_rng(seed)
-    pick = rng.choice(len(devs), size=min(n_show, len(devs)), replace=False)
-    out = []
-    for pi in pick:
-        drow = devs[int(pi)]
-        path = [{"step": 0, "price": round(p0, 2)}]
-        for i, k in enumerate(nodes):
-            dv = float(drow[i]) if i < len(drow) else 0.0
-            path.append({"step": int(k), "price": round(p0 * float(np.exp(0.0 + dv)), 2)})
-        out.append(path)
-    return out, dict(n_scen=obj.get("n_scen"), block=obj.get("block"),
-                     span=obj.get("span"),
-                     note="残差连续时间块重抽样得到的情景，不是概率区间、不是模型对未来的预测")
+    """已废弃：残差情景线改由 `trend/path_sim.py` 统一产出（那套按 as_of 隔离残差）。
+
+    旧实现读 `data/trend/path_scen_*.json`（固定 75/25 切分造的残差），有两个毛病：
+      1. 残差不按 as_of 隔离，历史回放会用到未来样本；
+      2. 画线时只叠残差、不加中位路径（`exp(0.0+dv)`），画出来的是一堆围绕当前价的
+         噪声线，与"叠加在预测路径上"的说明不符。
+    保留这个函数只为让老的调用方不至于 ImportError，永远返回空。
+    """
+    return None, None
 
 
 def _cls_summary(period, H):
@@ -326,7 +308,7 @@ def events_sig():
     return ";".join(parts)
 
 
-def _panel_sig(period, H, stride, min_hist, dsig=""):
+def _panel_sig(period, H, stride, min_hist, dsig="", require_label=True):
     """面板缓存的指纹：周期/目标/步长/特征集/事件文件大小与时间。"""
     import hashlib
     ev = []
@@ -337,13 +319,14 @@ def _panel_sig(period, H, stride, min_hist, dsig=""):
         except OSError:
             pass
     key = "|".join([period, str(H), str(stride), str(min_hist), dsig,
-                    ",".join(FEATURE_ORDER), ";".join(ev)])
+                    ",".join(FEATURE_ORDER), ";".join(ev),
+                    "lab=%d" % int(bool(require_label))])
     return hashlib.md5(key.encode("utf-8")).hexdigest()[:12]
 
 
-def load_or_build_panel(td, H, stride, min_hist, verbose=False):
+def load_or_build_panel(td, H, stride, min_hist, verbose=False, require_label=True):
     """面板落盘缓存：特征工程要 18s 左右，重复构建没必要。"""
-    sig = _panel_sig(td.period, H, stride, min_hist, data_sig(td))
+    sig = _panel_sig(td.period, H, stride, min_hist, data_sig(td), require_label)
     fp = os.path.join(CACHE_DIR, f"panel_{td.period}_{H}_{stride}_{sig}.npz")
     if os.path.exists(fp):
         try:
@@ -355,7 +338,7 @@ def load_or_build_panel(td, H, stride, min_hist, verbose=False):
                         groups=z["groups"].item())
         except Exception:
             pass
-    P = td.panel(H=H, stride=stride, min_hist=min_hist)
+    P = td.panel(H=H, stride=stride, min_hist=min_hist, require_label=require_label)
     try:
         os.makedirs(CACHE_DIR, exist_ok=True)
         np.savez(fp, X=P["X"], y=P["y"], dates=P["dates"], didx=P["didx"], jidx=P["jidx"],
@@ -518,29 +501,51 @@ def build_cache(td, H=13, seed=0, n_jobs=6, verbose=True, stride=None, dense=Tru
     return dict(reg=reg, cls=cls, prior=prior)
 
 
-def get_cache(td, H=13, max_age_days=7, verbose=False, dense=True, neutral=None):
+def cache_freshness(b, td, dense=True, neutral=None, max_age_days=7):
+    """模型缓存能不能复用。返回 (ok, 原因)。唯一判断入口，测试直接调它。
+
+    检查项（任何一项不满足都要重建）：
+      有效期 / 行情签名 / 事件签名 / 引擎版本 / 特征清单 / 列数 / 节点密度 / 训练口径
+    """
+    if not b:
+        return False, "缓存为空"
     if neutral is None:
         neutral = _sw("TREND_PATH_NEUTRAL")
-    """取模型缓存；特征清单/列数不一致（代码改过特征集）或过期就重建。"""
+    if time.time() - b.get("trained_at", 0) >= max_age_days * 86400:
+        return False, "缓存过期（超过 %d 天）" % max_age_days
+    if b.get("sig") != data_sig(td):
+        return False, "行情更新过"
+    if b.get("esig") != events_sig():
+        return False, "事件文件更新过"
+    if str(b.get("version") or "") != str(ENGINE_VERSION):
+        return False, "引擎版本变了（缓存 %s / 当前 %s）" % (b.get("version"), ENGINE_VERSION)
+    if list(b.get("features") or []) != list(FEATURE_ORDER):
+        return False, "特征集变了"
+    ncol_ok = all(getattr(m, "n_features_in_", len(FEATURE_ORDER)) == len(FEATURE_ORDER)
+                  for m in (b.get("reg") or {}).values())
+    if not ncol_ok:
+        return False, "特征列数不一致"
+    if bool(b.get("dense", False)) != bool(dense):
+        return False, "节点密度变了"
+    if bool(b.get("neutral", False)) != bool(neutral):
+        return False, "训练口径变了"
+    return True, ""
+
+
+def get_cache(td, H=13, max_age_days=7, verbose=False, dense=True, neutral=None):
+    """取模型缓存；版本/签名/特征/密度/口径任何一项不一致，或过期，就重建。"""
+    if neutral is None:
+        neutral = _sw("TREND_PATH_NEUTRAL")
     fp = cache_path(td.period, H)
     if os.path.exists(fp):
         try:
             import joblib
             b = joblib.load(fp)
-            fresh = time.time() - b.get("trained_at", 0) < max_age_days * 86400
-            same_data = b.get("sig") == data_sig(td)          # 行情更新过 → 过期
-            same_ev = b.get("esig") == events_sig()           # 事件文件更新过 → 过期
-            same_feats = list(b.get("features") or []) == list(FEATURE_ORDER)
-            same_mode = bool(b.get("dense", False)) == bool(dense)
-            same_basis = bool(b.get("neutral", False)) == bool(neutral)
-            ncol_ok = all(getattr(m, "n_features_in_", len(FEATURE_ORDER)) == len(FEATURE_ORDER)
-                          for m in (b.get("reg") or {}).values())
-            if fresh and same_data and same_ev and same_feats and ncol_ok and same_mode and same_basis:
+            ok, why = cache_freshness(b, td, dense=dense, neutral=neutral,
+                                      max_age_days=max_age_days)
+            if ok:
                 return b
             if verbose:
-                why = ("特征集变了" if not same_feats or not ncol_ok
-                       else "节点密度变了" if not same_mode
-                       else "训练口径变了" if not same_basis else "缓存过期")
                 print(f"缓存 {os.path.basename(fp)} {why}，重建", flush=True)
         except Exception:
             pass
@@ -569,20 +574,25 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
                      "date": _future_label(d.dates[i], k, td.period), "future": True})
     band_info = intervals_summary(td.period, H)
     band = None
-    if band_info.get("enabled") and band_info.get("method") == "naive_normal":
-        # 已验证的正态区间：R_k ± 1.2816·σ_t·√k，σ_t 用 as_of 之前估的单期波动
-        sig = float(x[FEATURE_ORDER.index("vol_state")])
-        if np.isfinite(sig) and sig > 0:
-            band = [{"step": 0, "lo": round(p0, 2), "hi": round(p0, 2)}]
-            for k in nodes:
-                half = 1.2816 * sig * np.sqrt(k)
-                band.append({"step": int(k),
-                             "lo": round(p0 * float(np.exp(rs[k] - half)), 2),
-                             "hi": round(p0 * float(np.exp(rs[k] + half)), 2)})
+    band_basis = None
+    if band_info.get("enabled"):
+        # 只在这档的区间**已通过验收**、且 z 已经离线标定时才下发浅紫带。
+        # 口径统一到 path_band.ewma_band（与页面上「看波动带」那个开关同一套数字），
+        # 不再另算一套 1.2816·vol_state·√k —— 同一只股票不该有两个波动带。
+        # 注意 try_z 只读不算：请求里绝不触发标定（那条路要几秒到几分钟）。
+        try:
+            from trend.path_band import try_z, ewma_band
+            if try_z(td.period, H, td=td) is not None:
+                eb = ewma_band(td, code, H=H, as_of_index=i)
+                band = [{"step": 0, "lo": eb["price"], "hi": eb["price"]}]
+                band += [{"step": int(p["step"]), "lo": p["lo"], "hi": p["hi"]}
+                         for p in eb["points"]]
+                band_basis = "path_band:EwmaBand（与「看波动带」同一个口径，σ=%.2f%%）" % eb["sigma_pct"]
+        except Exception:
+            band = None
+            band_basis = None
     neutral = bool(b.get("neutral", False))
     mkt_stat = market_status(td.period, H)
-    scen_paths, scen_meta = ((None, None) if not _sw("TREND_PATH_SCEN")
-                            else scenarios(td.period, H, code, str(d.dates[i]), nodes, p0))
     stage = None
     try:
         from trend.structure import struct_feats, stage_of, STRUCT_NAMES
@@ -639,9 +649,14 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
     try:
         from trend.pred_track import log_prediction
         if sim:
+            # live：只有"预测的就是这只股票最后一根 K 线"才算线上预测；
+            # 用户在历史区间上看到的紫线属于回放，模型训练时已经见过那段行情，
+            # 记进结算样本会把"模型是不是在失效"这套判断污染掉。
+            is_live = (i == int(ok[-1]))
             log_prediction(dict(
                 ts=time.strftime("%Y-%m-%d %H:%M"), period=td.period, code=code,
                 as_of=str(d.dates[i]), as_of_index=int(i), H=int(H),
+                live=bool(is_live),
                 p0=float(sim.get("p0") or 0),
                 path=[round(float(q["price"]), 2) for q in (sim.get("medoid") or [])],
                 stage=(stage or {}).get("label") if isinstance(stage, dict) else None,
@@ -696,9 +711,8 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
         "cond_scenarios": cond_scen,          # 模式 B：市场强/中/弱 三种条件价格情景
         "cond_note": (cond_meta or {}).get("note"),
         "market": mkt_stat,
-        "scenarios": scen_paths,
-        "scenario_note": (scen_meta or {}).get("note"),
         "band": band,                      # 只有通过验收的档位才下发浅紫带
+        "band_basis": band_basis,          # 浅紫带的计算口径（统一走 path_band）
         "band_status": band_info,
         "trained_at": time.strftime("%Y-%m-%d", time.localtime(b.get("trained_at", 0))),
     }

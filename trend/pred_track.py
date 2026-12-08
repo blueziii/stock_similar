@@ -108,16 +108,29 @@ def _mdd(p):
     return float(np.min(p / peak - 1.0))
 
 
-def evaluate(period=None, recent_n=30, save=True):
-    """把已成熟的记录算成误差指标。"""
+def evaluate(period=None, recent_n=30, save=True, include_replay=False, td=None):
+    """把已成熟的记录算成误差指标。
+
+    include_replay=False（默认）：只结算"线上预测"（`live=True`，即预测时点就是当时最后一根 K 线）。
+    历史回放的记录默认排除——那些 as_of 在模型训练集里，误差偏乐观，
+    混进来会让"最近 N 条是不是变差了"这个判断失真。
+    """
     from trend.data import TrendData
     rows = load_log()
     if period:
         rows = [r for r in rows if r.get("period") == period]
+    n_all = len(rows)
+    n_replay = 0
+    if not include_replay:
+        n_replay = sum(1 for r in rows if not r.get("live", True))
+        rows = [r for r in rows if r.get("live", True)]
     if not rows:
-        return {"n": 0, "matured": 0, "note": "还没有记录（页面上打开一次紫线就会开始记）"}
+        return {"n": 0, "matured": 0, "n_replay": n_replay,
+                "note": "还没有线上预测记录（页面上打开一次紫线就会开始记）"}
 
     tds = {}
+    if td is not None:                      # 复用调用方已经建好的数据视图（省几百 MB）
+        tds[td.period] = td.d
     items = []
     for r in rows:
         p = r.get("period")
@@ -175,8 +188,7 @@ def evaluate(period=None, recent_n=30, save=True):
     if allg and recg and allg.get("n", 0) >= 20:
         worse_dir = recg["dir_hit"] < allg["dir_hit"] - 8
         worse_err = recg["mae_med"] > allg["mae_med"] * 1.25
-        verdict = ("近期在变差" if (worse_dir or worse_err) else
-                   ("近期还算稳定" if not (worse_dir or worse_err) else "样本不足"))
+        verdict = "近期在变差" if (worse_dir or worse_err) else "近期还算稳定"
     # ---- 健康度告警：方向、稳定性、样本量 ----
     alarms = []
 
@@ -200,7 +212,8 @@ def evaluate(period=None, recent_n=30, save=True):
     if len(items) < 30:
         _alarm("info", "已结算样本只有 %d 条，结论暂不可靠（建议 ≥30）" % len(items))
 
-    res = dict(period=period, n=len(rows), matured=len(items),
+    res = dict(period=period, n=len(rows), n_all=n_all, n_replay=n_replay,
+               matured=len(items),
                health=alarms,
                generated_at=time.strftime("%Y-%m-%d %H:%M"),
                all=allg, recent=recg, recent_n=min(recent_n, len(items)),
@@ -214,13 +227,15 @@ def evaluate(period=None, recent_n=30, save=True):
     return res
 
 
-def evaluate_roll(recent_n=30, save=True):
+def evaluate_roll(recent_n=30, save=True, td=None):
     """结算滚动继承：同一批快照上比较「融合 / 纯重预测 / 纯继承」谁更准。"""
     from trend.data import TrendData
     snap_dir = os.path.join(ROOT, "data", "trend", "snapshots")
     if not os.path.isdir(snap_dir):
         return {"n": 0, "note": "还没有快照（打开一次页面就会生成）"}
     tds = {}
+    if td is not None:                      # 复用调用方的数据视图；别的周期的快照才另建
+        tds[td.period] = td.d
     items = []
     for fn in sorted(os.listdir(snap_dir)):
         if not fn.endswith(".jsonl"):
