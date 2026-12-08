@@ -60,9 +60,6 @@ svg{display:block;width:100%;height:auto}
  border-radius:6px;background:#fff;color:#33415c;cursor:pointer}
 .rep-grid{display:grid;grid-template-columns:minmax(0,1fr) 292px;gap:18px;align-items:start}
 @media(max-width:1180px){.rep-grid{grid-template-columns:1fr}}
-.rep-tgl{font-size:12px;color:var(--gray);display:inline-flex;align-items:center;gap:4px;cursor:pointer;
- margin-left:auto;white-space:nowrap}
-.rep-tgl input{accent-color:#8e44ad;cursor:pointer}
 .rep-sub{font-size:12.5px;color:var(--gray);margin-bottom:6px;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
 .rep-side{display:flex;flex-direction:column;gap:9px}
 .rcard{border:1px solid var(--line);border-radius:10px;padding:9px 12px}
@@ -426,13 +423,13 @@ function render(d) {
         <div class="rep-sub"><span class="sig ${sigCls}">${sigTxt}</span>
           <span id="tpbadge">趋势状态 计算中…</span>
           <span id="tpcap">左：你选的 ${t.L} ${u}真实K线　右：正在载入趋势模型路径…${laterNote}</span>
-          <label class="rep-tgl"><input type="checkbox" id="tgana" checked> 相似片段结局分布</label></div>
+          </div>
         <div id="chart1"></div>
         <div class="legend">
           <span><i style="background:#c0392b"></i>阳线</span><span><i style="background:#1e8449"></i>阴线</span>
-          <span><i style="background:#8e44ad"></i>趋势模型预测路径（实验性）</span>
-          <span><i style="background:#c0392b"></i>相似片段结局 25~75 分位（历史参考）</span>
-          <span><i style="background:#f0c9c4"></i>相似片段结局 10~90 分位（历史参考）</span>
+          <span><i style="background:#8e44ad"></i>趋势模型预测路径</span>
+          <span><i style="background:#c0392b"></i>相似片段结局 25~75 分位（历史参考，与紫线同期）</span>
+          <span><i style="background:#f0c9c4"></i>相似片段结局 10~90 分位</span>
           <span id="lgband" style="display:none"><i style="background:#e3d3f0"></i>已通过验收的预测区间</span>
           ${(t.later && (t.real||[]).some(b=>b))?'<span><i style="background:#555"></i>该股真实后续</span>':''}
         </div>
@@ -441,11 +438,9 @@ function render(d) {
     </div>
     <div id="v2cases"></div>
     <div id="v2detail" class="rep-detail"><div class="idle">正在算可信度…</div></div>`;
-  d.showAnalog = true;                 // 相似片段结局分布：默认显示（明确标注是历史参考）
+  d.showAnalog = true;                 // 相似片段结局分布：与趋势路径一起显示（图例标注历史参考）
   REND = d;
   drawMain($('#chart1'), d);
-  const tg = document.getElementById('tgana');
-  if (tg) tg.onchange = () => { REND.showAnalog = tg.checked; drawMain($('#chart1'), REND); };
   $('#v2w').onchange = () => { loadV2(); if (REND) { REND.horizon = +$('#v2w').value; delete REND.trendpath; loadTrendPath(); } };
   loadV2();
   loadTrendPath();
