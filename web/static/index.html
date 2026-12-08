@@ -60,6 +60,15 @@ svg{display:block;width:100%;height:auto}
  border-radius:6px;background:#fff;color:#33415c;cursor:pointer}
 .rep-grid{display:grid;grid-template-columns:minmax(0,1fr) 292px;gap:18px;align-items:start}
 @media(max-width:1180px){.rep-grid{grid-template-columns:1fr}}
+.rep-main{position:relative}
+#chart1{position:relative}
+.chload{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;
+ justify-content:center;gap:10px;background:rgba(255,255,255,.74);border-radius:8px;z-index:6}
+.chload .ring{width:34px;height:34px;border:3px solid #eceff3;border-top-color:#8e44ad;
+ border-radius:50%;animation:chspin .85s linear infinite}
+@keyframes chspin{to{transform:rotate(360deg)}}
+.chload .t{font-size:12.5px;color:#6b7280}
+.chload .t b{color:#8e44ad}
 .rep-sub{font-size:12.5px;color:var(--gray);margin-bottom:6px;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
 .rep-side{display:flex;flex-direction:column;gap:9px}
 .rcard{border:1px solid var(--line);border-radius:10px;padding:9px 12px}
@@ -376,14 +385,25 @@ function paintSel() {
 async function analyze() {
   if (!OV || !CUR) return;
   $('#result').innerHTML = '<div class="idle">正在全市场比对这段形态…</div>';
+  const pickBox = document.getElementById('pickerwrap');
+  if (pickBox) {
+    pickBox.style.position = 'relative';
+    let sp = pickBox.querySelector('.chload');
+    if (!sp) { sp = document.createElement('div'); sp.className = 'chload'; pickBox.appendChild(sp); }
+    sp.innerHTML = '<div class="ring"></div><div class="t">正在全市场比对这段形态…</div>';
+  }
   try {
     const i0 = OV.offset + SEL.i0, i1 = OV.offset + SEL.i1;
     const r = await fetch(`/api/analog?period=${PERIOD}&code=${CUR.code}&i0=${i0}&i1=${i1}&thr=${THR}&wmode=${WMODE}`);
     const j = await r.json();
     if (j.error) throw new Error(j.error);
     render(j);
+    const sp = document.querySelector('#pickerwrap .chload');
+    if (sp) sp.remove();
   } catch (err) {
     $('#result').innerHTML = `<div class="err">${err.message}</div>`;
+    const sp = document.querySelector('#pickerwrap .chload');
+    if (sp) sp.remove();
   }
 }
 function fmtPct(v) { return (v > 0 ? '+' : '') + v.toFixed(1) + '%'; }
@@ -446,6 +466,22 @@ function render(d) {
   loadTrendPath();
 }
 
+// ---------- 图上的加载遮罩 ----------
+function showChartLoad(msg) {
+  const host = document.getElementById('chart1');
+  if (!host) return;
+  let el = host.querySelector('.chload');
+  if (!el) {
+    el = document.createElement('div');
+    el.className = 'chload';
+    host.appendChild(el);
+  }
+  el.innerHTML = `<div class="ring"></div><div class="t">${msg || '计算中…'}</div>`;
+}
+function hideChartLoad() {
+  document.querySelectorAll('#chart1 .chload, .rep-main .chload').forEach(el => el.remove());
+}
+
 // ---------- 趋势模型路径（紫色线）----------
 let REND = null;
 async function loadTrendPath() {
@@ -454,12 +490,14 @@ async function loadTrendPath() {
   const i1 = OV.offset + SEL.i1;
   const cap = document.getElementById('tpcap');
   const badge = document.getElementById('tpbadge');
-  if (cap) cap.innerHTML = '正在计算趋势模型路径…（该档位首次分析要构建模型，约 1~2 分钟）';
+  if (cap) cap.innerHTML = '正在计算趋势模型路径…';
+  showChartLoad('趋势模型计算中…<br><b>首次分析该档位需构建模型，约 1~2 分钟</b>');
   try {
     const r = await fetch(`/api/trend/path?period=${PERIOD}&code=${CUR.code}&horizon=${H}&as_of_index=${i1}`);
     const j = await r.json();
     if (j.error) throw new Error(j.error);
     REND.trendpath = j;
+    hideChartLoad();
     drawMain($('#chart1'), REND);
     if (badge) {
       const s = j.state_proba || {};
@@ -479,6 +517,7 @@ async function loadTrendPath() {
         + (V2.ic_mean != null ? `（样本外 IC ${V2.ic_mean.toFixed(3)}）` : '') + `</span>`;
     }
   } catch (e) {
+    hideChartLoad();
     if (cap) cap.innerHTML = `左：你选的 ${REND.target.L} ${REND.unit}真实K线　右：<b>紫色线=相似片段平均后续路径</b>`
       + `（趋势模型路径不可用：${e.message}）`;
   }
