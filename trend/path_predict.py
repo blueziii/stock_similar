@@ -568,6 +568,18 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
             sim = sim_run(td, code, as_of_index=i, H=H)
         except Exception as e:
             sim = None
+    try:
+        from trend.pred_track import log_prediction
+        if sim:
+            log_prediction(dict(
+                ts=time.strftime("%Y-%m-%d %H:%M"), period=td.period, code=code,
+                as_of=str(d.dates[i]), as_of_index=int(i), H=int(H),
+                p0=float(sim.get("p0") or 0),
+                path=[round(float(q["price"]), 2) for q in (sim.get("medoid") or [])],
+                stage=(stage or {}).get("label") if isinstance(stage, dict) else None,
+                block=sim.get("block"), pool_cond=bool(sim.get("pool_cond"))))
+    except Exception:
+        pass
     cond_scen, cond_meta = cond_scenarios(td, i, nodes, p0, rs)
     probs = b["cls"].predict_proba(x.reshape(1, -1))[0]
     # 概率标定：训练时固化的 temp+prior（按市场状态分组），不再用写死的 λ

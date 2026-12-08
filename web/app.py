@@ -106,6 +106,18 @@ def update_start():
     return jsonify({"ok": True, "fast": fast})
 
 
+@app.get("/api/trend/track")
+def trend_track():
+    """预测误差追踪：已成熟的历史预测 vs 实际走势。"""
+    period = request.args.get("period")
+    recent = int(request.args.get("recent", 30))
+    try:
+        from trend.pred_track import evaluate
+        return jsonify(evaluate(period, recent))
+    except Exception as e:
+        return jsonify({"error": repr(e)})
+
+
 @app.get("/api/trend/replay")
 def trend_replay():
     """历史预测回放：把过去某一天模型会画的紫线与后来真实走势对比。"""

@@ -581,6 +581,12 @@ function render(d) {
       </div>
       <div id="rpchart"><div class="idle">正在回放…</div></div>
     </div>
+    <div id="trackbox" class="replaybox">
+      <div class="rep-sub" style="margin-top:14px">预测误差追踪
+        <span>每次打开紫线都会记一条；行情走满后自动结算，用来看模型最近是否失效</span>
+      </div>
+      <div id="trackstat" class="rpstat"><span class="chip">正在统计…</span></div>
+    </div>
     <details class="rep-fold"><summary>这些数字靠不靠谱（点开看依据）</summary>
       <div id="v2detail"><div class="idle">正在算…</div></div>
     </details>`;
@@ -732,6 +738,7 @@ async function loadTrendPath() {
     paintSimCaption();
     bindScenClicks();
     loadReplay();
+    loadTrack();
   } catch (e) {
     hideChartLoad();
     if (cap) cap.innerHTML = `左：你选的 ${REND.target.L} ${REND.unit}真实K线　右：<b>紫色线=相似片段平均后续路径</b>`
@@ -808,6 +815,31 @@ async function loadReplay() {
     drawReplay(box, j);
   } catch (e) {
     box.innerHTML = `<div class="idle">回放失败：${e.message}</div>`;
+  }
+}
+
+// ---------- 预测误差追踪 ----------
+async function loadTrack() {
+  const box = document.getElementById('trackstat');
+  if (!box) return;
+  try {
+    const j = await (await fetch(`/api/trend/track?period=${PERIOD}`)).json();
+    if (j.error || !j.n) {
+      box.innerHTML = `<span class="chip">${j.error || j.note || '还没有记录'}</span>`;
+      return;
+    }
+    const a = j.all || {}, r = j.recent || {};
+    const chips = [
+      `<span class="chip">记录 <b>${j.n}</b> 条 · 已结算 <b>${j.matured}</b> 条</span>`,
+      a.dir_hit != null ? `<span class="chip ${a.dir_hit >= 55 ? 'good' : (a.dir_hit <= 45 ? 'bad' : '')}">方向命中 ${a.dir_hit}%（抛硬币 50%）</span>` : '',
+      a.end_err_med != null ? `<span class="chip">终点误差中位 ${a.end_err_med}%</span>` : '',
+      a.mae_med != null ? `<span class="chip">路径误差中位 ${a.mae_med}pt</span>` : '',
+      r.dir_hit != null ? `<span class="chip">最近 ${j.recent_n} 条：方向 ${r.dir_hit}%、路径误差 ${r.mae_med}pt</span>` : '',
+      j.verdict ? `<span class="chip ${j.verdict === '近期在变差' ? 'bad' : 'good'}">${j.verdict}</span>` : ''
+    ].filter(Boolean);
+    box.innerHTML = chips.join('');
+  } catch (e) {
+    box.innerHTML = `<span class="chip">统计失败：${e.message}</span>`;
   }
 }
 
