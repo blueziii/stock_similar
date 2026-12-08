@@ -107,21 +107,25 @@ def inherit(prev, p0_new, elapsed=1):
 
 
 def fuse(old_path, new_path, p0, w):
-    """对数收益空间融合；两条路径步长取交集。"""
-    if not old_path:
-        return [{"step": int(q["step"]), "price": float(q["price"])} for q in new_path], 0.0
+    """对数收益空间融合。**长度以今天的新预测为准。**
+
+    旧实现取两条路径步长的**交集**，只要"昨天那条"比今天短，融合结果就被砍到昨天的
+    长度：昨天记的是 26 期、今天看 52 期时，紫线只画得出前 25 格（剩一半空白），
+    切换「看未来」档位就会踩到。现在改成：重叠的步长按 w 融合，超出继承范围的步长
+    直接用今天的新预测（那里本来就没有旧信息可用）。
+    """
+    new_path = new_path or []
     if not new_path:
-        return [{"step": int(q["step"]), "price": float(q["price"])} for q in old_path], 1.0
-    ro = {int(q["step"]): float(np.log(max(1e-9, q["price"]) / p0)) for q in old_path}
+        old = [{"step": int(q["step"]), "price": float(q["price"])} for q in (old_path or [])]
+        return old, (1.0 if old else 0.0)
+    ro = {int(q["step"]): float(np.log(max(1e-9, q["price"]) / p0)) for q in (old_path or [])}
     rn = {int(q["step"]): float(np.log(max(1e-9, q["price"]) / p0)) for q in new_path}
-    steps = sorted(set(ro) & set(rn))
-    if not steps:
-        return [{"step": int(q["step"]), "price": float(q["price"])} for q in new_path], 0.0
+    overlap = len(set(ro) & set(rn))
     out = []
-    for s in steps:
-        r = w * ro[s] + (1 - w) * rn[s]
+    for s in sorted(rn):
+        r = w * ro[s] + (1 - w) * rn[s] if s in ro else rn[s]
         out.append({"step": int(s), "price": round(float(p0 * np.exp(r)), 2)})
-    return out, float(w)
+    return out, (float(w) if overlap else 0.0)
 
 
 # ---------------- 融合权重：历史滚动回测 ----------------
