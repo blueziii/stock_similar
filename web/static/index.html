@@ -152,10 +152,11 @@ tbody tr:hover{background:#fdf7f6}
   <p>日 / 周 / 月三周期 · 全 A 股 2019—2026 · 等比前复权 · 数据截至 <span id="last">—</span>
      <button id="updbtn" class="ghost">更新数据</button>
      <span id="updtip" class="updtip"></span></p>
-  <p class="updtip">这是一个<b>案例浏览器 + 风险报告</b>：展示历史上相似片段之后的真实走势，
-     并给出波动 / 回撤区间。严格样本外检验（候选片段的后续收益全部早于预测时点）下，
-     <b>收益方向没有超出抛硬币的准确度</b>，所以报告里不提供收益点预测；
-     请当研究参考，不要当买卖信号。</p>
+  <p class="updtip">这个工具做三件事：① 找历史上跟这段走势像的片段，看它们后来怎么走；
+     ② 估一下这只股票未来大概能晃多厉害（用<b>它自己的历史</b>算）；
+     ③ 模拟一条未来可能的价格路径。<br>
+     我们已经用<b>没参与过训练的历史数据</b>检验过：这个模型判断“涨还是跌”的准确度和抛硬币差不多，
+     所以页面上<b>不给目标价、不给上涨概率</b>。请当研究参考，不要当买卖信号。</p>
 </header>
 
 <div class="app">
@@ -175,7 +176,7 @@ tbody tr:hover{background:#fdf7f6}
         <span class="meta" id="pmeta"></span>
       </div>
     </div>
-    <div class="selinfo" id="selinfo">拖动选择要比对的区间</div>
+    <div class="selinfo" id="selinfo">按住鼠标在图上拖，选一段要比对的走势</div>
     <div class="pickerwrap" id="pickerwrap">
       <div id="picker"></div>
     </div>
@@ -473,12 +474,12 @@ function render(d) {
         <div id="chart1"></div>
         <div class="legend">
           <span><i style="background:#c0392b"></i>阳线</span><span><i style="background:#1e8449"></i>阴线</span>
-          <span><i style="background:#8e44ad"></i>代表性走势情景</span>
-          <span><i style="background:#c9a8dd"></i>其他情景（6 条）</span>
-          <span><i style="background:#c0392b"></i>相似片段结局 25~75 分位（历史参考，与紫线同期）</span>
-          <span><i style="background:#f0c9c4"></i>相似片段结局 10~90 分位</span>
-          <span id="lgscen" style="display:none"><i style="background:#d9c6e8"></i>情景轨迹（残差重抽样，非概率）</span>
-          <span id="lgband" style="display:none"><i style="background:#e3d3f0"></i>已通过验收的预测区间</span>
+          <span><i style="background:#8e44ad"></i>最有可能的样子（模拟）</span>
+          <span><i style="background:#c9a8dd"></i>另外 6 种可能</span>
+          <span><i style="background:#c0392b"></i>相似片段后来的中间一半（历史参考）</span>
+          <span><i style="background:#f0c9c4"></i>相似片段后来的大部分范围</span>
+          <span id="lgscen" style="display:none"><i style="background:#d9c6e8"></i>其他可能（模拟，非概率）</span>
+          <span id="lgband" style="display:none"><i style="background:#e3d3f0"></i>经过检验的波动范围（仅日线）</span>
           ${(t.later && (t.real||[]).some(b=>b))?'<span><i style="background:#555"></i>该股真实后续</span>':''}
         </div>
       </div>
@@ -555,9 +556,9 @@ async function loadTrendPath() {
       const s = j.state_proba || {};
       const Vs = (j.validation || {});
       const hcls = (Vs.ic_mean != null && Vs.ic_mean > 0.08) ? 'sig-mid' : 'sig-strong';
-      badge.innerHTML = `趋势状态 <b>${j.trend_state}</b>（上涨 ${((s['上涨']||0)*100).toFixed(0)}% / `
-        + `震荡 ${((s['震荡']||0)*100).toFixed(0)}% / 下跌 ${((s['下跌']||0)*100).toFixed(0)}%）`
-        + (Vs.ic_mean != null ? `　<span class="sig ${hcls}">模型健康度：${Vs.ic_mean.toFixed(3)}</span>` : '');
+      badge.innerHTML = `模型倾向 <b>${j.trend_state}</b>（上涨 ${((s['上涨']||0)*100).toFixed(0)}% · `
+        + `横着走 ${((s['震荡']||0)*100).toFixed(0)}% · 下跌 ${((s['下跌']||0)*100).toFixed(0)}%）`
+        + (Vs.ic_mean != null ? `　<span class="sig ${hcls}">排序准确度 ${Vs.ic_mean.toFixed(2)}</span>` : '');
     }
     if (j.band) { const lb = document.getElementById('lgband'); if (lb) lb.style.display = ''; }
     if (j.scenarios && j.scenarios.length) { const ls = document.getElementById('lgscen'); if (ls) ls.style.display = ''; }
@@ -566,15 +567,16 @@ async function loadTrendPath() {
       const V2 = j.validation || {};
       const rp = (j.rank_pct || []).filter(q => q.pct != null);
       const rp_txt = rp.length
-        ? `　相对强弱分位：${rp[0].step} 期 ${rp[0].pct.toFixed(0)} → ${rp[rp.length-1].step} 期 ${rp[rp.length-1].pct.toFixed(0)}（0~100，越高越强）`
+        ? `　比强弱：${rp[0].step} 期排在第 ${rp[0].pct.toFixed(0)} 百分位 → ${rp[rp.length-1].step} 期第 ${rp[rp.length-1].pct.toFixed(0)} 百分位（越高＝比越多股票强）`
         : '';
       const SM = j.sim || null;
       cap.innerHTML = `左：你选的 ${REND.target.L} ${REND.unit}真实K线　`
         + (SM
-          ? `右：<b>粗紫线=代表性走势情景</b>（逐期 ${SM.H} 点、块长 ${SM.block}、从 ${SM.n_paths} 条中取中心）　`
-            + `<b>细紫线=其他情景 6 条</b>　<span style="color:#b03a3a">情景不是概率、不是点预测</span>`
-          : `右：<b>紫线=趋势模型价格路径</b>（当前价 × exp(预测的截面超额)，水平按随机游走）`)
-        + (V2.ic_mean != null ? `　样本外 RankIC ${V2.ic_mean.toFixed(3)}` : '') + rp_txt;
+          ? `右边：<b>粗紫线 = 最有可能的样子</b>（把模型的方向和这只股票历史上真实的涨跌波动拼起来，共 ${SM.H + 1} 个点）　`
+            + `<b>细紫线 = 另外 ${(SM.scenarios||[]).length} 种可能</b>　`
+            + `<span style="color:#b03a3a">这是“可能的样子”，不是预测，也不是概率</span>`
+          : `右边：<b>紫线 = 模型推出来的价格路径</b>` + laterNote)
+        + (V2.ic_mean != null ? `　排序准确度 ${V2.ic_mean.toFixed(2)}` : '') + rp_txt;
     }
   } catch (e) {
     hideChartLoad();
@@ -626,25 +628,25 @@ function v2side(d) {
   const card = (k, v, s, cls) => `<div class="rcard"><div class="v ${cls||''}">${v}</div>
       <div class="k">${k}</div>${s?`<div class="s">${s}</div>`:''}</div>`;
   return `
-    ${card('EWMA 波动（'+d.horizon+d.unit+'尺度）', v2p(B.vol)+'%',
-           'λ=0.94；该股历史中位 '+v2p(B.vol_p50)+'%（'+v2p(B.vol_p10)+'~'+v2p(B.vol_p90)+'）')}
-    ${card('典型峰谷回撤', v2f(B.mdd2_p50)+'%',
-           '区间 '+v2f(B.mdd2_p10)+'% ~ '+v2f(B.mdd2_p90)+'%　自身历史 '+(B.n_windows||0)+' 个窗口', 'neg')}
-    ${card('典型起点回撤', v2f(B.mdd1_p50)+'%',
-           '区间 '+v2f(B.mdd1_p10)+'% ~ '+v2f(B.mdd1_p90)+'%', 'neg')}
-    ${card('历史上涨频率', F.up != null ? (F.up*100).toFixed(0)+'%' : '—',
-           '不是概率预测：Brier Skill 95% CI 含 0')}
+    ${card('近期波动（'+d.horizon+' '+d.unit+'尺度）', v2p(B.vol)+'%',
+           '数字越大＝晃得越厉害。这只股票平时大约 '+v2p(B.vol_p50)+'%（多数时候 '+v2p(B.vol_p10)+'%~'+v2p(B.vol_p90)+'%）')}
+    ${card('最坏能跌多深', v2f(B.mdd2_p50)+'%',
+           '从阶段高点到之后低点的跌幅。多数时候在 '+v2f(B.mdd2_p10)+'% ~ '+v2f(B.mdd2_p90)+'% 之间（按这只股票自己的历史 '+(B.n_windows||0)+' 段算）', 'neg')}
+    ${card('从今天算起的回撤', v2f(B.mdd1_p50)+'%',
+           '如果现在买入，之后最可能先跌这么多。多数时候在 '+v2f(B.mdd1_p10)+'% ~ '+v2f(B.mdd1_p90)+'% 之间', 'neg')}
+    ${card('过去上涨的比例', F.up != null ? (F.up*100).toFixed(0)+'%' : '—',
+           '过去 '+ (F.n||0) +' 段里涨的比例，不是对未来的概率预测')}
     <div class="rcard rnote">
-      风险估计用 EWMA 波动 + 个股自身历史分布。<b>相似案例只作对照</b>
-      （波动 ${v2p(A.vol)}%、峰谷回撤 ${v2f(A.mdd2)}%）：V2.4 验收显示它不优于这两个基准。
+      上面的风险数字只用<b>这只股票自己的历史</b>算。作为对照：用相似案例算出来是波动 ${v2p(A.vol)}%、回撤 ${v2f(A.mdd2)}%，
+      检验显示不如上面的算法，所以没采用。
     </div>`;
 }
 function v2cases(d) {
   const sd = x => x > 0 ? 'pos' : (x < 0 ? 'neg' : '');
   if (!(d.cases||[]).length) return '';
-  return `<div class="rep-sub" style="margin-top:16px">历史相似行情（只展示当时之后发生了什么，不当作预测概率）
-      　案例时间跨度 ${(d.trust&&d.trust.span)?d.trust.span[0]+' → '+d.trust.span[1]:'—'}
-      　结局 10%~90% ${v2f(d.range.p10)}% ~ ${v2f(d.range.p90)}%</div>
+  return `<div class="rep-sub" style="margin-top:16px">历史上跟它像的片段（只看当时之后真的发生了什么，不当预测用）
+      　发生在 ${(d.trust&&d.trust.span)?d.trust.span[0]+' → '+d.trust.span[1]:'—'}
+      　后来涨跌幅大多落在 ${v2f(d.range.p10)}% ~ ${v2f(d.range.p90)}%</div>
     <div class="case-grid">
       ${d.cases.map(c=>`<div class="case">
         <div class="ct"><span>${c.name}</span>
@@ -661,47 +663,48 @@ function v2detail(d) {
   const row = (k, v) => `<tr><td>${k}</td><td>${v}</td></tr>`;
   const MK = (tp && tp.market) || null;
   const MKT = MK
-    ? (MK.enabled ? `已启用（${MK.method}）：市场项通过独立验证` :
-       `<span class="v2note">未通过独立验证 → 紫线按 0 处理（不人为加趋势）</span>`)
+    ? (MK.enabled ? '试算过并且通过了检验，已加进紫线'
+       : '<span class="v2note">试过四种办法预测大盘，都没通过检验，所以一律按“不涨不跌”处理，没有人为加上涨趋势</span>')
     : '—';
   const CAL = (tp && tp.calibration) || null;
   const tpCal = CAL
-    ? `${CAL.method}；本档位 T=${(+CAL.T).toFixed(2)}、λ=${(+CAL.lam).toFixed(2)}（λ 越大越向历史频率收缩）`
+    ? `修正过：模型本来过度自信，给出的概率按历史频率往回拽了 ${((+CAL.lam || 0) * 100).toFixed(0)}%（0%＝完全信模型，100%＝完全用历史比例）`
     : '—';
   const BS = (tp && tp.band_status) || null;
   const tpBand = (BS && BS.enabled)
-    ? `已开启：${BS.status}`
-    : `<span class="v2note">${BS ? BS.status : '未评估'}</span>`;
+    ? '画了：这一档的波动范围通过检验（实际走势大部分落在里面）'
+    : '<span class="v2note">没画：这一档的波动范围没通过检验，画出来会误导（只有日线 60 天那档通过）</span>';
   const tpRow = V.ic_mean != null
-    ? `<b>路径回归（紫线）</b>：节点 ${V.final_node} 截面 IC 均值 <b>${V.ic_mean.toFixed(3)}</b>`
-      + `（${V.n_folds} 折，t 最低 ${V.t_min}）；MAE 相对随机游走 ${V.skill_min}% ~ +${V.skill_max}%`
-      + `（水平不可信，只有排序有信息）；训练于 ${tp.trained_at}`
-      + `<br><span class="v2note">状态分类器（涨/震荡/跌概率）：Macro-F1 ${(V.cls?.macro_f1||[]).join(' / ') || '—'}`
-      + `（均值 ${V.cls?.macro_f1_mean ?? '—'}），MCC ${V.cls?.mcc_min ?? '—'} ~ ${V.cls?.mcc_max ?? '—'}`
-      + `　弱且不稳，仅作辅助，不决定紫线</span>`
-    : (tp ? `已加载路径（${(tp.nodes||[]).length} 个节点），<span class="v2note">该档位还没有样本外验收记录</span>` : '未加载');
+    ? `<b>排序准不准（谁比谁强）：</b>${V.ic_mean.toFixed(2)}　`
+      + `<span class="v2note">0＝瞎猜，1＝完全正确；三次独立检验都是正的，越高越可信</span>`
+      + `<br><b>涨还是跌：</b>准度和抛硬币差不多`
+      + `<span class="v2note">（${V.n_folds} 次独立检验的综合得分 ${(V.cls?.macro_f1||[]).map(x=>x.toFixed(2)).join(' / ') || '—'}；`
+      + `“永远猜横盘”约 0.21，只比它好一点点）</span>`
+      + `<br><b>价格高度：</b>不准<span class="v2note">（平均误差和“假设不涨不跌”差不多，${V.skill_min}% ~ +${V.skill_max}%）</span>`
+      + `<br><span class="v2note">模型训练于 ${tp.trained_at}</span>`
+    : (tp ? `已经算出来了，<span class="v2note">但这一档还没做过检验</span>` : '未加载');
   return `
-  <div class="rep-sub" style="margin-top:18px">可信度与依据
-    <span>数字都来自时间顺序样本外；口径不同不能横向比大小</span></div>
+  <div class="rep-sub" style="margin-top:18px">这些数字靠不靠谱
+    <span>都是用没参与训练的历史数据算出来的；不同项目之间不要直接比大小</span></div>
   <div class="rep-2col">
     <div>
       <table class="v2tab">
-        <tr><th style="width:150px">可信度</th><th>取值</th></tr>
-        ${row('独立历史案例数', `${T.effN ?? d.raw.effN} 个（候选 ${d.raw.n} 段去重叠）`)}
-        ${row('案例间分歧（收益 IQR）', T.disp_iqr != null ? v2f(T.disp_iqr)+'pt（'+v2f(T.disp_min)+'% ~ '+v2f(T.disp_max)+'%）' : '—')}
-        ${row('当前波动位置（z）', (T.vol_z != null ? v2f(T.vol_z,2) : '—')
-            + (T.mae_same_vol != null ? '　同波动区间历史误差 '+v2f(T.mae_same_vol)+'pt（'+T.n_same_vol+' 条）' : ''))}
-        ${row('个股自身历史基准', `${B.n_windows||0} 个不重叠窗口（${span}）；波动中位 ${v2p(B.vol_p50)}%，EWMA 现值 ${v2p(B.vol)}%`)}
-        ${row('趋势模型（本档位）', tpRow)}
-        ${row('市场项（大盘漂移）', MKT)}
-        ${row('概率标定', tpCal)}
-        ${row('预测区间（浅紫带）', tpBand)}
-        ${row('不做什么', '不给收益点预测；不给模型上涨概率；相似案例不参与风险估计')}
+        <tr><th style="width:150px">项目</th><th>结果与意思</th></tr>
+        ${row('找到几段真正不同的历史', `${T.effN ?? d.raw.effN} 段（一开始匹配到 ${d.raw.n} 段，去掉时间重叠的）`)}
+        ${row('这些片段后来差多少', T.disp_iqr != null ? `中间一半的差距 ${v2f(T.disp_iqr)} 个百分点（从 ${v2f(T.disp_min)}% 到 ${v2f(T.disp_max)}%）` : '—')}
+        ${row('现在算波动大还是小', (T.vol_z != null ? `${v2f(T.vol_z,2)}（0＝和平时差不多，越大＝越剧烈）` : '—')
+            + (T.mae_same_vol != null ? `　同样波动时的历史误差 ${v2f(T.mae_same_vol)} 个百分点（${T.n_same_vol} 条）` : ''))}
+        ${row('这只股票自己的历史', `用了 ${B.n_windows||0} 段（${span}）；平时波动 ${v2p(B.vol_p50)}%，现在 ${v2p(B.vol)}%`)}
+        ${row('未来走势模型（紫线）', tpRow)}
+        ${row('大盘整体会涨会跌？', MKT)}
+        ${row('涨跌概率修正过吗', tpCal)}
+        ${row('图上的浅色区间', tpBand)}
+        ${row('这个页面不提供', '不给“能涨到多少”的价位；不给“上涨概率”；相似案例不参与风险计算')}
       </table>
     </div>
     <div>
       <table class="v2tab">
-        <tr><th style="width:110px">预测依据</th><th>取值</th><th>说明</th><th style="width:46px">评级</th></tr>
+        <tr><th style="width:110px">参考了什么</th><th>具体数值</th><th>怎么理解</th><th style="width:52px">可信度</th></tr>
         ${d.basis.map(b=>`<tr><td>${b.name}</td><td>${b.value}</td>
           <td class="v2note">${b.note}</td><td>${b.grade}</td></tr>`).join('')}
       </table>

@@ -196,30 +196,29 @@ def build_report(p2, code, as_of=None, W=None, top=30, cal_override=None, tmpl_l
     st = rec.market_state or {}
     ist = rec.industry_state or {}
     basis = []
-    basis.append({"name": "历史相似形态",
-                  "value": "%d 段 / 独立情形 %d 个" % (rec.n_used, rec.eff_n),
-                  "note": "严格口径下候选片段的后续收益全部早于预测时点",
-                  "grade": "中" if rec.eff_n >= 8 else ("低" if rec.eff_n > 0 else "无")})
+    basis.append({"name": "历史上像它的片段",
+                  "value": "找到 %d 段，去掉重复后 %d 段" % (rec.n_used, rec.eff_n),
+                  "note": "只用了预测时点之前就发生完的历史，不会偷看未来",
+                  "grade": "可参考" if rec.eff_n >= 8 else ("仅供参考" if rec.eff_n > 0 else "没有")})
     mom = st.get("mom")
     basis.append({"name": "大盘环境",
-                  "value": ("20 期动量 %+.1f%%" % (mom * 100)) if mom is not None else "无数据",
-                  "note": "只作背景参考：市场段在样本外对 MAE 无改善",
-                  "grade": "参考"})
+                  "value": ("近 20 期大盘 %+.1f%%" % (mom * 100)) if mom is not None else "无数据",
+                  "note": "只当背景：把它加进模型后，误差没有变小",
+                  "grade": "仅供参考"})
     sz = ist.get("strength_z")
-    basis.append({"name": "行业相对强度",
-                  "value": ("%s 强弱分位 %+.2f" % (rec.industry or "—", sz)) if sz is not None else "—",
-                  "note": "横截面 IC≈0，未纳入预测",
-                  "grade": "参考"})
-    basis.append({"name": "多周期一致性",
-                  "value": "未纳入",
-                  "note": "V2.1 严格口径复验后归零（同向/背离两组都 46~57%），不参与",
-                  "grade": "无"})
-    basis.append({"name": "上涨频率（本档位）",
-                  "value": ("BSS %+.3f，95%% CI [%+.3f, %+.3f]" % (bss["bss"], bss["bss_lo"], bss["bss_hi"]))
-                           if bss else "无校准数据",
-                  "note": "判定标准：样本外 Brier Skill > 0 且按时点区块 bootstrap 的 95% 下界 > 0；"
-                          "未通过 → 只展示历史频率，不当概率用",
-                  "grade": "降级"})
+    basis.append({"name": "行业在涨还是在跌",
+                  "value": ("%s，比大盘 %+.2f 个标准差" % (rec.industry or "—", sz)) if sz is not None else "—",
+                  "note": "对判断“谁比谁强”帮助很小，没放进模型的结论",
+                  "grade": "仅供参考"})
+    basis.append({"name": "几个周期方向是否一致",
+                  "value": "没用上",
+                  "note": "检验后发现无效：一致的、矛盾的，两种情况下准确率都只有 46~57%",
+                  "grade": "没用上"})
+    basis.append({"name": "历史上涨比例",
+                  "value": "检验没过" if not bss or bss["bss"] <= 0 or bss["bss_lo"] <= 0 else "通过检验",
+                  "note": "判定方法：拿没参与训练的历史数据比“按历史比例猜”，"
+                          "只有稳定更好才算通过；本档位没通过，所以只当比例看，不当概率用",
+                  "grade": "不可用"})
 
     return {
         "model": MODEL_VERSION,
@@ -234,14 +233,14 @@ def build_report(p2, code, as_of=None, W=None, top=30, cal_override=None, tmpl_l
         # 相似案例的风险数字：只作对照，不参与预测（V2.4 验收：没有增量信息）
         "analog_risk": {
             "vol": vq.get("p50"), "mdd1": m1.get("p50"), "mdd2": m50,
-            "note": "仅对照：MAE 不优于上面的基础估计",
+            "note": "只作对照：检验显示不如上面的算法",
         },
         # C：历史上涨频率（不是概率预测）
         "freq": {
             "up": br_all.get("up_freq"),
             "n": br_all.get("n_ret"),
             "span": br_all.get("span"),
-            "note": "历史基础频率，未通过预测能力检验（BSS 95% CI 含 0），不代表未来上涨概率",
+            "note": "过去这些窗口里上涨的比例，不是未来上涨概率（检验没通过）",
         },
         # 收益区间（不提供点预测作为目标价）
         "range": {"point": round(cen, 1), "p10": round(p10, 1), "p90": round(p90, 1),
@@ -257,9 +256,8 @@ def build_report(p2, code, as_of=None, W=None, top=30, cal_override=None, tmpl_l
                 "mdd_p50": m50, "mdd_p10": m10, "mdd_p90": m90, "es5": rec.downside_risk},
         "cal": {"k": k, "f": round(f, 2), "lam": lam, "g": g, "applied": bool(cal)},
         "notes": [
-            "收益点预测不提供：它在这个档位收缩后与「永远猜 0」持平，当目标价用会误导。",
-            "风险估计用的是 EWMA 波动 + 个股自身历史分布；历史相似案例的风险数字只作对照"
-            "（V2.4 验收：相似案例不优于这两个基准）。",
-            "上涨频率是历史统计，不是概率预测：本档位 Brier Skill 的 95% 置信区间含 0。",
+            "不提供“目标价”：模型算出来的价位和“假设不涨不跌”差不多，当目标价用会误导。",
+            "上面的风险数字只用这只股票自己的历史算；相似案例的数字只作对照——检验显示它更差。",
+            "“历史上涨比例”只是过去发生过的比例，不是对未来的概率预测（检验没通过）。",
         ],
     }
