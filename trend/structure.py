@@ -261,6 +261,76 @@ def stage_of(d, i, cols=None):
     return lab
 
 
+MTF_BARS = {"d": [5, 20, 60, 120], "w": [4, 13, 26, 52], "m": [3, 6, 12]}
+MTF_LABEL = {"d": ["超短", "短", "中", "长"], "w": ["超短", "短", "中", "长"],
+             "m": ["超短", "短", "中", "长"]}
+
+
+def window_state(d, i, cols, w):
+    """单一回看窗口（w 根 K 线）的状态：方向、位置、结构、波动。"""
+    L = _win(d, i, max(w + KPIV * 2 + 1, w))
+    if cols is not None:
+        L = L[:, cols]
+    if L.shape[0] < 5:
+        n = L.shape[1]
+        return dict(ret=np.zeros(n), pos=np.full(n, 0.5), dd=np.zeros(n),
+                    hh=np.zeros(n), hl=np.zeros(n), atr=np.zeros(n), n=n)
+    seg = L[-min(w, L.shape[0]):]
+    close = L[-1]
+    hi = np.nanmax(seg, axis=0)
+    lo = np.nanmin(seg, axis=0)
+    rng = np.maximum(hi - lo, 1e-9)
+    atr = np.nanstd(np.diff(L, axis=0)[-min(60, L.shape[0] - 1):], axis=0)
+    piv_hi, piv_lo, k = _pivots(L)
+    n = close.shape[0]
+    hh = np.zeros(n); hl = np.zeros(n)
+    if piv_hi is not None:
+        for c in range(n):
+            li, pi = _last_two(piv_hi, c)
+            lj, pj = _last_two(piv_lo, c)
+            if li >= 0 and pi >= 0:
+                hh[c] = 1.0 if L[k + li, c] > L[k + pi, c] else 0.0
+            if lj >= 0 and pj >= 0:
+                hl[c] = 1.0 if L[k + lj, c] > L[k + pj, c] else 0.0
+    return dict(ret=close / np.maximum(seg[0], 1e-9) - 1.0,
+                pos=(close - lo) / rng, dd=close / np.maximum(hi, 1e-9) - 1.0,
+                hh=hh, hl=hl, atr=atr, n=n)
+
+
+def mtf_states(d, i, code):
+    """多周期联动：同一只股票在 短/中/长 三个回看窗口下的状态 + 一致性判断。"""
+    j = int(d.idx[code]) if hasattr(d, "idx") else int(code)
+    bars = MTF_BARS.get(d.period, [20, 60, 120])
+    labels = MTF_LABEL.get(d.period, ["短", "中", "长"])
+    out = []
+    for w, lab in zip(bars[-3:], labels[-3:]):
+        st = window_state(d, i, np.array([j]), w)
+        ret = float(st["ret"][0]); unit = float(st["atr"][0]) * np.sqrt(w)
+        pos = float(st["pos"][0]); dd = float(st["dd"][0])
+        if (ret > 0.2 * unit and pos > 0.5) or ret > 0.7 * unit:
+            trend = "上涨"
+        elif (ret < -0.2 * unit and pos < 0.5) or ret < -0.7 * unit:
+            trend = "下跌"
+        else:
+            trend = "震荡"
+        out.append(dict(label=lab, bars=int(w), trend=trend,
+                        ret_pct=round(ret * 100, 1), pos_pct=round(pos * 100, 0),
+                        dd_pct=round(dd * 100, 1),
+                        hh=bool(st["hh"][0] > 0.5), hl=bool(st["hl"][0] > 0.5)))
+    # 一致性
+    t3 = [o["trend"] for o in out]
+    if len(set(t3)) == 1:
+        verdict = ("三个周期一致向上" if t3[0] == "上涨" else
+                   ("三个周期一致向下" if t3[0] == "下跌" else "三个周期都在震荡"))
+    elif t3[0] == "上涨" and "下跌" in t3[1:]:
+        verdict = "短期在涨、中长周期还在跌（反弹，不是反转）"
+    elif t3[0] == "下跌" and "上涨" in t3[1:]:
+        verdict = "短期在跌、中长周期还在涨（回调，趋势未破）"
+    else:
+        verdict = "短中长周期不同步（" + "/".join(t3) + "）"
+    return dict(period=d.period, items=out, verdict=verdict)
+
+
 def panel_struct(d, dates_idx, cols=None):
     """给一组日期批量算结构特征，返回 dict{date_idx: (N,F)}（对齐到 cols）。"""
     out = {}

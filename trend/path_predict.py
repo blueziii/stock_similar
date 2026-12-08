@@ -560,6 +560,12 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
                      false_break=bool(fx["st_fbrk"] > 0.5))
     except Exception:
         stage = None
+    mtf = None
+    try:
+        from trend.structure import mtf_states
+        mtf = mtf_states(td.d, i, code)
+    except Exception:
+        mtf = None
     rank_pct = rank_percentile(td, i, b, nodes, code)
     sim = None
     if _sw("TREND_PATH_SIM"):
@@ -617,7 +623,9 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
         "path": path,
         "nodes": [int(k) for k in nodes],
         "validation": validation_summary(td.period, H),
-        "stage": stage,               # 趋势阶段（规则判定）+ 结构摘要
+        "stage": stage,
+        "mtf": mtf,                   # 多周期联动：短/中/长三个回看窗口的状态与一致性
+               # 趋势阶段（规则判定）+ 结构摘要
         "sim": sim,                    # 逐期模拟：medoid 代表性情景 + 6 条情景 + 纯骨架
         "rank_pct": rank_pct,                 # 模式 A：相对强弱分位（0~100，右轴）
         "cond_scenarios": cond_scen,          # 模式 B：市场强/中/弱 三种条件价格情景

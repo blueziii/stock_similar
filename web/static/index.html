@@ -179,6 +179,15 @@ body{background:#f6f7f9}
  background:#fbfcfd;color:#4b5563;white-space:nowrap}
 .stagebar .chip b{color:#111;font-weight:700}
 .stagebar .chip.warn{border-color:#f0c9c4;background:#fdf6f5;color:#b03a3a}
+.mtfbar{display:flex;gap:8px;align-items:stretch;flex-wrap:wrap;margin:-4px 0 14px}
+.mtfcard{border:1px solid var(--line);border-radius:10px;padding:7px 11px;min-width:158px;background:#fff}
+.mtfcard .h{font-size:11px;color:var(--gray)}
+.mtfcard .t{font-size:15px;font-weight:700}
+.mtfcard .n{font-size:11.5px;color:var(--gray);font-variant-numeric:tabular-nums}
+.mtfcard .bar{height:4px;border-radius:3px;background:#eef1f4;margin-top:5px;position:relative}
+.mtfcard .bar i{position:absolute;top:0;height:4px;border-radius:3px;background:#8e44ad}
+.mtfv{align-self:center;font-size:12px;color:#4b5563;background:#fbfcfd;border:1px dashed var(--line);
+ border-radius:20px;padding:5px 12px}
 .rep-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-top:16px}
 @media(max-width:1120px){.rep-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .kpi{border:1px solid var(--line);border-radius:12px;padding:13px 15px;background:#fff;
@@ -560,6 +569,7 @@ function render(d) {
       <span class="lgbtn" id="lgscenToggle">看另外 6 种 ↻</span>
     </div>
     <div id="stagebar" class="stagebar"></div>
+    <div id="mtfbar" class="mtfbar"></div>
     <div id="chart1"></div>
     <div class="legend">
       <span><i style="background:#c0392b"></i>阳线</span><span><i style="background:#1e8449"></i>阴线</span>
@@ -733,6 +743,23 @@ async function loadTrendPath() {
         ].filter(Boolean);
         sb.innerHTML = chips.map((c, i) =>
           `<span class="chip${(c === '疑似假突破') ? ' warn' : ''}">${c}</span>`).join('');
+      }
+    }
+    const mb = document.getElementById('mtfbar');
+    if (mb) {
+      const m = j.mtf;
+      if (!m || !m.items) { mb.innerHTML = ''; }
+      else {
+        const COL = { '上涨': '#c0392b', '下跌': '#1e8449', '震荡': '#6b7280' };
+        const ARR = { '上涨': '↗', '下跌': '↘', '震荡': '→' };
+        mb.innerHTML = m.items.map(it => `
+          <div class="mtfcard">
+            <div class="h">${it.label}期（${it.bars} ${REND.unit}）</div>
+            <div class="t" style="color:${COL[it.trend]}">${ARR[it.trend]} ${it.trend}</div>
+            <div class="n">${it.ret_pct > 0 ? '+' : ''}${it.ret_pct}% · 位置 ${it.pos_pct}%</div>
+            <div class="bar"><i style="left:0;width:${Math.max(2, Math.min(100, it.pos_pct))}%"></i></div>
+          </div>`).join('')
+          + `<span class="mtfv">${m.verdict}</span>`;
       }
     }
     paintSimCaption();
