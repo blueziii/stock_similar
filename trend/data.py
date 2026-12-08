@@ -56,18 +56,6 @@ FEATURE_GROUP = {
 FEATURE_ORDER = list(FEATURE_GROUP.keys())
 
 
-def _ewma_sigma(x, lam=0.94, look=250):
-    """单期 log 收益的 EWMA 波动（只到 i 为止）。x 是截止 i 的 log 价格序列。"""
-    r = np.diff(x[-look:])
-    r = r[np.isfinite(r)]
-    if len(r) < 30:
-        return np.nan
-    var = float(np.var(r[:20]))
-    for v in r[20:]:
-        var = lam * var + (1 - lam) * float(v) ** 2
-    return float(np.sqrt(var))
-
-
 class TrendData:
     """一个周期（d/w）的趋势面板数据视图。"""
 

@@ -48,7 +48,7 @@ body::after{
 }
 body>*{position:relative;z-index:1}
 :focus-visible{outline:2px solid var(--sel);outline-offset:2px}
-.num,#last,#pmeta,#pcode{font-variant-numeric:tabular-nums}
+
 
 /* ============================ 报头 ============================ */
 .masthead{border-bottom:1px solid var(--rule);background:var(--paper-2)}
@@ -154,7 +154,6 @@ body>*{position:relative;z-index:1}
 
 /* ---------- 选区图 ---------- */
 .pickerwrap{position:relative}
-.pickerwrap.busy{opacity:.55}
 .selinfo{
   font-size:calc(12.5px * var(--k));color:var(--mute);margin:0 0 10px;padding-left:11px;
   border-left:2px solid var(--rule);letter-spacing:.02em;
@@ -176,8 +175,6 @@ svg{display:block;width:100%;height:auto}
   border-radius:50%;animation:chspin .9s linear infinite;
 }
 @keyframes chspin{to{transform:rotate(360deg)}}
-@keyframes chpulse{0%,100%{opacity:1}50%{opacity:.45}}
-.chload .txt-anim{animation:chpulse 1.8s ease-in-out infinite}
 .chload .t{font-size:calc(12px * var(--k));color:var(--mute);text-align:center;line-height:1.7}
 .chload .t b{color:var(--ink-2);font-weight:600}
 
@@ -219,7 +216,6 @@ svg{display:block;width:100%;height:auto}
 .sig b{font-size:calc(12px * var(--k));color:var(--ink);letter-spacing:0}
 .sig-strong{border-color:#a8c6b6;background:#eff5f1;color:#175d3d}
 .sig-mid{border-color:#b3c7dd;background:#eef3f9;color:#2b577f}
-.sig-weak{border-color:#dbb2ac;background:#fbeeec;color:#8f2318}
 .vcap{font-size:calc(12px * var(--k));color:var(--mute);line-height:1.7;margin:0}
 .vcap b{color:var(--ink-2);font-weight:600;font-family:var(--mono)}
 .lgbtn{
@@ -351,7 +347,7 @@ svg{display:block;width:100%;height:auto}
 .v2notes li{margin-bottom:4px}
 
 /* ---------- 提示 / 空态 ---------- */
-.verdict .vline1+.tipbox,.tipbox{
+.tipbox{
   background:#fdf6e6;border-left:2px solid #dfc38a;border-radius:0;
   padding:10px 14px;font-size:calc(12.5px * var(--k));color:var(--warn);margin:0 0 12px;line-height:1.7;
 }

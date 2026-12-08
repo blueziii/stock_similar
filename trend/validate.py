@@ -25,20 +25,13 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
 from trend.data import TrendData, CLS_NAMES, FEATURE_GROUP  # noqa: E402
-from trend.model import fit_predict, HAS_LGB  # noqa: E402
+from trend.model import fit_predict  # noqa: E402
 from trend.calib import calibrate, compare_calibration, regime_edges, regime_of  # noqa: E402
 from trend import ENGINE_VERSION  # noqa: E402
 
 OUT = os.path.join(ROOT, "data", "trend")
 ABLATIONS = {"A": ("A",), "AB": ("A", "B"), "ABC": ("A", "B", "C"),
              "ABCD": ("A", "B", "C", "D")}
-CAL_GROUPS = ("ABC", "ABCD")     # 对这两组做概率校准对比
-
-
-def brier_multi(p, y):
-    one = np.zeros_like(p)
-    one[np.arange(len(y)), y] = 1.0
-    return float(np.mean(np.sum((p - one) ** 2, axis=1) / p.shape[1] * p.shape[1] / 3.0))
 
 
 def evaluate(p, y):

@@ -15,7 +15,6 @@
     python -m trend.fetch_announcements --start 2019 --end 2026
 """
 import os
-import sys
 import json
 import time
 import argparse

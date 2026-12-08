@@ -72,10 +72,6 @@ class P2Data:
         self.ind_lg = lg
         self.mkt_lg = self.d.mkt_index()          # (T,) 等权市场对数指数
 
-    def industry_of(self, j):
-        k = int(self.k_of[j])
-        return self.ind_names[k] if k >= 0 else ""
-
     # ---------- 收益分解的基础量 ----------
     def mkt_ret(self, i0, i1):
         """市场（等权）在 i0→i1 的对数收益。"""

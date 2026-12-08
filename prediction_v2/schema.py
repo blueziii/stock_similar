@@ -9,7 +9,6 @@
 """
 import os
 import json
-import time
 from dataclasses import dataclass, field, asdict
 
 
@@ -100,10 +99,3 @@ def read_jsonl(path):
 def snapshot_path(out_dir, period, horizon, model_version):
     tag = "%s_%s_%s" % (period, horizon, model_version)
     return os.path.join(out_dir, "pred_%s.jsonl" % tag)
-
-
-def new_meta(extra=None):
-    m = {"created": time.strftime("%Y-%m-%d %H:%M:%S")}
-    if extra:
-        m.update(extra)
-    return m

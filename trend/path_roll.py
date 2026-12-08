@@ -69,13 +69,6 @@ def load_snapshots(period, code):
     return rows
 
 
-def last_snapshot(period, code, before_as_of=None):
-    rows = load_snapshots(period, code)
-    if before_as_of is not None:
-        rows = [r for r in rows if str(r.get("as_of")) < str(before_as_of)]
-    return rows[-1] if rows else None
-
-
 def record(period, code, rec):
     """存快照：同一 (period, code, as_of) 只保留一条（后写的覆盖前面的）。"""
     fp = snap_path(period, code)

@@ -82,19 +82,6 @@ def load_cal(period, W):
     return cal, allc
 
 
-def _group_f(cal, z):
-    """按个股波动状态挑区间宽度系数。"""
-    f_grp = cal.get("f_by_vol") or []
-    edges = cal.get("vol_edges") or []
-    if not f_grp:
-        return cal.get("f", 1.0)
-    g = 0
-    for e in edges:
-        if z >= e:
-            g += 1
-    return f_grp[min(g, len(f_grp) - 1)]
-
-
 def _cases(p2, code, as_of, W, n=6, L=None):
     """最相似的 n 段：归一化收盘路径（比对段 + 之后 W 期）。"""
     from engine import TMPL_LEN

@@ -36,7 +36,7 @@ def _mdd(prices):
 
 def replay(td, code, back=13, H=26):
     """返回一次回放的预测路径、真实路径与误差指标。"""
-    from trend.path_sim import simulate, SIM_ROUNDS
+    from trend.path_sim import simulate
     d = td.d
     j = int(d.idx[code])
     ok = np.where(np.isfinite(d.Lg[:, j]))[0]

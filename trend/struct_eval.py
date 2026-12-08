@@ -22,11 +22,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
-from trend.data import TrendData, FEATURE_ORDER  # noqa: E402
+from trend.data import TrendData  # noqa: E402
 from trend.path_model import dense_nodes  # noqa: E402
 from trend.path_neutral import xsec_mean  # noqa: E402
 from trend.path_predict import load_or_build_panel  # noqa: E402
-from trend.structure import struct_feats, STRUCT_NAMES, stage_of  # noqa: E402
+from trend.structure import struct_feats, STRUCT_NAMES  # noqa: E402
 
 OUT = os.path.join(ROOT, "data", "trend")
 

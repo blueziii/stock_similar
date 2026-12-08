@@ -331,14 +331,6 @@ def mtf_states(d, i, code):
     return dict(period=d.period, items=out, verdict=verdict)
 
 
-def panel_struct(d, dates_idx, cols=None):
-    """给一组日期批量算结构特征，返回 dict{date_idx: (N,F)}（对齐到 cols）。"""
-    out = {}
-    for i in dates_idx:
-        out[int(i)] = struct_feats(d, int(i), cols)
-    return out
-
-
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--period", default="w")

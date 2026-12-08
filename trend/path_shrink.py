@@ -28,7 +28,6 @@ sys.path.insert(0, ROOT)
 
 from trend.data import TrendData, FEATURE_ORDER  # noqa: E402
 from trend.path_model import dense_nodes, make_regressor  # noqa: E402
-from trend.path_validate import build_targets  # noqa: E402
 
 OUT = os.path.join(ROOT, "data", "trend")
 KGRID = np.arange(0.0, 1.51, 0.05)

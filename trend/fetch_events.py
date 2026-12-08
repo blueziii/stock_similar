@@ -14,7 +14,6 @@
     python -m trend.fetch_events --start 2019-01-01
 """
 import os
-import sys
 import json
 import time
 import argparse

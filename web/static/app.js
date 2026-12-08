@@ -256,8 +256,6 @@ async function analyze() {
     if (pickBox) pickBox.classList.remove('loading');
   }
 }
-function fmtPct(v) { return (v > 0 ? '+' : '') + v.toFixed(1) + '%'; }
-
 function render(d) {
   const t = d.target, u = d.unit;
   if (!d.total) {
@@ -297,7 +295,6 @@ function render(d) {
           <span><i style="background:#c2b0d8"></i>其他可能</span>
           <span id="lgband" style="display:none"><i style="background:#e6dbf0"></i>检验过的波动范围</span>
           ${(t.later && (t.real||[]).some(b=>b))?'<span><i style="background:#4a463c"></i>真实后续</span>':''}
-          <span id="lgscen" style="display:none"></span>
         </div>
       </div>
       <aside class="rp-side">
@@ -330,7 +327,6 @@ function render(d) {
     <p class="rep-foot">只作研究参考 · 不给目标价、不给上涨概率　|　${
       PERIOD === 'd' ? '日线' : (PERIOD === 'm' ? '月线' : '周线')
     } · 比对长度 ${t.L} ${u} · 候选片段 ${d.total || 0} 段 / 去重后 ${d.effN || 0} 段 · 数据截至 ${t.end}</p>`;
-  d.showAnalog = false;                // 相似片段的结局分布带已按需求移除（只保留模型路径与已检验区间）
   d.scenIdx = SCENIDX;
   const tog = document.getElementById('lgscenToggle');
   if (tog) tog.onclick = () => selectScen(SCENIDX + 1);
@@ -385,16 +381,17 @@ function hideChartLoad() {
 // ---------- 趋势模型路径（紫色线）----------
 let REND = null;
 
-// 情景切换：0 = 最有可能的样子（medoid），1..6 = 另外 6 种
+// 情景切换：0 = 最有可能的样子（融合/medoid），1..3 = 另外 3 种可能
 let SCENIDX = 0;
 
+// 图、图例、说明文字共用这一份路径清单（以前图只画 3 条、标签却按 6 条循环）
 function scenPaths(tp) {
   if (!tp || !tp.sim) return [];
   const R = tp.roll || null;
   const base0 = (R && R.final && R.final.length) ? R.final : tp.sim.medoid;
   const nm0 = (R && R.has_prev) ? '融合路径（继承+重预测）' : '最有可能的样子';
   return [{ name: nm0, arr: base0 }]
-    .concat((tp.sim.scenarios || []).map((sc, i) => ({ name: '可能 ' + (i + 1), arr: sc })));
+    .concat((tp.sim.scenarios || []).slice(0, 3).map((sc, i) => ({ name: '可能 ' + (i + 1), arr: sc })));
 }
 
 function paintSimCaption() {
@@ -464,7 +461,6 @@ async function loadTrendPath() {
         + (Vs.ic_mean != null ? `　<span class="sig ${hcls}">排序准确度 ${Vs.ic_mean.toFixed(2)}</span>` : '');
     }
     if (j.band) { const lb = document.getElementById('lgband'); if (lb) lb.style.display = ''; }
-    if (j.scenarios && j.scenarios.length) { const ls = document.getElementById('lgscen'); if (ls) ls.style.display = ''; }
     if (LASTV2) { const dt2 = document.getElementById('v2detail'); if (dt2) dt2.innerHTML = v2detail(LASTV2); }
     const ol = document.getElementById('oneline');
     if (ol) {
@@ -524,8 +520,7 @@ function drawReplay(box, r) {
   const pred = r.pred || [], act = r.actual || [];
   if (pred.length < 2) { box.innerHTML = '<div class="idle">没有回放数据</div>'; return; }
   const W = 1240, HH = 240, pad = {l: 54, r: 16, t: 12, b: 26};
-  const xs = pred.map(q => q.step);
-  const xmax = Math.max(...xs), ys = pred.concat(act).map(q => q.price);
+  const xmax = Math.max(...pred.map(q => q.step)), ys = pred.concat(act).map(q => q.price);
   const y0 = Math.min(...ys), y1 = Math.max(...ys), pd2 = (y1 - y0) * .1 || 1;
   const X = v => scale(v, [0, xmax], [pad.l, W - pad.r]);
   const Y = v => scale(v, [y0 - pd2, y1 + pd2], [HH - pad.b, pad.t]);
@@ -750,7 +745,6 @@ function gapMarks(bars, X, Y, unit) {
       const x1 = X(prev), x2 = X(i);
       out += `<line x1="${x1.toFixed(1)}" y1="${Y(bars[prev][3]).toFixed(1)}" x2="${x2.toFixed(1)}" y2="${Y(bars[i][0]).toFixed(1)}"
         stroke="#cfc7b6" stroke-width="1" stroke-dasharray="3 3"/>`;
-      out += `<rect x="${x1.toFixed(1)}" y="${(Y(bars[prev][3])-0).toFixed(1)}" width="0" height="0"/>`;
       if (x2 - x1 > 42) {
         out += `<text x="${((x1+x2)/2).toFixed(1)}" y="${(Y((bars[prev][3]+bars[i][0])/2)-4).toFixed(1)}"
           font-size="10.5" fill="#a9a294" text-anchor="middle">停牌 ${n}${unit}</text>`;
@@ -772,7 +766,7 @@ function candles(bars, X, Y, bw) {  let s = '';
   return s;
 }
 function drawMain(el, d) {
-  const L = d.target.L, H = d.horizon, bars = d.target.ohlc || [], fc = d.forecast || {};
+  const L = d.target.L, H = d.horizon, bars = d.target.ohlc || [];
   const W = 1280, HH = 470, pad = {l: 62, r: 56, t: 16, b: 34};
   const xmin = -(L - 1), xmax = H;
   let ys = [];
@@ -787,7 +781,6 @@ function drawMain(el, d) {
     (SIM.medoid || []).forEach(q => ys.push(q.price));
     (SIM.scenarios || []).forEach(sc => sc.forEach(q => ys.push(q.price)));
   }
-  if (fc['10'] && d.showAnalog) ys.push(...fc['10'], ...fc['90']);
   (d.target.real || []).forEach(b => { if (b) ys.push(b[1], b[2]); });
   ys = ys.filter(v => isFinite(v));
   if (!ys.length) { el.innerHTML = '<div class="idle">无数据</div>'; return; }
@@ -808,26 +801,6 @@ function drawMain(el, d) {
       <text x="${W-pad.r+5}" y="${Y(v)+3.5}" font-size="10.5" fill="#b3ab9b">${pct>0?'+':''}${pct.toFixed(0)}%</text>`;
   }
   s += `<g clip-path="url(#cm)"><rect x="${X(0)}" y="${pad.t}" width="${W-pad.r-X(0)}" height="${HH-pad.t-pad.b}" fill="url(#futureHatch)"/>`;
-  if (fc['10'] && d.showAnalog) {
-    const n = fc['10'].length;
-    const band = (a,b,col,op) => {
-      let dd = `M ${X(0)} ${Y(a[0])}`;
-      for (let i=1;i<n;i++) dd += ` L ${X(i)} ${Y(a[i])}`;
-      for (let i=n-1;i>=0;i--) dd += ` L ${X(i)} ${Y(b[i])}`;
-      return `<path d="${dd} Z" fill="${col}" opacity="${op}"/>`;
-    };
-    s += band(fc['10'], fc['90'], '#b02a1f', .12);
-    s += band(fc['25'], fc['75'], '#b02a1f', .19);
-    // 相似片段的平均后续路径（仅在没接趋势模型时用）
-    const pline = (d.predpath && d.predpath.length)
-      ? d.predpath.map(v => d.target.price * Math.exp(v))
-      : (fc['mean'] || null);
-    if (pline && !tp) {
-      let dp = `M ${X(0)} ${Y(pline[0])}`;
-      for (let i = 1; i < pline.length; i++) dp += ` L ${X(i)} ${Y(pline[i])}`;
-      s += `<path d="${dp}" fill="none" stroke="#6b3fa0" stroke-width="2.6" opacity=".95"/>`;
-    }
-  }
   s += candles(bars, i => X(xmin+i), Y, Math.max(1.5, step*.66));
   if (tp && !SIM && d.trendpath.cond_scenarios) {
     const COL = { '市场偏强': '#b02a1f', '市场中性': '#8a8377', '市场偏弱': '#1c6b4a' };
@@ -869,7 +842,6 @@ function drawMain(el, d) {
     for (let i = 1; i < n - 1; i++) {
       if (dl[i-1] * dl[i] <= 0) m[i] = 0;
       else {
-        const h0 = xs[i] - xs[i-1], h1 = xs[i+1] - xs[i];
         m[i] = (dl[i-1] + dl[i]) / 2;   // 简化：加权平均后再做单调限幅
         const lim = 3 * Math.min(Math.abs(dl[i-1]), Math.abs(dl[i]));
         if (Math.abs(m[i]) > lim) m[i] = Math.sign(m[i]) * lim;
@@ -924,10 +896,7 @@ function drawMain(el, d) {
   s += gapMarks(bars, i => X(xmin + i), Y, d.unit);
   const ROLL = (d.trendpath && d.trendpath.roll) || null;
   if (SIM) {
-    const base0 = (ROLL && ROLL.final && ROLL.final.length) ? ROLL.final : SIM.medoid;
-    const nm0 = (ROLL && ROLL.has_prev) ? '融合路径（继承+重预测）' : '最有可能的样子';
-    const paths = [{ name: nm0, arr: base0 }]
-      .concat((SIM.scenarios || []).slice(0, 3).map((sc, i) => ({ name: '可能 ' + (i + 1), arr: sc })));
+    const paths = scenPaths(d.trendpath);
     // 继承（昨天滚动过来）与今天重预测：各画一条细参考线
     if (ROLL && ROLL.has_prev) {
       const rl = (arr, col, op, dash) => {

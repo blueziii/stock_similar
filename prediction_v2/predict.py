@@ -22,7 +22,6 @@
 """
 import os
 import sys
-import json
 
 import numpy as np
 
@@ -246,21 +245,3 @@ def predict(p2, code, as_of=None, W=None, top=30, wmode="heavy",
     if save_path:
         append_jsonl(save_path, rec)
     return rec
-
-
-def format_report(rec):
-    """控制台简表（也用于 README 的样例）。"""
-    lines = [
-        "%s %s  截至 %s  ·  看未来 %d %s" % (rec.symbol, rec.name, rec.as_of,
-                                            rec.horizon, rec.unit),
-        "  点预测 %+.1f%%（模型概率 %.0f%%，未通过样本外检验，仅调试用）· 80%% 区间 %.1f ~ %.1f%% · 5%% 尾部 %+.1f%%"
-        % (rec.predicted_return, rec.up_probability * 100,
-           rec.quantiles.get("p10", 0), rec.quantiles.get("p90", 0),
-           rec.downside_risk),
-        "  拆解：市场 %+.1f（β=%.2f）· 行业 %+.1f（γ=%.2f，%s）· 个股 %+.1f"
-        % (rec.pred_market, rec.beta, rec.pred_industry, rec.gamma,
-           rec.industry_source, rec.pred_stock),
-        "  样本 %d 段 / 独立情形 %d 个 · 置信度 %.2f（未校准）"
-        % (rec.n_used, rec.eff_n, rec.confidence),
-    ]
-    return "\n".join(lines)

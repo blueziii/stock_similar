@@ -138,8 +138,3 @@ def get_book(files=None):
     if _book is None:
         _book = EventBook(files)
     return _book
-
-
-def reset_book():
-    global _book
-    _book = None

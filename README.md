@@ -1207,6 +1207,79 @@ V2.13 只是"减信息"，视觉还是一套通用后台风：灰底、白卡片
 容器 2480px 的 4K 模拟；控制台无报错，`/api/analog`、`/api/v2/report`、`/api/trend/*`
 全部照常返回。
 
+## V2.15 审计与瘦身（2026-12）
+
+改完版之后做了一次全仓审计：**只删证明没人用的东西，删完逐项验证页面一模一样。**
+
+### 怎么审的
+
+四条交叉比对，都写成脚本跑，不靠眼看：
+
+| 维度 | 判据 | 结果 |
+|---|---|---|
+| CSS | 选择器里出现的 class 是否在 HTML/JS 里出现 | 86 个 class，4 个死 |
+| JS | 顶层函数/变量全仓引用数 ≤1（只有定义处） | 1 个死函数 |
+| JS 局部 | 函数内 `const/let` 在本函数内只出现 1 次 | 2 个未使用局部变量 |
+| Python | 函数/类/常量全仓（含 README、前端）引用数 ≤1 | 9 个死函数 + 1 个死常量 |
+| 接口 | Flask 路由是否被前端调用 | `/api/multi` 无人调用 |
+| 数据 | `panel_*.npz` 用当前代码算指纹，看文件是否命中 | **28 个一个都没命中** |
+
+### 前端删了什么
+
+- CSS：`.num`、`.pickerwrap.busy`、`.chload .txt-anim`、`.sig-weak`、`@keyframes chpulse`、
+  一条不成立的组合选择器（`.verdict .vline1+.tipbox`）；
+- JS：`fmtPct()`（从未调用）、`gapMarks` 里一个 `width="0" height="0"` 的空 rect、
+  `drawReplay` 的 `xs` 与样条里的 `h0`（算了不用）；
+- **一段 20 行的死分支**：`fc['10'] && d.showAnalog` 的相似片段分布带 —— `d.showAnalog`
+  在同一个函数里被写死 `false`，所以这段永远不执行（V2.5 就撤下的功能，代码一直挂着）；
+- `#lgscen` 空 span 与它的显隐逻辑（图例里一个永远空着的元素）；
+- **顺手修了一处不一致**：情景切换的说明文字按 6 条情景循环，图里只画 3 条（V2.13 把
+  6→3 时漏了），点到第 4 条之后选不中任何线。现在图、图例、说明共用 `scenPaths()` 一份清单。
+
+体积：`app.js` 51.0 → 50.3 KB，`app.css` 20.9 → 20.6 KB（体积不是重点，重点是死分支没了）。
+
+### 后端删了什么
+
+- **`/api/multi`**（同一只股票三周期对照）：V2.13 页面改版后前端不再调用，整个路由删除；
+- **多周期融合的整套代码**：`_mtf()` / `_mtf_one()` / `MTF_CAL` / `MTF_IC` / `_dkey()` /
+  `_dkeys()` / `_DK`。它的产物 `mtf`、`fusion` 两个字段前端一个都没读（多周期三卡取的是
+  `/api/trend/path` 里的 `mtf`）。顺带 `bisect`、`datetime`、`ThreadPoolExecutor` 三个 import 也走了；
+- **`/api/analog` 改成投影返回**：原来把 `engine.analog()` 的整个 dict 直接 jsonify，
+  里面 `stats`（各档位统计）、`forecast`/`fan`/`percentiles`（区间与扇形）、`matches`/`cands`
+  （命中的片段）、`cases`（相似案例）、`channels`/`weights`/`scales` 全是 V2.0~V2.5 实验的产物，
+  页面一个都不读。实测响应 **54,003 → 2,917 字节（−94.6%）**，K 线和真实后续都还在。
+  注意：`stats` 内部还要用（`mainW` 选取），只是不再往浏览器发；
+- **9 个零引用函数**：`industry_of`、`format_report`、`_group_f`、`new_meta`、`_ewma_sigma`、
+  `reset_book`、`last_snapshot`、`panel_struct`、`brier_multi`（合计 63 行）；
+- **未使用 import**：`trend/` 与 `prediction_v2/` 里 12 处；`scripts/` 里的十几处**没动**——
+  那些是一次性实验脚本，保持原样才能复现当时的结论。
+
+**故意留着的**：`trend/model.py` 的 `import lightgbm as lgb` 是"装没装 LightGBM"的探针
+（有 `HAS_LGB` 判断，删了会静默降级）；`trend/structure.py` 的 `STAGES` 虽然没人引用，
+但它是阶段标签的词表，留着当文档。
+
+### 数据瘦身：3.09 GB
+
+`data/trend/panel_*.npz` 是按"数据指纹 + 特征集 + 事件文件"命名的面板缓存，指纹一变就
+生成新文件、旧文件从不清理。这次用当前代码把 15 个档位的指纹全算了一遍，**28 个文件
+一个都对不上**（都是改指纹口径之前留下的），也就是本来就永远读不到：
+
+```
+删除前 data\trend 3.60 GB，删除后 0.51 GB（面板 28 个 / 3.09 GB 全删）
+```
+
+面板是纯派生缓存，删掉只是下次进某个档位时重建一次（约 18 秒）。`path_cache_*.pkl`（230 MB）
+和 `path_sim_*.pkl`（350 MB）**留着**——逐个验过内部指纹，都是当前有效的，重建代价是分钟级。
+`data/sina_all.pkl`（1.2 GB）是原始全量行情的落盘，删了要重抓全市场，不动。
+
+### 验证
+
+1. 全仓 `compileall` 通过（web / trend / prediction_v2 / scripts）；
+2. 另起一个临时实例（:8611）跑全部接口：stocks / overview / analog / v2/report /
+   trend/track / trend/replay / trend/path 全部 200，`/api/multi` 如期 404；
+3. 新实例上打开页面截图，与瘦身前**逐像素一致**（sha256 相同），控制台只有一条
+   `favicon.ico 404`（本来就没有图标）。
+
 ## V2.5.1 补强：Purge、时间块 Bootstrap、缺失样本与区间口径（2026-12）
 
 上一版的实验记录有四处不够严谨，这里逐个修掉。**结论方向没变，但有一处要更正**。
