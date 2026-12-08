@@ -67,9 +67,9 @@ svg{display:block;width:100%;height:auto}
 .rcard .k{font-size:12.5px;color:var(--gray);margin-top:1px}
 .rcard .s{font-size:11.5px;color:var(--gray);margin-top:3px;line-height:1.45}
 .rcard.rnote{background:#fbfcfd;font-size:12px;color:var(--gray);line-height:1.6}
-details.rep-more{margin-top:14px;border:1px solid var(--line);border-radius:10px;padding:9px 13px}
-details.rep-more summary{cursor:pointer;font-size:13.5px;font-weight:600;color:#33415c}
-details.rep-more[open] summary{margin-bottom:6px}
+.rep-detail{margin-top:16px}
+.rep-2col{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr);gap:18px;align-items:start}
+@media(max-width:1180px){.rep-2col{grid-template-columns:1fr}}
 .v2tab{width:100%;border-collapse:collapse;font-size:13px}
 .v2tab th,.v2tab td{padding:6px 8px;border-bottom:1px solid #f0f0f0;text-align:left;
  font-variant-numeric:tabular-nums}
@@ -433,8 +433,7 @@ function render(d) {
       <aside class="rep-side" id="v2side"><div class="idle">正在算风险估计…</div></aside>
     </div>
     <div id="v2cases"></div>
-    <details class="rep-more" id="v2more"><summary>预测可信度与依据</summary>
-      <div id="v2detail"><div class="idle">加载中…</div></div></details>`;
+    <div id="v2detail" class="rep-detail"><div class="idle">正在算可信度…</div></div>`;
   REND = d;
   drawMain($('#chart1'), d);
   $('#v2w').onchange = loadV2;
@@ -461,6 +460,7 @@ async function loadTrendPath() {
       badge.innerHTML = `趋势状态 <b>${j.trend_state}</b>（上涨 ${((s['上涨']||0)*100).toFixed(0)}% / `
         + `震荡 ${((s['震荡']||0)*100).toFixed(0)}% / 下跌 ${((s['下跌']||0)*100).toFixed(0)}%）`;
     }
+    if (LASTV2) { const dt2 = document.getElementById('v2detail'); if (dt2) dt2.innerHTML = v2detail(LASTV2); }
     if (cap) {
       cap.innerHTML = `左：你选的 ${REND.target.L} ${REND.unit}真实K线　右：<b>紫色实线=趋势模型预测路径</b>（${j.nodes.length} 个节点，节点间为可视化连线）　`
         + `<span style="color:#b03a3a">实验性：绝对水平不比随机游走好，只有截面排序有信息（样本外 IC≈0.12）</span>`;
@@ -475,6 +475,7 @@ async function loadTrendPath() {
 const V2W = {w: [4, 13, 26, 52], d: [5, 20, 60, 120], m: [1, 3, 6, 12]};
 const v2f = (x, n = 1) => (x == null || isNaN(x)) ? '—' : (x > 0 ? '+' : '') + Number(x).toFixed(n);
 const v2p = (x, n = 1) => (x == null || isNaN(x)) ? '—' : Number(x).toFixed(n);   // 波动/幅度等无符号量
+let LASTV2 = null;
 async function loadV2() {
   const side = $('#v2side'), cs = $('#v2cases'), dt = $('#v2detail');
   if (!side || !OV || !CUR) return;
@@ -486,6 +487,7 @@ async function loadV2() {
     const r = await fetch(`/api/v2/report?period=${PERIOD}&code=${CUR.code}&W=${W}&i0=${i0}&i1=${i1}`);
     const j = await r.json();
     if (j.error) throw new Error(j.error);
+    LASTV2 = j;
     side.innerHTML = v2side(j);
     cs.innerHTML = v2cases(j);
     dt.innerHTML = v2detail(j);
@@ -540,23 +542,39 @@ function v2cases(d) {
 }
 function v2detail(d) {
   const B = d.base || {}, T = d.trust || {}, F = d.freq || {};
+  const tp = (REND && REND.trendpath) || null;
+  const V = (tp && tp.validation) || {};
   const span = F.span ? F.span[0]+' ~ '+F.span[1] : (B.own_span ? B.own_span[0]+' ~ '+B.own_span[1] : '—');
+  const row = (k, v) => `<tr><td>${k}</td><td>${v}</td></tr>`;
+  const tpRow = V.ic_mean != null
+    ? `节点 ${V.final_node} 的截面 IC 均值 <b>${V.ic_mean.toFixed(3)}</b>（${V.n_folds} 折，t 最低 ${V.t_min}）；
+       MAE 相对随机游走 ${V.skill_min}% ~ +${V.skill_max}%；训练于 ${tp.trained_at}`
+    : (tp ? `已加载路径（${(tp.nodes||[]).length} 个节点），<span class="v2note">该档位还没有样本外验收记录</span>` : '未加载');
   return `
-  <table class="v2tab" style="margin-top:10px">
-    <tr><th style="width:190px">可信度</th><th>取值</th></tr>
-    <tr><td>独立历史案例数</td><td>${T.effN ?? d.raw.effN} 个（候选 ${d.raw.n} 段去重叠）</td></tr>
-    <tr><td>案例间分歧（收益 IQR）</td><td>${T.disp_iqr != null ? v2f(T.disp_iqr)+'pt（'+v2f(T.disp_min)+'% ~ '+v2f(T.disp_max)+'%）' : '—'}</td></tr>
-    <tr><td>当前波动位置（z）</td><td>${T.vol_z != null ? v2f(T.vol_z,2) : '—'}${
-        T.mae_same_vol != null ? '　同波动区间历史误差 '+v2f(T.mae_same_vol)+'pt（'+T.n_same_vol+' 条）' : ''}</td></tr>
-    <tr><td>风险估计样本量</td><td>${B.n_windows||0} 个不重叠窗口　统计范围 ${span}</td></tr>
-    <tr><td>行为</td><td>不提供收益点预测；不提供模型上涨概率</td></tr>
-  </table>
-  <table class="v2tab" style="margin-top:12px">
-    <tr><th style="width:140px">预测依据</th><th>取值</th><th>说明</th><th style="width:60px">评级</th></tr>
-    ${d.basis.map(b=>`<tr><td>${b.name}</td><td>${b.value}</td>
-      <td class="v2note">${b.note}</td><td>${b.grade}</td></tr>`).join('')}
-  </table>
-  <ul class="v2notes">${d.notes.map(n=>`<li>${n}</li>`).join('')}</ul>`;
+  <div class="rep-sub" style="margin-top:18px">可信度与依据
+    <span>数字都来自时间顺序样本外；口径不同不能横向比大小</span></div>
+  <div class="rep-2col">
+    <div>
+      <table class="v2tab">
+        <tr><th style="width:150px">可信度</th><th>取值</th></tr>
+        ${row('独立历史案例数', `${T.effN ?? d.raw.effN} 个（候选 ${d.raw.n} 段去重叠）`)}
+        ${row('案例间分歧（收益 IQR）', T.disp_iqr != null ? v2f(T.disp_iqr)+'pt（'+v2f(T.disp_min)+'% ~ '+v2f(T.disp_max)+'%）' : '—')}
+        ${row('当前波动位置（z）', (T.vol_z != null ? v2f(T.vol_z,2) : '—')
+            + (T.mae_same_vol != null ? '　同波动区间历史误差 '+v2f(T.mae_same_vol)+'pt（'+T.n_same_vol+' 条）' : ''))}
+        ${row('风险估计样本量', `${B.n_windows||0} 个不重叠窗口　统计范围 ${span}`)}
+        ${row('趋势路径模型（本档位）', tpRow)}
+        ${row('不做什么', '不给收益点预测；不给模型上涨概率；相似案例不参与风险估计')}
+      </table>
+    </div>
+    <div>
+      <table class="v2tab">
+        <tr><th style="width:110px">预测依据</th><th>取值</th><th>说明</th><th style="width:46px">评级</th></tr>
+        ${d.basis.map(b=>`<tr><td>${b.name}</td><td>${b.value}</td>
+          <td class="v2note">${b.note}</td><td>${b.grade}</td></tr>`).join('')}
+      </table>
+      <ul class="v2notes">${d.notes.map(n=>`<li>${n}</li>`).join('')}</ul>
+    </div>
+  </div>`;
 }
 // ---------- 绘图 ----------
 function scale(vb, dom, rng) { const [a,b]=dom,[c,e]=rng; return c + (vb-a)/(b-a)*(e-c); }

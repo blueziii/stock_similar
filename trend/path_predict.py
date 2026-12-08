@@ -31,6 +31,42 @@ from trend.events import get_book  # noqa: E402
 from trend import ENGINE_VERSION  # noqa: E402
 
 CACHE_DIR = os.path.join(ROOT, "data", "trend")
+_VAL = {}
+
+
+def validation_summary(period, H):
+    """读路径模型的样本外验收结果（path_validate 落盘的 JSON），给页面用的摘要。"""
+    key = (period, H)
+    if key in _VAL:
+        return _VAL[key]
+    import json as _json
+    fp = os.path.join(CACHE_DIR, f"path_validate_{period}_H{H}.json")
+    out = {}
+    if os.path.exists(fp):
+        try:
+            d = _json.load(open(fp, encoding="utf-8"))
+            nodes = d.get("nodes") or []
+            kmax = max(nodes) if nodes else None
+            ics, ts, sk = [], [], []
+            for f in d.get("folds", []):
+                v = (f.get("nodes") or {}).get(str(kmax)) or (f.get("nodes") or {}).get(kmax)
+                if not v:
+                    continue
+                ics.append(v.get("xic")); ts.append(v.get("t")); sk.append(v.get("skill"))
+            ics = [x for x in ics if x is not None]
+            ts = [x for x in ts if x is not None]
+            sk = [x for x in sk if x is not None]
+            if ics:
+                out = dict(final_node=int(kmax), n_folds=len(ics),
+                           ic_mean=round(float(sum(ics) / len(ics)), 3),
+                           t_min=round(float(min(ts)), 2) if ts else None,
+                           skill_min=round(float(min(sk)) * 100, 1) if sk else None,
+                           skill_max=round(float(max(sk)) * 100, 1) if sk else None,
+                           span=[d["folds"][0]["test_dates"], d["folds"][-1]["test_dates"]])
+        except Exception:
+            out = {}
+    _VAL[key] = out
+    return out
 CLS_NAMES = {0: "下跌", 1: "震荡", 2: "上涨"}
 
 
@@ -148,6 +184,7 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
         "state_proba_raw": {CLS_NAMES[k]: round(float(probs[k]), 3) for k in (0, 1, 2)},
         "path": path,
         "nodes": [int(k) for k in nodes],
+        "validation": validation_summary(td.period, H),
         "trained_at": time.strftime("%Y-%m-%d", time.localtime(b.get("trained_at", 0))),
     }
 
