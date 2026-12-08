@@ -289,13 +289,7 @@ function render(d) {
     <div class="rp-grid">
       <div class="rp-main">
         <div id="chart1"></div>
-        <div class="legend">
-          <span><i style="background:#6b3fa0"></i><b id="lgsimname">紫线</b>（点线可切换）</span>
-          <span><i style="background:#a9a294"></i>昨天的路径</span>
-          <span><i style="background:#c2b0d8"></i>其他可能</span>
-          <span id="lgband" style="display:none"><i style="background:#e6dbf0"></i>检验过的波动范围</span>
-          ${(t.later && (t.real||[]).some(b=>b))?'<span><i style="background:#4a463c"></i>真实后续</span>':''}
-        </div>
+        <div class="legend" id="legend">${legendHTML(t)}</div>
       </div>
       <aside class="rp-side">
         <div class="rep-sub">风险与状态</div>
@@ -328,13 +322,14 @@ function render(d) {
       PERIOD === 'd' ? '日线' : (PERIOD === 'm' ? '月线' : '周线')
     } · 比对长度 ${t.L} ${u} · 候选片段 ${d.total || 0} 段 / 去重后 ${d.effN || 0} 段 · 数据截至 ${t.end}</p>`;
   d.scenIdx = SCENIDX;
+  bindBandToggle();
   const tog = document.getElementById('lgscenToggle');
   if (tog) tog.onclick = () => selectScen(SCENIDX + 1);
   const rpback = document.getElementById('rpback');
   if (rpback) rpback.onchange = () => loadReplay();
   REND = d;
   drawMain($('#chart1'), d);
-  $('#v2w').onchange = () => { loadV2(); if (REND) { REND.horizon = +$('#v2w').value; delete REND.trendpath; loadTrendPath(); } };
+  $('#v2w').onchange = () => { loadV2(); if (REND) { REND.horizon = +$('#v2w').value; delete REND.trendpath; delete REND.band; loadTrendPath(); } };
   loadV2();
   loadTrendPath();
 }
@@ -381,6 +376,70 @@ function hideChartLoad() {
 // ---------- 趋势模型路径（紫色线）----------
 let REND = null;
 
+// false = 现在的模型路径（趋势模型给节点 + 残差块重抽样造波动）
+// true  = 零漂移中心 + EWMA 波动带（中心不预测涨跌，宽度来自该股自身波动）
+let BANDMODE = false;
+
+function legendHTML(t) {
+  const real = (t && t.later && (t.real || []).some(b => b))
+    ? '<span><i style="background:#4a463c"></i>真实后续</span>' : '';
+  if (BANDMODE) {
+    return `<span><i style="background:#4a463c"></i><b>零漂移中心</b>（不涨不跌）</span>
+      <span><i style="background:#c9bcd8"></i>波动范围 80%（该股 EWMA 波动放大到 k 期）</span>${real}
+      <button type="button" class="lgbtn" id="bandToggle" style="margin-left:auto">换回模型路径</button>`;
+  }
+  return `<span><i style="background:#6b3fa0"></i><b id="lgsimname">紫线</b>（点线可切换）</span>
+    <span><i style="background:#a9a294"></i>昨天的路径</span>
+    <span><i style="background:#c2b0d8"></i>其他可能</span>
+    <span id="lgband" style="display:none"><i style="background:#e6dbf0"></i>检验过的波动范围</span>${real}
+    <button type="button" class="lgbtn" id="bandToggle" style="margin-left:auto">看波动带（零漂移）</button>`;
+}
+
+async function toggleBand() {
+  const btn = document.getElementById('bandToggle');
+  const want = !BANDMODE;
+  if (want && !(REND && REND.band)) {
+    if (btn) btn.textContent = '正在算…';
+    try {
+      const i1 = OV.offset + SEL.i1;
+      const r = await fetch(`/api/trend/band?period=${PERIOD}&code=${CUR.code}` +
+                            `&horizon=${REND.horizon}&as_of_index=${i1}`);
+      const j = await r.json();
+      if (j.error) throw new Error(j.error);
+      REND.band = j;
+    } catch (e) {
+      if (btn) btn.textContent = '看波动带（零漂移）';
+      alert('波动带计算失败：' + e.message);
+      return;
+    }
+  }
+  BANDMODE = want;
+  const lg = document.getElementById('legend');
+  if (lg) lg.innerHTML = legendHTML(REND && REND.target);
+  // 带模式下「继承昨天路径」这句没意义，先存原文再摘掉；「换一条」也隐藏
+  const ol = document.getElementById('oneline');
+  if (ol) {
+    if (want) {
+      REND._oneline = REND._oneline || ol.textContent;
+      ol.textContent = REND._oneline.split(' · ')
+        .filter(s => !/继承昨天路径/.test(s)).join(' · ');
+    } else if (REND._oneline) {
+      ol.textContent = REND._oneline;
+    }
+  }
+  const sc = document.getElementById('lgscenToggle');
+  if (sc) sc.style.display = want ? 'none' : '';
+  drawMain(document.getElementById('chart1'), REND);
+  bindScenClicks();
+  bindBandToggle();
+  paintSimCaption();
+}
+
+function bindBandToggle() {
+  const btn = document.getElementById('bandToggle');
+  if (btn) btn.onclick = toggleBand;
+}
+
 // 情景切换：0 = 最有可能的样子（融合/medoid），1..3 = 另外 3 种可能
 let SCENIDX = 0;
 
@@ -396,8 +455,17 @@ function scenPaths(tp) {
 
 function paintSimCaption() {
   const cap = document.getElementById('tpcap');
+  if (!cap) return;
+  if (BANDMODE && REND && REND.band) {
+    const b = REND.band, last = b.points[b.points.length - 1];
+    cap.innerHTML = `正在看：<b>零漂移中心</b>（假设不涨不跌，${b.price}）＋<b>波动范围</b>`
+      + `（80%，σ=${b.sigma_pct}%，${b.horizon} 期后约 `
+      + `${((last.lo / b.price - 1) * 100).toFixed(0)}% ~ +${((last.hi / b.price - 1) * 100).toFixed(0)}%）`
+      + `　<span style="color:#b03a3a">这不是方向预测，只回答"能晃多宽"</span>`;
+    return;
+  }
   const tp = (REND && REND.trendpath) || null;
-  if (!cap || !tp || !tp.sim) return;
+  if (!tp || !tp.sim) return;
   const paths = scenPaths(tp);
   if (!paths.length) return;
   const i = Math.max(0, Math.min(paths.length - 1, SCENIDX));
@@ -773,6 +841,9 @@ function drawMain(el, d) {
   bars.forEach(b => { if (b) ys.push(b[1], b[2]); });
   const tp = (d.trendpath && d.trendpath.path && d.trendpath.path.length) ? d.trendpath.path : null;
   const SIM = (d.trendpath && d.trendpath.sim) ? d.trendpath.sim : null;
+  // 波动带模式：中心零漂移 + 该股 EWMA 波动放大的 80% 区间
+  const BD = (BANDMODE && d.band && d.band.points && d.band.points.length) ? d.band.points : null;
+  if (BD) BD.forEach(q => ys.push(q.lo, q.hi));
   if (tp && !SIM) {
     tp.forEach(q => ys.push(q.price));
     if (d.trendpath.band) d.trendpath.band.forEach(q => ys.push(q.lo, q.hi));
@@ -801,6 +872,28 @@ function drawMain(el, d) {
       <text x="${W-pad.r+5}" y="${Y(v)+3.5}" font-size="10.5" fill="#b3ab9b">${pct>0?'+':''}${pct.toFixed(0)}%</text>`;
   }
   s += `<g clip-path="url(#cm)"><rect x="${X(0)}" y="${pad.t}" width="${W-pad.r-X(0)}" height="${HH-pad.t-pad.b}" fill="url(#futureHatch)"/>`;
+  if (BD) {
+    // ---- 零漂移中心 + 波动带 ----
+    const p0 = d.band.price;
+    let dband = `M ${X(BD[0].step)} ${Y(BD[0].hi)}`;
+    for (let i = 1; i < BD.length; i++) dband += ` L ${X(BD[i].step)} ${Y(BD[i].hi)}`;
+    for (let i = BD.length - 1; i >= 0; i--) dband += ` L ${X(BD[i].step)} ${Y(BD[i].lo)}`;
+    s += `<path d="${dband} Z" fill="#8d6bb0" opacity=".13"/>`;
+    ['hi', 'lo'].forEach(kk => {
+      let dp = `M ${X(BD[0].step)} ${Y(BD[0][kk])}`;
+      for (let i = 1; i < BD.length; i++) dp += ` L ${X(BD[i].step)} ${Y(BD[i][kk])}`;
+      s += `<path d="${dp}" fill="none" stroke="#8d6bb0" stroke-width="1.1" stroke-dasharray="4 3" opacity=".85"/>`;
+    });
+    // 中心线：零漂移（一条横线，就是"不涨不跌"）
+    s += `<line x1="${X(0)}" y1="${Y(p0)}" x2="${X(xmax)}" y2="${Y(p0)}"
+      stroke="#4a463c" stroke-width="2"/>`;
+    const lastB = BD[BD.length - 1];
+    s += `<text x="${X(lastB.step)}" y="${Y(lastB.hi) - 7}" font-size="10.5" fill="#6b3fa0"
+      text-anchor="end">+${((lastB.hi / p0 - 1) * 100).toFixed(0)}%</text>`
+      + `<text x="${X(lastB.step)}" y="${Y(lastB.lo) + 14}" font-size="10.5" fill="#6b3fa0"
+      text-anchor="end">${((lastB.lo / p0 - 1) * 100).toFixed(0)}%</text>`;
+    s += `<circle cx="${X(0)}" cy="${Y(p0)}" r="3" fill="#4a463c"/>`;
+  }
   s += candles(bars, i => X(xmin+i), Y, Math.max(1.5, step*.66));
   if (tp && !SIM && d.trendpath.cond_scenarios) {
     const COL = { '市场偏强': '#b02a1f', '市场中性': '#8a8377', '市场偏弱': '#1c6b4a' };
@@ -895,7 +988,7 @@ function drawMain(el, d) {
   }
   s += gapMarks(bars, i => X(xmin + i), Y, d.unit);
   const ROLL = (d.trendpath && d.trendpath.roll) || null;
-  if (SIM) {
+  if (SIM && !BD) {
     const paths = scenPaths(d.trendpath);
     // 继承（昨天滚动过来）与今天重预测：各画一条细参考线
     if (ROLL && ROLL.has_prev) {

@@ -201,6 +201,125 @@ def run(period="d", H=60, stride=10, ks=None, folds=3, seed=0, save=True):
     return res
 
 
+def _zfile(period, H):
+    return os.path.join(OUT, f"path_band_{period}_H{H}.json")
+
+
+def calibrate_z(period="d", H=60, stride=None, seed=0, verbose=True):
+    """把 z_k 标定出来并存盘：z_k = 训练集上 R_{t,k} / (σ_EWMA·√k) 的 10%/90% 分位。
+
+    这一步不需要模型：只有 λ 和两个分位点。窗口用"所有标签已成熟的时点"，
+    不做样本内外切分——切分已在 path_band 的折里验过。
+    """
+    from trend.data import TrendData
+    from trend.path_quantile import build_targets
+    td = TrendData(period)
+    stride = stride or {"d": 10, "w": 3, "m": 1}.get(period, 3)
+    P = build_targets(td, H=H, stride=stride, ks=list(range(1, H + 1)))
+    d = td.d
+    VOL = ewma_vol(d)
+    i, j = P["didx"], P["jidx"]
+    # 只用标签成熟的时点（t+H 有真实数据）
+    mature = i + H < d.T
+    sig = VOL[i[mature], j[mature]]
+    ok = np.isfinite(sig) & (sig > 0)
+    sig, ii, jj = sig[ok], i[mature][ok], j[mature][ok]
+    base = d.Lg[ii, jj]
+    z = []
+    for k in range(1, H + 1):
+        r = d.Lg[ii + k, jj].astype(np.float64) - base.astype(np.float64)
+        u = r / (sig * np.sqrt(k))
+        u = u[np.isfinite(u)]
+        lo, hi = np.percentile(u, [ALPHA * 100 / 2, 100 - ALPHA * 100 / 2])
+        z.append(dict(k=k, z_lo=float(lo), z_hi=float(hi), n=int(u.size)))
+    # 逐 k 的 z 是抽样估出来的，会有 ±0.05 级别的抖动，画成边界会出小台阶。
+    # 对 z 序列做窗口 5 的滑动平均（只平滑参数，不动任何一期数据），原始值一并留着。
+    zl = np.array([q["z_lo"] for q in z], dtype=float)
+    zh = np.array([q["z_hi"] for q in z], dtype=float)
+
+    def _smooth(a, w=5):
+        if len(a) <= w:
+            return a.copy()
+        pad = np.r_[np.full(w // 2, a[0]), a, np.full(w // 2, a[-1])]
+        return np.convolve(pad, np.ones(w) / w, mode="valid")
+
+    zl_s, zh_s = _smooth(zl), _smooth(zh)
+    for q, a, b in zip(z, zl_s, zh_s):
+        q["z_lo_raw"], q["z_hi_raw"] = q["z_lo"], q["z_hi"]
+        q["z_lo"], q["z_hi"] = float(a), float(b)
+    out = dict(period=period, H=H, stride=stride, alpha=ALPHA, lam=LAM, z_smooth=5,
+               fitted_rows=int(sig.size), fitted_from=str(d.dates[i.min()]), fitted_to=str(d.dates[i.max()]),
+               z=z)
+    fp = _zfile(period, H)
+    old = {}
+    if os.path.exists(fp):
+        try:
+            old = json.load(open(fp, encoding="utf-8"))
+        except Exception:
+            old = {}
+    old["production_z"] = out
+    with open(fp, "w", encoding="utf-8") as fh:
+        json.dump(old, fh, ensure_ascii=False, indent=1, default=float)
+    if verbose:
+        ks = [1, max(1, H // 4), max(1, H // 2), H]
+        print(f"[band] 标定 {period} H={H}：{sig.size:,} 行；z（10%/90% 分位）")
+        for r in out["z"]:
+            if r["k"] in ks:
+                print(f"  k={r['k']:>3}  z_lo {r['z_lo']:+.3f}  z_hi {r['z_hi']:+.3f}"
+                      f"  → 80% 区间约 ±{abs(r['z_lo'])*100:.1f}%·σ√k")
+        print(f"  已写入 {fp}")
+    return out
+
+
+def ensure_z(period, H):
+    """取已标定的 z；没有就现标（几秒），保证接口随时可用。"""
+    fp = _zfile(period, H)
+    if os.path.exists(fp):
+        try:
+            z = (json.load(open(fp, encoding="utf-8")) or {}).get("production_z")
+            if z and len(z.get("z") or []) == H:
+                return z
+        except Exception:
+            pass
+    return calibrate_z(period, H, verbose=False)
+
+
+def ewma_band(td, code, H=60, as_of_index=None):
+    """给一只股票、一个时点，算出"零漂移中心 + EWMA 波动带"的价格路径。
+
+    中心 = 当前价（不涨不跌）；边界 = 当前价 × exp(z_k · σ · √k)，
+    σ 是该股自己的 EWMA(λ=0.94) 波动（只用 as_of 及之前的收益）。
+    """
+    d = td.d
+    j = int(d.idx[code])
+    ok = np.where(np.isfinite(d.Lg[:, j]))[0]
+    i = int(ok[-1] if as_of_index is None else min(int(as_of_index), ok[-1]))
+    p0 = float(np.exp(d.Lg[i, j]))
+    # 该股自己的 EWMA 波动（截到 i）
+    r = np.diff(d.Lg[:i + 1, j]).astype(np.float64)
+    var = np.nan
+    for v in r:
+        if not np.isfinite(v):
+            continue
+        var = v ** 2 if not np.isfinite(var) else LAM * var + (1 - LAM) * v ** 2
+    sigma = float(np.sqrt(var)) if np.isfinite(var) and var > 0 else np.nan
+    z = ensure_z(td.period, H)
+    zz = {(int(q["k"])): (float(q["z_lo"]), float(q["z_hi"])) for q in z["z"]}
+    pts = []
+    for k in range(1, H + 1):
+        lo_z, hi_z = zz.get(k, (-1.2816, 1.2816))
+        s = sigma * np.sqrt(k)
+        pts.append(dict(step=k,
+                        lo=round(float(p0 * np.exp(lo_z * s)), 2),
+                        mid=round(p0, 2),
+                        hi=round(float(p0 * np.exp(hi_z * s)), 2)))
+    return dict(symbol=code, name=d.names[j], as_of=str(d.dates[i]), price=round(p0, 2),
+                horizon=int(H), sigma_pct=round(sigma * 100, 2), lam=LAM, alpha=ALPHA,
+                fitted_to=z.get("fitted_to"), n_fit=z.get("fitted_rows"),
+                points=pts,
+                note="中心是零漂移（不预测涨跌）；上下界是该股自身 EWMA 波动放大到 k 期的 80% 分位")
+
+
 if __name__ == "__main__":
     import argparse
     ap = argparse.ArgumentParser()
@@ -209,6 +328,10 @@ if __name__ == "__main__":
     ap.add_argument("--stride", type=int, default=10)
     ap.add_argument("--ks", default="")
     ap.add_argument("--folds", type=int, default=3)
+    ap.add_argument("--calibrate", action="store_true", help="只标定 z 并存盘，不跑折")
     a = ap.parse_args()
     ptr = lambda s: [int(x) for x in s.split(",") if x.strip()] or None
-    run(a.period, a.H, a.stride, ptr(a.ks), a.folds)
+    if a.calibrate:
+        calibrate_z(a.period, a.H, a.stride)
+    else:
+        run(a.period, a.H, a.stride, ptr(a.ks), a.folds)

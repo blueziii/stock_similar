@@ -292,6 +292,32 @@ def trend_path():
         return jsonify({"error": "路径预测失败：%s" % e}), 500
 
 
+@app.get("/api/trend/band")
+def trend_band():
+    """零漂移中心 + EWMA 波动带（P1-b 验证过的那套）。
+
+    中心不预测涨跌（=当前价水平），上下界 = 当前价 × exp(z_k · σ · √k)，
+    σ 是该股自己的 EWMA(λ=0.94) 波动，z_k 由训练集标准化残差分位标定。
+    验收：日线 3/3 折、周线 2/3 折的 Winkler 优于常数分位区间，覆盖 76~84%（名义 80%）。
+    """
+    period = request.args.get("period", "w")
+    code = request.args.get("code", "").strip()
+    hv = request.args.get("horizon", "").strip()
+    av = request.args.get("as_of_index", "").strip()
+    if not code:
+        return jsonify({"error": "缺少 code"}), 400
+    try:
+        from trend.path_band import ewma_band
+        td = _td(period)
+        H = int(hv) if hv else 26
+        as_of = int(av) if av else None
+        return jsonify(ewma_band(td, code, H=H, as_of_index=as_of))
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:
+        return jsonify({"error": "波动带计算失败：%s" % e}), 500
+
+
 if __name__ == "__main__":
     app.run(host="127.0.0.1", port=8600, threaded=True)
 
