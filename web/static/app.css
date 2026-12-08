@@ -77,6 +77,20 @@ body>*{position:relative;z-index:1}
 .ghost:hover{background:var(--ink);border-color:var(--ink);color:var(--paper-2)}
 .ghost:disabled{opacity:.45;cursor:default}
 .updtip{font-size:calc(11px * var(--k));color:var(--mute);max-width:calc(340px * var(--k))}
+
+/* ---------- 更新数据的进度条 ---------- */
+.prog{display:inline-flex;align-items:center;gap:calc(7px * var(--k));font-family:var(--mono);font-size:calc(11px * var(--k))}
+.prog .ptrack{
+  position:relative;display:inline-block;width:calc(96px * var(--k));height:5px;
+  background:var(--rule-2);border-radius:1px;overflow:hidden;
+}
+.prog .ptrack i{
+  position:absolute;left:0;top:0;height:100%;width:0%;background:var(--ink);
+  transition:width .45s cubic-bezier(.22,.61,.36,1);
+}
+.prog b{color:var(--ink);font-weight:600;font-variant-numeric:tabular-nums;min-width:3.2em}
+.prog .plbl{color:var(--mute);max-width:calc(320px * var(--k));white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.prog.done .ptrack i{background:var(--down)}
 .why{flex-basis:100%;font-size:calc(12px * var(--k));color:var(--mute)}
 .why summary{cursor:pointer;list-style:none;display:inline-flex;align-items:center;gap:6px;color:var(--mute)}
 .why summary::-webkit-details-marker{display:none}

@@ -10,6 +10,7 @@ import os
 import sys
 import time
 import subprocess
+import collections
 
 # Windows 控制台默认 GBK，子进程输出的中文/替换字符会让 print 崩掉，统一成 utf-8
 for _f in (sys.stdout, sys.stderr):
@@ -58,20 +59,27 @@ def main():
             continue
         print(f"[{i}/{len(steps)}] {name} …", flush=True)
         t0 = time.time()
+        # 子脚本的输出**逐行转发**（原来 capture_output 只在结束时打印最后 3 行，
+        # 抓行情那步要几十分钟，上层拿不到任何进度）。fetch_sina_all 每 200 只打印一次，
+        # 不会刷屏；全部转发出来的另一个好处是上层能做进度条。
+        tail = collections.deque(maxlen=6)
         try:
-            r = subprocess.run([PY, path], cwd=HERE, capture_output=True, env=ENV,
-                               text=True, encoding="utf-8", errors="replace")
+            p = subprocess.Popen([PY, path], cwd=HERE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, env=ENV, text=True,
+                                 encoding="utf-8", errors="replace", bufsize=1)
         except Exception as e:
             print(f"    启动失败：{e!r}", flush=True)
             return 1
-        clean = lambda s: (s or "").replace("\ufffd", "?")
-        tail = clean(r.stdout).strip().splitlines()[-3:]
-        for ln in tail:
+        for ln in p.stdout:
+            ln = (ln or "").replace("\ufffd", "?").rstrip()
+            if not ln:
+                continue
+            tail.append(ln)
             print("    " + ln, flush=True)
-        if r.returncode != 0:
-            err = clean(r.stderr).strip().splitlines()[-5:]
-            print(f"    失败（exit {r.returncode}）：", flush=True)
-            for ln in err:
+        rc = p.wait()
+        if rc != 0:
+            print(f"    失败（exit {rc}）：", flush=True)
+            for ln in list(tail)[-5:]:
                 print("    " + ln, flush=True)
             return 1
         print(f"    完成，{time.time()-t0:.1f}s", flush=True)

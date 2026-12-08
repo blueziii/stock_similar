@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """动态相似形态网站后端 v2（日/周/月，模板可在 K 线图上自选）。"""
-import os, sys, gc, time, subprocess, threading
+import os, sys, gc, re, time, subprocess, threading
 from functools import lru_cache
 from flask import Flask, jsonify, request, make_response, send_from_directory
 from engine import Engine, UNIT, PRESETS, DEFAULT_W, TMPL_LEN, MAIN_H
@@ -35,13 +35,38 @@ def _p2(period):
 
 # ---- 数据更新 ----
 UPD = {"running": False, "step": "", "log": [], "ok": None,
-       "started": None, "finished": None}
+       "started": None, "finished": None,
+       # 进度条相关
+       "percent": None, "step_idx": 0, "step_n": 0, "step_name": "", "detail": "",
+       "eta_sec": None,
+       # 单只核对期间不挡其他接口（还没动 cache_*.npz），进到重建才挡
+       "blocking": False, "changed": None}
 _UPD_LOCK = threading.Lock()
 
+# 各步骤的典型耗时（秒），只用来把"第几步"换算成进度百分比，不参与任何计算
+_STEP_COST = [("抓取全量行情", 1500), ("缓存", 130), ("特征", 70),
+              ("大盘", 15), ("成交量", 35), ("业绩预告", 120), ("增减持", 120)]
 
-def _run_update(fast):
-    script = os.path.join(HERE, "..", "scripts", "update_data.py")
-    cmd = [sys.executable, script] + (["--fast"] if fast else [])
+
+def _step_cost(name):
+    for k, v in _STEP_COST:
+        if k in name:
+            return v
+    return 60
+
+
+_STEP_NAME = {"fetch": "抓取全量行情", "cache": "重建 日/周/月 缓存", "feat": "重建特征通道",
+              "market": "重建大盘状态矩阵", "volume": "重建成交量矩阵", "events": "抓取业绩预告与增减持"}
+
+
+def _run_update(fast, only="", code=""):
+    """跑数据更新。三种模式：
+      code 给定 → 先只抓这一只股票，再 --fast 重建缓存；
+      only 给定 → 只跑指定步骤（fetch/cache/feat/market/volume/events）；
+      都没有   → 全量（fast=False）或只重建（fast=True）。
+    """
+    update_script = os.path.join(HERE, "..", "scripts", "update_data.py")
+    fetch_one = os.path.join(HERE, "..", "scripts", "fetch_one.py")
     ok = False
     # Windows 下 ohlc_*.npy 是以 mmap 方式打开的，被占用时无法覆盖。
     # 必须显式关掉 mmap 句柄（光 gc 不够），并清掉所有缓存引用。
@@ -58,26 +83,148 @@ def _run_update(fast):
     _TD.clear()
     _calc.cache_clear()
     gc.collect()
-    try:
+
+    # 计划（决定进度百分比的分母），与 scripts/update_data.py 的 STEPS 对应
+    if code:
+        frames = [[sys.executable, fetch_one, code, "--check"],
+                  [sys.executable, update_script, "--fast"]]
+        plan = ["抓取 %s 行情" % code, "重建 日/周/月 缓存", "重建特征通道",
+                "重建大盘状态矩阵", "重建成交量矩阵"]
+        bases = [0, 1]          # 每个子命令里 [i/N] 的序号要加上这个偏移
+    else:
+        cmd0 = [sys.executable, update_script] + (["--fast"] if fast else [])
+        if only:
+            cmd0.append("--only=" + only)
+            plan = [_STEP_NAME.get(k, k) for k in only.split(",") if k.strip()]
+        elif fast:
+            plan = ["重建 日/周/月 缓存", "重建特征通道", "重建大盘状态矩阵", "重建成交量矩阵"]
+        else:
+            plan = ["抓取全量行情", "重建 日/周/月 缓存", "重建特征通道",
+                    "重建大盘状态矩阵", "重建成交量矩阵"]
+        frames, bases = [cmd0], [0]
+
+    costs = [_step_cost(n) for n in plan]
+    total_cost = float(sum(costs)) or 1.0
+    st = dict(cur=-1, intra=0.0, real=False, t0=time.time())
+    t_start = time.time()
+
+    def _publish():
+        cur, intra = st["cur"], st["intra"]
+        done = sum(costs[:cur]) if cur > 0 else 0.0
+        if cur >= 0:
+            done += costs[cur] * max(0.0, min(1.0, intra))
+        pct = 100.0 if UPD.get("finished") else max(0.0, min(99.0, done / total_cost * 100))
+        el = time.time() - t_start
+        UPD["percent"] = round(pct, 1)
+        UPD["elapsed"] = round(el, 1)
+        UPD["eta_sec"] = (round(el / pct * (100 - pct), 1) if pct >= 3 and pct < 100 else None)
+
+    def _enter(idx):
+        idx = max(0, min(len(plan) - 1, int(idx)))
+        st.update(cur=idx, intra=0.0, real=False, t0=time.time())
+        UPD["step_idx"] = idx + 1
+        UPD["step_n"] = len(plan)
+        UPD["step_name"] = plan[idx]
+        UPD["step"] = plan[idx]
+        UPD["detail"] = ""
+        _publish()
+
+    # 没有细粒度进度的步骤（重建缓存/特征/…）由心跳按时间推进；
+    # 有真实进度的（fetch 的 n/5581）只按真实值走，不伪造。
+    _stop = threading.Event()
+
+    def _tick():
+        while not _stop.wait(1.0):
+            if not UPD["running"]:
+                break
+            if st["cur"] >= 0 and not st["real"]:
+                st["intra"] = min(0.92, (time.time() - st["t0"]) / max(1.0, costs[st["cur"]]))
+                _publish()
+
+    threading.Thread(target=_tick, daemon=True).start()
+
+    new_bars = None
+
+    def run_cmd(cmd_i, base=0):
+        nonlocal new_bars
         env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
-        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
+        p = subprocess.Popen(cmd_i, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
                              text=True, encoding="utf-8", errors="replace", bufsize=1)
         for line in p.stdout:
-            line = line.rstrip()
+            line = (line or "").rstrip()
             if not line:
                 continue
             UPD["log"].append(line)
             UPD["log"] = UPD["log"][-300:]
-            UPD["step"] = line.strip()[:120]
-        p.wait()
-        ok = (p.returncode == 0)
+            s = line.strip()
+            m = re.match(r"^\[(\d+)/(\d+)\]\s+(.*?)…?$", s)
+            if m:
+                _enter(base + int(m.group(1)) - 1)
+                continue
+            if s.startswith("完成，") or s.startswith("失败") or "全部完成" in s:
+                if s.startswith("完成，") and st["cur"] >= 0:
+                    st["intra"] = 1.0
+                    _publish()
+                continue
+            m2 = re.search(r"(\d+)\s*/\s*(\d+)\s+ok=", s)      # fetch 的真实进度
+            if m2:
+                a, b = int(m2.group(1)), int(m2.group(2))
+                if b > 0:
+                    st.update(intra=min(1.0, a / b), real=True)
+                    UPD["detail"] = s[:80]
+                    _publish()
+                continue
+            m4 = re.search(r"__new__=(\d)", s)
+            if m4:
+                new_bars = bool(int(m4.group(1)))
+                UPD["changed"] = new_bars
+                continue
+            m3 = re.search(r"(\d+(?:\.\d+)?)%", s)
+            if m3:
+                st.update(intra=min(1.0, float(m3.group(1)) / 100.0), real=True)
+                UPD["detail"] = s[:80]
+                _publish()
+                continue
+            UPD["detail"] = s[:80]
+            _publish()
+        return p.wait()
+
+    UPD["blocking"] = not code          # 全量/重建模式一开始就挡；单只核对先不挡
+    try:
+        for fi, cmd_i in enumerate(frames):
+            if fi > 0:
+                UPD["blocking"] = True      # 进到"重建缓存"才真的动数据文件
+            _enter(bases[fi])
+            rc = run_cmd(cmd_i, base=bases[fi])
+            if rc != 0:
+                UPD["log"].append("子进程退出码 %d" % rc)
+                ok = False
+                break
+            st["intra"] = 1.0
+            _publish()
+            if code and fi == 0:
+                UPD["changed"] = bool(new_bars)
+                if not new_bars:
+                    # 没有新 K 线：整个更新到此为止，不重建缓存
+                    ok = True
+                    UPD["step_name"] = "%s 已是最新" % code
+                    UPD["step"] = UPD["step_name"]
+                    break
+        else:
+            ok = True
     except Exception as e:
         UPD["log"].append("失败：%r" % (e,))
+    finally:
+        _stop.set()
     if not ok:
         UPD["step"] = "更新失败"
     UPD["running"] = False
     UPD["ok"] = ok
     UPD["finished"] = time.time()
+    UPD["percent"] = 100.0 if ok else UPD.get("percent")
+    if UPD.get("changed") is None:
+        UPD["changed"] = True
+    UPD["blocking"] = False
     if ok:
         # 强制重载，让新数据生效
         E.sets.clear()
@@ -86,7 +233,7 @@ def _run_update(fast):
 @app.before_request
 def _guard_updating():
     """更新数据期间挡住业务接口（数据文件正被重写）。"""
-    if UPD["running"] and request.path.startswith("/api/") \
+    if UPD["running"] and UPD.get("blocking") and request.path.startswith("/api/") \
             and not request.path.startswith("/api/update"):
         return jsonify({"error": "正在更新数据，请稍后再试"}), 503
 
@@ -94,13 +241,17 @@ def _guard_updating():
 @app.post("/api/update")
 def update_start():
     fast = request.args.get("fast", "1") == "1"
+    only = request.args.get("only", "").strip()
+    code = request.args.get("code", "").strip()
     with _UPD_LOCK:
         if UPD["running"]:
             return jsonify({"error": "正在更新中，请稍等"}), 409
         UPD.update(running=True, step="启动…", log=[], ok=None,
-                   started=time.time(), finished=None)
-    threading.Thread(target=_run_update, args=(fast,), daemon=True).start()
-    return jsonify({"ok": True, "fast": fast})
+                   started=time.time(), finished=None,
+                   percent=0.0, step_idx=0, step_n=0, step_name="", detail="",
+                   eta_sec=None, elapsed=0.0, blocking=False, changed=None)
+    threading.Thread(target=_run_update, args=(fast, only, code), daemon=True).start()
+    return jsonify({"ok": True, "fast": fast, "only": only, "code": code})
 
 
 @app.get("/api/trend/track")
@@ -142,6 +293,12 @@ def update_status():
     return jsonify({"running": UPD["running"], "step": UPD["step"], "ok": UPD["ok"],
                     "log": UPD["log"][-8:],
                     "started": UPD["started"], "finished": UPD["finished"],
+                    # 进度条
+                    "percent": UPD.get("percent"), "stepIdx": UPD.get("step_idx"),
+                    "stepN": UPD.get("step_n"), "stepName": UPD.get("step_name"),
+                    "detail": UPD.get("detail"), "etaSec": UPD.get("eta_sec"),
+                    "elapsed": UPD.get("elapsed"),
+                    "blocking": bool(UPD.get("blocking")), "changed": UPD.get("changed"),
                     "lastDate": d.dates[-1], "stocks": d.N})
 
 @app.route("/")

@@ -10,24 +10,49 @@ const DEFLEN = {d: 120, w: 52, m: 24};
 const PW = 1280, PH = 332, PPAD = {l: 64, r: 18, t: 16, b: 26};
 
 // ---------- 数据更新 ----------
+function fmtDur(s) {
+  if (s == null || !isFinite(s)) return '';
+  if (s < 60) return Math.round(s) + ' 秒';
+  if (s < 3600) return Math.round(s / 60) + ' 分';
+  return (s / 3600).toFixed(1) + ' 小时';
+}
+function paintProgress(j) {
+  const box = $('#prog'), fill = $('#pfill'), pct = $('#ppct'), lbl = $('#plbl');
+  if (!box) return;
+  const running = j && j.running;
+  if (!running) { box.hidden = true; box.classList.remove('done'); return; }
+  box.hidden = false;
+  const p = Math.max(0, Math.min(100, j.percent == null ? 0 : j.percent));
+  fill.style.width = p.toFixed(1) + '%';
+  pct.textContent = p.toFixed(0) + '%';
+  const idx = j.stepIdx && j.stepN ? `第 ${j.stepIdx}/${j.stepN} 步` : '';
+  const nm = (j.stepName || j.step || '').replace(/^\s*\[?\d*\/?\d*\]?\s*/, '');
+  const det = (j.detail || '').trim();
+  const md = det.match(/^(\d+)\s*\/\s*(\d+)/);          // fetch 的 "1200/5581"
+  const detShort = md ? `${md[1]}/${md[2]}` : '';
+  lbl.textContent = [idx, nm, detShort].filter(Boolean).join(' · ')
+    + (j.etaSec ? `　约剩 ${fmtDur(j.etaSec)}` : '');
+}
 async function doUpdate() {
   return startUpdate(0, '抓取最新行情 + 重建缓存');
 }
 async function doRebuild() {
   return startUpdate(1, '只重建本地缓存（不抓行情）');
 }
-async function startUpdate(fast, label) {
+async function startUpdate(fast, label, code) {
   const btn = $('#updbtn'), btn2 = $('#updbtn2'), tip = $('#updtip');
   btn.disabled = true; if (btn2) btn2.disabled = true;
   btn.textContent = '更新中…'; tip.textContent = label + '，正在启动…';
+  paintProgress({ running: true, percent: 0, stepName: '启动' });
   try {
-    const r = await fetch('/api/update?fast=' + fast, {method: 'POST'});
+    const r = await fetch('/api/update?fast=' + fast + (code ? '&code=' + encodeURIComponent(code) : ''), {method: 'POST'});
     const j = await r.json();
     if (!r.ok) throw new Error(j.error || '启动失败');
     pollUpdate();
   } catch (e) {
     btn.disabled = false; if (btn2) btn2.disabled = false;
     btn.textContent = '更新数据'; tip.textContent = e.message;
+    paintProgress(null);
   }
 }
 async function pollUpdate() {
@@ -35,21 +60,38 @@ async function pollUpdate() {
   try {
     const j = await (await fetch('/api/update/status')).json();
     if (j.running) {
-      tip.textContent = (j.step || '更新中…').replace(/^\s*\[?\d*\/?\d*\]?\s*/, '');
-      setTimeout(pollUpdate, 1500);
+      tip.textContent = '';
+      paintProgress(j);
+      setTimeout(pollUpdate, 1200);
       return;
     }
-    btn.disabled = false; if (btn2) btn2.disabled = false; btn.textContent = '更新数据';
+    paintProgress(null);
+    btn.disabled = false; if (btn2) btn2.disabled = false;
+    btn.textContent = '更新数据';
     if (j.ok) { tip.textContent = '已完成，正在重载…'; setTimeout(() => location.reload(), 900); }
     else { tip.textContent = '更新失败：' + (j.log || []).slice(-2).join(' '); }
   } catch (e) {
-    btn.disabled = false; if (btn2) btn2.disabled = false; btn.textContent = '更新数据';
+    paintProgress(null);
+    btn.disabled = false; if (btn2) btn2.disabled = false;
+    btn.textContent = '更新数据';
     tip.textContent = '状态查询失败';
   }
 }
 $('#updbtn').addEventListener('click', doUpdate);
 const _b2 = document.getElementById('updbtn2');
 if (_b2) _b2.addEventListener('click', doRebuild);
+// 打开页面时如果正在更新（比如中途刷新），直接把进度条接上
+(async () => {
+  try {
+    const j = await (await fetch('/api/update/status')).json();
+    if (j.running) {
+      const btn = $('#updbtn'), btn2 = $('#updbtn2');
+      if (btn) { btn.disabled = true; btn.textContent = '更新中…'; }
+      if (btn2) btn2.disabled = true;
+      pollUpdate();
+    }
+  } catch (e) {}
+})();
 
 // ---------- 股票列表 ----------
 async function loadStocks() {
@@ -107,7 +149,43 @@ $('#segP').addEventListener('click', async e => {
   loadOverview();
 });
 // ---------- 拉单只股票全历史 ----------
-async function loadOverview() {
+// 选股时自动核对有没有新 K 线：没有就什么都不做（服务端只读缓存比对），
+// 有才重建缓存并自动重画。
+let AUTO_BUSY = false;
+async function autoRefresh(code) {
+  if (AUTO_BUSY || !code) return;
+  AUTO_BUSY = true;
+  const tip = $('#updtip');
+  try {
+    const r = await fetch('/api/update?fast=1&code=' + encodeURIComponent(code), {method: 'POST'});
+    if (!r.ok) return;                       // 409：已有更新在跑，不插队
+    if (tip) tip.textContent = '核对最新行情…';
+    for (;;) {
+      await new Promise(res => setTimeout(res, 1200));
+      let j;
+      try { j = await (await fetch('/api/update/status')).json(); } catch (e) { break; }
+      if (j.running) {
+        // 只有真正在重建（会挡接口）时才显示进度条；纯核对只留一行小字
+        if (j.blocking) paintProgress(j);
+        if (tip) tip.textContent = j.blocking ? '' : '核对最新行情…';
+        continue;
+      }
+      paintProgress(null);
+      if (j.changed && j.ok && CUR && CUR.code === code) {
+        if (tip) tip.textContent = '已更新到最新，正在重画…';
+        setTimeout(() => { loadOverview(false); }, 500);
+      } else if (tip) {
+        tip.textContent = '';
+      }
+      break;
+    }
+  } catch (e) {
+    paintProgress(null);
+  } finally {
+    AUTO_BUSY = false;
+  }
+}
+async function loadOverview(auto = true) {
   if (!CUR) return;
   $('#result').innerHTML = '<div class="idle">加载中…</div>';
   try {
@@ -122,7 +200,7 @@ async function loadOverview() {
     const n = Math.min(j.tmplLen || DEFLEN[PERIOD], j.T);
     SEL = {i0: j.T - n, i1: j.T - 1};
     drawPicker();
-    analyze();
+    analyze().then(() => { if (auto) autoRefresh(j.code); });
   } catch (err) {
     $('#result').innerHTML = `<div class="err">${err.message}</div>`;
   }
