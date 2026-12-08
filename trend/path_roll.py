@@ -231,10 +231,18 @@ def fit_weight(period="w", H=26, codes=None, n_dates=18, n_paths=120, save=True,
         g = [(w, score(w, sub)) for w in WGRID]
         bb = min(g, key=lambda x: x[1] if np.isfinite(x[1]) else 9e9)
         by_bucket[buck] = dict(w=float(bb[0]), err=round(float(bb[1]), 5), n=len(sub))
+    w_best, err_w0 = float(best[0]), float(score(0.0, test_s))
+    guard = None
+    # 闸门：融合必须在检验段真的优于"纯重预测"，否则一律退回 w=0（不为了继承而继承）
+    if not (np.isfinite(best[2]) and best[2] < err_w0):
+        guard = ("检验段融合误差 %.5f 不优于纯重预测 %.5f → 该档位不启用继承（w=0）"
+                 % (best[2], err_w0))
+        w_best = 0.0
     res = dict(period=period, H=H, n=len(samples), n_fit=cut, n_test=len(test_s),
-               w=float(best[0]), fit_err=round(float(best[1]), 5),
+               w=w_best, guard=guard,
+               fit_err=round(float(best[1]), 5),
                test_err=round(float(best[2]), 5),
-               err_w0=round(score(0.0, test_s), 5), err_w1=round(score(1.0, test_s), 5),
+               err_w0=round(err_w0, 5), err_w1=round(score(1.0, test_s), 5),
                by_bucket=by_bucket,
                source="历史滚动回测（前 2/3 拟合、后 1/3 检验）",
                generated_at=time.strftime("%Y-%m-%d %H:%M"))
@@ -283,7 +291,8 @@ def roll_forward(td, code, H, sim_now, as_of_index=None):
     buck = deviation_bucket(dev)
     w = float(wcfg.get("w", 0.0))
     by = wcfg.get("by_bucket") or {}
-    if buck in by and old:
+    # 闸门关掉的档位（w=0）不启用分档权重，避免绕回继承
+    if w > 0 and buck in by and old:
         w = float(by[buck]["w"])
     fused, w_used = fuse(old, new, p0, w)
     return dict(as_of=as_of, p0=round(p0, 2), w=w_used, bucket=buck,
