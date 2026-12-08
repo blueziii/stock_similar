@@ -286,7 +286,29 @@ def cache_path(period, H):
     return os.path.join(CACHE_DIR, f"path_cache_{period}_{H}.pkl")
 
 
-def _panel_sig(period, H, stride, min_hist):
+def data_sig(td):
+    """行情数据指纹：末日期 + 形状 + 特征数。数据一更新就变。"""
+    d = td.d
+    try:
+        last = str(d.dates[-1])
+    except Exception:
+        last = "?"
+    return f"{last}|{int(d.T)}x{int(d.N)}|{len(FEATURE_ORDER)}"
+
+
+def events_sig():
+    """事件文件指纹（业绩预告/增减持/公告等 jsonl 的大小与时间）。"""
+    parts = []
+    for fp in sorted(glob.glob(os.path.join(ROOT, "data", "events", "*.jsonl"))):
+        try:
+            st = os.stat(fp)
+            parts.append(f"{os.path.basename(fp)}:{st.st_size}:{int(st.st_mtime)}")
+        except OSError:
+            pass
+    return ";".join(parts)
+
+
+def _panel_sig(period, H, stride, min_hist, dsig=""):
     """面板缓存的指纹：周期/目标/步长/特征集/事件文件大小与时间。"""
     import hashlib
     ev = []
@@ -296,14 +318,14 @@ def _panel_sig(period, H, stride, min_hist):
             ev.append(f"{os.path.basename(fp)}:{st.st_size}:{int(st.st_mtime)}")
         except OSError:
             pass
-    key = "|".join([period, str(H), str(stride), str(min_hist),
+    key = "|".join([period, str(H), str(stride), str(min_hist), dsig,
                     ",".join(FEATURE_ORDER), ";".join(ev)])
     return hashlib.md5(key.encode("utf-8")).hexdigest()[:12]
 
 
 def load_or_build_panel(td, H, stride, min_hist, verbose=False):
     """面板落盘缓存：特征工程要 18s 左右，重复构建没必要。"""
-    sig = _panel_sig(td.period, H, stride, min_hist)
+    sig = _panel_sig(td.period, H, stride, min_hist, data_sig(td))
     fp = os.path.join(CACHE_DIR, f"panel_{td.period}_{H}_{stride}_{sig}.npz")
     if os.path.exists(fp):
         try:
@@ -444,6 +466,7 @@ def build_cache(td, H=13, seed=0, n_jobs=6, verbose=True, stride=None, dense=Tru
                      cal_col=int(col_mom),
                      n_train=len(Xtr),
                      trained_at=time.time(),
+                     sig=data_sig(td), esig=events_sig(),
                      version=ENGINE_VERSION), cache_path(td.period, H))
     return dict(reg=reg, cls=cls, prior=prior)
 
@@ -458,12 +481,14 @@ def get_cache(td, H=13, max_age_days=7, verbose=False, dense=True, neutral=None)
             import joblib
             b = joblib.load(fp)
             fresh = time.time() - b.get("trained_at", 0) < max_age_days * 86400
+            same_data = b.get("sig") == data_sig(td)          # 行情更新过 → 过期
+            same_ev = b.get("esig") == events_sig()           # 事件文件更新过 → 过期
             same_feats = list(b.get("features") or []) == list(FEATURE_ORDER)
             same_mode = bool(b.get("dense", False)) == bool(dense)
             same_basis = bool(b.get("neutral", False)) == bool(neutral)
             ncol_ok = all(getattr(m, "n_features_in_", len(FEATURE_ORDER)) == len(FEATURE_ORDER)
                           for m in (b.get("reg") or {}).values())
-            if fresh and same_feats and ncol_ok and same_mode and same_basis:
+            if fresh and same_data and same_ev and same_feats and ncol_ok and same_mode and same_basis:
                 return b
             if verbose:
                 why = ("特征集变了" if not same_feats or not ncol_ok

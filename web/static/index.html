@@ -209,6 +209,7 @@ details.rep-fold[open]>summary{margin-bottom:8px;border-bottom:1px solid var(--l
   <div class="topmeta">
     数据截至 <span id="last">—</span>
     <button id="updbtn" class="ghost">更新数据</button>
+    <button id="updbtn2" class="ghost" title="不抓行情，只用本地已有数据重建缓存">只重建缓存</button>
     <span id="updtip" class="updtip"></span>
   </div>
   <details class="why">
@@ -266,19 +267,27 @@ const PW = 1280, PH = 400, PPAD = {l: 64, r: 18, t: 16, b: 26};
 
 // ---------- 数据更新 ----------
 async function doUpdate() {
-  const btn = $('#updbtn'), tip = $('#updtip');
-  btn.disabled = true; btn.textContent = '更新中…'; tip.textContent = '正在启动…';
+  return startUpdate(0, '抓取最新行情 + 重建缓存');
+}
+async function doRebuild() {
+  return startUpdate(1, '只重建本地缓存（不抓行情）');
+}
+async function startUpdate(fast, label) {
+  const btn = $('#updbtn'), btn2 = $('#updbtn2'), tip = $('#updtip');
+  btn.disabled = true; if (btn2) btn2.disabled = true;
+  btn.textContent = '更新中…'; tip.textContent = label + '，正在启动…';
   try {
-    const r = await fetch('/api/update?fast=1', {method: 'POST'});
+    const r = await fetch('/api/update?fast=' + fast, {method: 'POST'});
     const j = await r.json();
     if (!r.ok) throw new Error(j.error || '启动失败');
     pollUpdate();
   } catch (e) {
-    btn.disabled = false; btn.textContent = '更新数据'; tip.textContent = e.message;
+    btn.disabled = false; if (btn2) btn2.disabled = false;
+    btn.textContent = '更新数据'; tip.textContent = e.message;
   }
 }
 async function pollUpdate() {
-  const btn = $('#updbtn'), tip = $('#updtip');
+  const btn = $('#updbtn'), btn2 = $('#updbtn2'), tip = $('#updtip');
   try {
     const j = await (await fetch('/api/update/status')).json();
     if (j.running) {
@@ -286,15 +295,17 @@ async function pollUpdate() {
       setTimeout(pollUpdate, 1500);
       return;
     }
-    btn.disabled = false; btn.textContent = '更新数据';
+    btn.disabled = false; if (btn2) btn2.disabled = false; btn.textContent = '更新数据';
     if (j.ok) { tip.textContent = '已完成，正在重载…'; setTimeout(() => location.reload(), 900); }
     else { tip.textContent = '更新失败：' + (j.log || []).slice(-2).join(' '); }
   } catch (e) {
-    btn.disabled = false; btn.textContent = '更新数据';
+    btn.disabled = false; if (btn2) btn2.disabled = false; btn.textContent = '更新数据';
     tip.textContent = '状态查询失败';
   }
 }
 $('#updbtn').addEventListener('click', doUpdate);
+const _b2 = document.getElementById('updbtn2');
+if (_b2) _b2.addEventListener('click', doRebuild);
 
 // ---------- 股票列表 ----------
 async function loadStocks() {

@@ -29,12 +29,17 @@ STEPS = [
     ("feat", "重建特征通道（量比/振幅/KDJ/MACD）", "build_feat.py", False),
     ("market", "重建大盘状态矩阵", "build_market_state.py", False),
     ("volume", "重建成交量矩阵", "build_volume.py", False),
+    # 事件/公告只有加了 --with-events 才抓（要访问巨潮/东财，慢）
+    ("events", "抓取业绩预告与增减持（近 90 天）", "fetch_events_recent.py", True),
 ]
 
 
 def main():
     args = sys.argv[1:]
     fast = "--fast" in args
+    with_events = "--with-events" in args
+    if not with_events:
+        STEPS[:] = [x for x in STEPS if x[0] != "events"]
     only = None
     for a in args:
         if a.startswith("--only="):

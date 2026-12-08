@@ -56,13 +56,9 @@ def sim_path(period, H):
 
 
 def data_sig(td):
-    """数据指纹：末日期 + 形状 + 特征数。数据一更新就变，缓存随之过期。"""
-    d = td.d
-    try:
-        last = str(d.dates[-1])
-    except Exception:
-        last = "?"
-    return f"{last}|{int(d.T)}x{int(d.N)}|{len(FEATURE_ORDER)}"
+    """数据指纹：行情 + 事件文件。数据一更新就变，缓存随之过期。"""
+    from trend.path_predict import data_sig as _ds, events_sig
+    return f"{_ds(td)}|{events_sig()}"
 
 
 # ---------------- 构建：逐期趋势模型 + 逐期残差池 ----------------
