@@ -35,6 +35,12 @@ from trend.path_neutral import xsec_mean  # noqa: E402
 from trend import ENGINE_VERSION  # noqa: E402
 
 CACHE_DIR = os.path.join(ROOT, "data", "trend")
+
+# ---- 回滚开关（环境变量，默认全开；出问题逐项关掉即可）----
+#   TREND_PATH_NEUTRAL=0  → 紫线改回"绝对收益"目标（旧版行为）
+#   TREND_PATH_SCEN=0     → 不画情景轨迹
+def _sw(name, default="1"):
+    return os.environ.get(name, default) not in ("0", "false", "False", "off")
 _VAL = {}
 
 
@@ -62,6 +68,56 @@ def intervals_summary(period, H):
                   % ("/".join("%.1f%%" % c for c in covs), "/".join("%.1f%%" % c for c in ncovs)))
     return dict(enabled=bool(v.get("enabled")), method=method, status=status,
                 coverages=covs, naive_coverages=ncovs, final_node=v.get("final_node"))
+
+
+def market_status(period, H):
+    """市场项是否被允许进入紫线（path_market 的判定）。"""
+    import json as _json
+    fp = os.path.join(CACHE_DIR, f"path_market_{period}_H{H}.json")
+    if not os.path.exists(fp):
+        return dict(enabled=False, method="A_zero", note="市场项尚未验证 → 按 0 处理")
+    try:
+        v = _json.load(open(fp, encoding="utf-8")).get("verdict") or {}
+        return dict(enabled=bool(v.get("enabled")), method=v.get("method", "A_zero"),
+                    note=v.get("note", ""))
+    except Exception:
+        return dict(enabled=False, method="A_zero", note="市场项读取失败 → 按 0 处理")
+
+
+_SCEN = {}
+
+
+def scenarios(period, H, code, as_of, nodes, p0, n_show=6):
+    """从残差块重抽样里抽若干条情景，叠到中位路径上（条件情景，不是概率区间）。"""
+    import json as _json
+    import hashlib
+    key = (period, H)
+    if key not in _SCEN:
+        fp = os.path.join(CACHE_DIR, f"path_scen_{period}_H{H}.json")
+        try:
+            _SCEN[key] = _json.load(open(fp, encoding="utf-8")) if os.path.exists(fp) else None
+        except Exception:
+            _SCEN[key] = None
+    obj = _SCEN[key]
+    if not obj:
+        return None, None
+    devs = obj.get("deviations") or []
+    if not devs:
+        return None, None
+    seed = int(hashlib.md5(f"{code}|{as_of}".encode()).hexdigest()[:8], 16)
+    rng = np.random.default_rng(seed)
+    pick = rng.choice(len(devs), size=min(n_show, len(devs)), replace=False)
+    out = []
+    for pi in pick:
+        drow = devs[int(pi)]
+        path = [{"step": 0, "price": round(p0, 2)}]
+        for i, k in enumerate(nodes):
+            dv = float(drow[i]) if i < len(drow) else 0.0
+            path.append({"step": int(k), "price": round(p0 * float(np.exp(0.0 + dv)), 2)})
+        out.append(path)
+    return out, dict(n_scen=obj.get("n_scen"), block=obj.get("block"),
+                     span=obj.get("span"),
+                     note="残差连续时间块重抽样得到的情景，不是概率区间、不是模型对未来的预测")
 
 
 def _cls_summary(period, H):
@@ -232,9 +288,11 @@ def features_row(td, i, code):
 
 
 def build_cache(td, H=13, seed=0, n_jobs=6, verbose=True, stride=None, dense=True,
-                neutral=True):
+                neutral=None):
     """stride 默认按周期取：周线 3、日线 10、月线 1（日线按 3 会生成 300 万行，没必要）。"""
     """用全部"标签已成熟"的样本训练路径回归 + 状态分类，并固化分组概率标定，存盘。"""
+    if neutral is None:
+        neutral = _sw("TREND_PATH_NEUTRAL")
     d = td.d
     if stride is None:
         stride = {"d": 10, "w": 3, "m": 1}.get(td.period, 3)
@@ -301,7 +359,9 @@ def build_cache(td, H=13, seed=0, n_jobs=6, verbose=True, stride=None, dense=Tru
     return dict(reg=reg, cls=cls, prior=prior)
 
 
-def get_cache(td, H=13, max_age_days=7, verbose=False, dense=True, neutral=True):
+def get_cache(td, H=13, max_age_days=7, verbose=False, dense=True, neutral=None):
+    if neutral is None:
+        neutral = _sw("TREND_PATH_NEUTRAL")
     """取模型缓存；特征清单/列数不一致（代码改过特征集）或过期就重建。"""
     fp = cache_path(td.period, H)
     if os.path.exists(fp):
@@ -359,6 +419,9 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
                              "lo": round(p0 * float(np.exp(rs[k] - half)), 2),
                              "hi": round(p0 * float(np.exp(rs[k] + half)), 2)})
     neutral = bool(b.get("neutral", False))
+    mkt_stat = market_status(td.period, H)
+    scen_paths, scen_meta = ((None, None) if not _sw("TREND_PATH_SCEN")
+                            else scenarios(td.period, H, code, str(d.dates[i]), nodes, p0))
     probs = b["cls"].predict_proba(x.reshape(1, -1))[0]
     # 概率标定：训练时固化的 temp+prior（按市场状态分组），不再用写死的 λ
     pr = b.get("prior")
@@ -395,6 +458,9 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
         "path": path,
         "nodes": [int(k) for k in nodes],
         "validation": validation_summary(td.period, H),
+        "market": mkt_stat,
+        "scenarios": scen_paths,
+        "scenario_note": (scen_meta or {}).get("note"),
         "band": band,                      # 只有通过验收的档位才下发浅紫带
         "band_status": band_info,
         "trained_at": time.strftime("%Y-%m-%d", time.localtime(b.get("trained_at", 0))),

@@ -470,6 +470,7 @@ function render(d) {
           <span><i style="background:#8e44ad"></i>趋势模型预测路径</span>
           <span><i style="background:#c0392b"></i>相似片段结局 25~75 分位（历史参考，与紫线同期）</span>
           <span><i style="background:#f0c9c4"></i>相似片段结局 10~90 分位</span>
+          <span id="lgscen" style="display:none"><i style="background:#d9c6e8"></i>情景轨迹（残差重抽样，非概率）</span>
           <span id="lgband" style="display:none"><i style="background:#e3d3f0"></i>已通过验收的预测区间</span>
           ${(t.later && (t.real||[]).some(b=>b))?'<span><i style="background:#555"></i>该股真实后续</span>':''}
         </div>
@@ -548,6 +549,7 @@ async function loadTrendPath() {
         + (Vs.ic_mean != null ? `　<span class="sig ${hcls}">模型健康度：${Vs.ic_mean.toFixed(3)}</span>` : '');
     }
     if (j.band) { const lb = document.getElementById('lgband'); if (lb) lb.style.display = ''; }
+    if (j.scenarios && j.scenarios.length) { const ls = document.getElementById('lgscen'); if (ls) ls.style.display = ''; }
     if (LASTV2) { const dt2 = document.getElementById('v2detail'); if (dt2) dt2.innerHTML = v2detail(LASTV2); }
     if (cap) {
       const V2 = j.validation || {};
@@ -639,6 +641,11 @@ function v2detail(d) {
   const V = (tp && tp.validation) || {};
   const span = F.span ? F.span[0]+' ~ '+F.span[1] : (B.own_span ? B.own_span[0]+' ~ '+B.own_span[1] : '—');
   const row = (k, v) => `<tr><td>${k}</td><td>${v}</td></tr>`;
+  const MK = (tp && tp.market) || null;
+  const MKT = MK
+    ? (MK.enabled ? `已启用（${MK.method}）：市场项通过独立验证` :
+       `<span class="v2note">未通过独立验证 → 紫线按 0 处理（不人为加趋势）</span>`)
+    : '—';
   const CAL = (tp && tp.calibration) || null;
   const tpCal = CAL
     ? `${CAL.method}；本档位 T=${(+CAL.T).toFixed(2)}、λ=${(+CAL.lam).toFixed(2)}（λ 越大越向历史频率收缩）`
@@ -668,6 +675,7 @@ function v2detail(d) {
             + (T.mae_same_vol != null ? '　同波动区间历史误差 '+v2f(T.mae_same_vol)+'pt（'+T.n_same_vol+' 条）' : ''))}
         ${row('个股自身历史基准', `${B.n_windows||0} 个不重叠窗口（${span}）；波动中位 ${v2p(B.vol_p50)}%，EWMA 现值 ${v2p(B.vol)}%`)}
         ${row('趋势模型（本档位）', tpRow)}
+        ${row('市场项（大盘漂移）', MKT)}
         ${row('概率标定', tpCal)}
         ${row('预测区间（浅紫带）', tpBand)}
         ${row('不做什么', '不给收益点预测；不给模型上涨概率；相似案例不参与风险估计')}
@@ -768,6 +776,15 @@ function drawMain(el, d) {
     }
   }
   s += candles(bars, i => X(xmin+i), Y, Math.max(1.5, step*.66));
+  if (tp && d.trendpath.scenarios) {
+    d.trendpath.scenarios.forEach(sc => {
+      if (!sc || sc.length < 2) return;
+      const xs2 = sc.map(q => q.step), ys3 = sc.map(q => q.price);
+      let dp2 = `M ${X(xs2[0])} ${Y(ys3[0])}`;
+      for (let i = 1; i < sc.length; i++) dp2 += ` L ${X(xs2[i])} ${Y(ys3[i])}`;
+      s += `<path d="${dp2}" fill="none" stroke="#b58fd0" stroke-width="1" opacity=".55"/>`;
+    });
+  }
   if (tp && d.trendpath.band) {
     const bd = d.trendpath.band, n = bd.length;
     const X0 = i => X(i);
