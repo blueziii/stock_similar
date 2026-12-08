@@ -88,7 +88,6 @@ def market_status(period, H):
         return dict(enabled=False, method="A_zero", note="市场项读取失败 → 按 0 处理")
 
 
-_SCEN = {}
 _XSEC = {}          # (period,H,date) → 全市场各节点分数矩阵，供"相对强弱分位"用
 
 
