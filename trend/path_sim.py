@@ -200,11 +200,17 @@ def _trend_increments(td, i, code, b):
     return mu
 
 
-def simulate(td, code, as_of_index=None, H=26, n_paths=300, n_show=6, verbose=False):
+def simulate(td, code, as_of_index=None, H=26, n_paths=300, n_show=6, verbose=False,
+             lazy_build=True):
     import joblib
     fp = sim_path(td.period, H)
     if not os.path.exists(fp):
-        return None
+        if not lazy_build:
+            return None
+        try:                       # 按需构建：某个档位第一次分析时建一次（周 26 约 40s）
+            build(td.period, H, verbose=False)
+        except Exception:
+            return None
     b = joblib.load(fp)
     d = td.d
     j = int(d.idx[code])

@@ -3,7 +3,7 @@
 import os, sys, gc, time, bisect, datetime, subprocess, threading
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, jsonify, request, make_response, send_from_directory
 from engine import Engine, UNIT, PRESETS, DEFAULT_W, TMPL_LEN, MAIN_H
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -182,7 +182,17 @@ def _mtf(code, period, i1):
 
 @app.route("/")
 def index():
-    return send_from_directory(os.path.join(HERE, "static"), "index.html")
+    # 前端改动频繁：明确禁止缓存，避免浏览器拿着旧 JS 看旧图
+    r = make_response(send_from_directory(os.path.join(HERE, "static"), "index.html"))
+    r.headers["Cache-Control"] = "no-store, max-age=0"
+    return r
+
+
+@app.after_request
+def _no_cache_api(resp):
+    if request.path.startswith("/api/") or request.path == "/":
+        resp.headers["Cache-Control"] = "no-store, max-age=0"
+    return resp
 
 
 @app.route("/api/stocks")
