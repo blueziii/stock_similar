@@ -39,6 +39,16 @@ from trend.path_predict import load_or_build_panel  # noqa: E402
 
 OUT = os.path.join(ROOT, "data", "trend")
 BLOCKS = (2, 4, 8)
+SIM_ROUNDS = 80          # 逐期模型轮数（原 140，实测 80 轮 0.64s/期且 IC 不变）
+SIM_ETA = 0.15
+SIM_MAX_BIN = 64
+
+
+def sim_predict(m, X):
+    """原生 xgb.Booster 走 inplace_predict，sklearn 模型走 predict。"""
+    if hasattr(m, "inplace_predict"):
+        return np.asarray(m.inplace_predict(X), dtype=np.float32).ravel()
+    return np.asarray(m.predict(X), dtype=np.float32).ravel()
 
 
 def sim_path(period, H):
@@ -54,7 +64,10 @@ def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True,
     if stride is None:
         stride = {"d": 10, "w": 3, "m": 1}.get(period, 3)
     mh = min(80, max(40, H))
-    P = load_or_build_panel(td, H, stride, mh)
+    # 面板里的特征与 H 无关（Y 由本模块自己按 Lg 算），所以同一周期固定用一个面板号，
+    # 这样日线 5/20/60/120 共用一份面板，不必每个档位重建（日线面板建一次约 40~60s）
+    panel_H = {"d": 60, "w": 52, "m": 12}.get(period, H)
+    P = load_or_build_panel(td, panel_H, stride, mh)
     X, didx, jidx, dates = P["X"], P["didx"], P["jidx"], P["dates"]
     vol_col = FEATURE_ORDER.index("vol_state")
 
@@ -88,17 +101,47 @@ def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True,
         Y[t] = y - xsec_mean(y, didx)
 
     # 1) 逐期趋势模型
+    # 加速要点：所有期共用同一个 QuantileDMatrix（只建一次），每期只换 label 再 xgb.train；
+    # sklearn API 每次 fit 都要重建矩阵，单模型 1.34s → 共用矩阵后 0.64s（约 2 倍）
     reg = {}
-    for t in range(1, H + 1):
-        y = Y[t]
-        s = tr & np.isfinite(y)
-        if s.sum() < 5000:
-            continue
-        m = make_regressor(seed=seed, n_jobs=n_jobs)
-        m.fit(X[s], y[s])
-        reg[t] = m
-        if verbose and t % 6 == 0:
-            print(f"  逐期模型 {t}/{H}", flush=True)
+    t_fit = time.time()
+    booster_mode = False
+    dm = None
+    try:
+        import xgboost as xgb
+        from trend.backend import gpu_available
+        base_mask = tr & np.isfinite(Y[1])
+        for t in range(2, H + 1):
+            base_mask = base_mask & np.isfinite(Y[t])
+        rows = np.where(base_mask)[0]
+        if rows.size >= 5000:
+            dm = xgb.QuantileDMatrix(X[rows], label=Y[1][rows], max_bin=SIM_MAX_BIN)
+            params = dict(objective="reg:quantileerror", quantile_alpha=0.5,
+                          tree_method="hist", max_bin=SIM_MAX_BIN, eta=SIM_ETA,
+                          max_depth=5, subsample=0.9, colsample_bytree=0.8,
+                          nthread=int(n_jobs), seed=int(seed),
+                          device="cuda" if gpu_available() else "cpu")
+            for t in range(1, H + 1):
+                dm.set_label(Y[t][rows])
+                reg[t] = xgb.train(params, dm, num_boost_round=SIM_ROUNDS)
+            booster_mode = True
+            if verbose:
+                print(f"  逐期模型（共用矩阵）{H} 期，用时 {time.time()-t_fit:.0f}s", flush=True)
+    except Exception as e:
+        if verbose:
+            print(f"  共用矩阵训练不可用（{e}），回退逐期 sklearn", flush=True)
+        reg = {}
+    if not booster_mode:
+        for t in range(1, H + 1):
+            y = Y[t]
+            s = tr & np.isfinite(y)
+            if s.sum() < 5000:
+                continue
+            m = make_regressor(seed=seed, n_jobs=n_jobs)
+            m.fit(X[s], y[s])
+            reg[t] = m
+            if verbose and t % 6 == 0:
+                print(f"  逐期模型 {t}/{H}", flush=True)
 
     # 2) 样本外逐期残差池：ε_t = 实际单期超额收益 − 预测的单期增量
     pool_rows = np.where(pool)[0]
@@ -106,29 +149,38 @@ def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True,
         raise RuntimeError("残差池样本太少")
     mu = np.zeros((pool_rows.size, H), dtype=np.float32)      # 预测单期增量
     prev = np.zeros(pool_rows.size, dtype=np.float32)
+    dm_pool = None
+    if booster_mode:
+        try:
+            import xgboost as xgb
+            dm_pool = xgb.DMatrix(X[pool_rows])
+        except Exception:
+            dm_pool = None
     for t in range(1, H + 1):
         if t not in reg:
             mu[:, t - 1] = 0.0
             continue
-        cum = reg[t].predict(X[pool_rows])
+        cum = (np.asarray(reg[t].predict(dm_pool), dtype=np.float32).ravel()
+               if dm_pool is not None else sim_predict(reg[t], X[pool_rows]))
         mu[:, t - 1] = cum - prev
         prev = cum
-    act = np.full((pool_rows.size, H), np.nan, dtype=np.float32)   # 实际单期超额收益
-    prev_a = np.zeros(pool_rows.size, dtype=np.float32)
+    # 实际单期超额收益：一次性取整块 [行, 1..H] 数据再差分（原来是 H 次 python 循环）
     i_all = didx[pool_rows]
     j_all = jidx[pool_rows]
-    for t in range(1, H + 1):
-        ok = i_all + t < d.T
-        cum_a = np.full(pool_rows.size, np.nan, dtype=np.float32)
-        if ok.any():
-            cur = (d.Lg[i_all[ok] + t, j_all[ok]] - d.Lg[i_all[ok], j_all[ok]]).astype(np.float32)
-            fin = np.isfinite(cur)
-            v = cur[fin]
-            if v.size:
-                cur[fin] = v - float(np.mean(v))
-            cum_a[ok] = cur
-        act[:, t - 1] = cum_a - prev_a
-        prev_a = np.where(np.isfinite(cum_a), cum_a, prev_a)
+    tgrid = np.arange(1, H + 1)
+    fidx = i_all[:, None] + tgrid[None, :]                 # (n, H) 目标下标
+    fidx_c = np.clip(fidx, 0, d.T - 1)
+    fut = d.Lg[fidx_c, j_all[:, None]].astype(np.float32)   # (n, H) 未来对数价
+    fut[fidx >= d.T] = np.nan
+    base = d.Lg[i_all, j_all].astype(np.float32)[:, None]
+    cum_all = fut - base                                   # (n, H) 累计对数收益
+    for t in range(H):                                     # 去截面均值（同日）
+        v = cum_all[:, t]
+        fin = np.isfinite(v)
+        if fin.any():
+            v[fin] = v[fin] - float(np.mean(v[fin]))
+    prev = np.zeros_like(cum_all); prev[:, 1:] = cum_all[:, :-1]
+    act = cum_all - prev                                   # 单期超额收益
     eps = act - mu
     keep = np.isfinite(eps).all(axis=1)
     eps = eps[keep]
@@ -205,14 +257,16 @@ def _trend_increments(td, i, code, b):
         if m is None:
             mu[t - 1] = 0.0
             continue
-        cum = float(m.predict(x)[0])
+        cum = float(sim_predict(m, x)[0])
         mu[t - 1] = cum - prev
         prev = cum
     return mu
 
 
 def simulate(td, code, as_of_index=None, H=26, n_paths=300, n_show=6, verbose=False,
-             lazy_build=True):
+             lazy_build=None):
+    if lazy_build is None:          # 默认允许按需构建；TREND_SIM_LAZY=0 可全局关掉（例如打游戏时）
+        lazy_build = os.environ.get("TREND_SIM_LAZY", "1") not in ("0", "false", "False", "off")
     import joblib
     fp = sim_path(td.period, H)
     if not os.path.exists(fp):
