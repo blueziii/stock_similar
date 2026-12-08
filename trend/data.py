@@ -255,7 +255,7 @@ class TrendData:
         k_of = self.p2.k_of
         start = int(start if start is not None else min_hist)
         end = int(end if end is not None else self.T - H - 1)
-        rows, ys, dts, cds, didx = [], [], [], [], []
+        rows, ys, dts, cds, didx, jidx = [], [], [], [], [], []
         for i in range(start, end + 1, stride):
             y, R, tau, sig = self.labels(i, H, c=tau_c)
             ok = y >= 0
@@ -287,6 +287,7 @@ class TrendData:
             ys.append(y[ok])
             dts.append(np.full(n_ok, d.dates[i]))
             didx.append(np.full(n_ok, i, dtype=np.int32))
+            jidx.append(np.where(ok)[0].astype(np.int32))
             cds.append(np.array(d.codes, dtype=object)[ok])
         if not rows:
             raise RuntimeError("面板为空：历史太短或 stride 太大")
@@ -295,5 +296,6 @@ class TrendData:
         dates = np.concatenate(dts)
         codes = np.concatenate(cds)
         didx = np.concatenate(didx)
-        return dict(X=X, y=y, dates=dates, didx=didx, codes=codes, groups=FEATURE_GROUP,
+        jidx = np.concatenate(jidx)
+        return dict(X=X, y=y, dates=dates, didx=didx, jidx=jidx, codes=codes, groups=FEATURE_GROUP,
                     features=FEATURE_ORDER, H=H, period=self.period)

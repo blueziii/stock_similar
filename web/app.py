@@ -16,6 +16,17 @@ sys.path.insert(0, os.path.join(HERE, ".."))
 _P2 = {}
 
 
+_TD = {}
+
+
+def _td(period):
+    """Trend Engine 的数据视图（复用同一个 Engine，行业数据也复用）。"""
+    if period not in _TD:
+        from trend.data import TrendData
+        _TD[period] = TrendData(period, engine=E)
+    return _TD[period]
+
+
 def _p2(period):
     """按周期惰性构建 prediction_v2 的数据视图（行业指数等），复用同一个 Engine。"""
     if period not in _P2:
@@ -46,6 +57,7 @@ def _run_update(fast):
     E.cur = None
     _DK.clear()
     _P2.clear()
+    _TD.clear()
     _calc.cache_clear()
     gc.collect()
     try:
@@ -345,6 +357,25 @@ def v2_report():
         return jsonify({"error": str(e)}), 400
     except Exception as e:
         return jsonify({"error": "计算失败：%s" % e}), 500
+
+
+@app.get("/api/trend/path")
+def trend_path():
+    """Trend Path：未来多节点价格路径（紫色线的数据源）+ 三分类状态。"""
+    period = request.args.get("period", "w")
+    code = request.args.get("code", "").strip()
+    hv = request.args.get("horizon", "").strip()
+    av = request.args.get("as_of_index", "").strip()
+    try:
+        from trend.path_predict import predict as tp_predict
+        td = _td(period)
+        H = int(hv) if hv else 13
+        as_of = int(av) if av else None
+        return jsonify(tp_predict(td, code, as_of_index=as_of, H=H))
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:
+        return jsonify({"error": "路径预测失败：%s" % e}), 500
 
 
 if __name__ == "__main__":

@@ -421,13 +421,12 @@ function render(d) {
     <div class="rep-grid">
       <div class="rep-main">
         <div class="rep-sub"><span class="sig ${sigCls}">${sigTxt}</span>
-          左：你选的 ${t.L} ${u}真实K线　右：紫线=相似片段的平均后续路径，阴影=结局分布${laterNote}</div>
+          <span id="tpbadge">趋势状态 计算中…</span>
+          <span id="tpcap">左：你选的 ${t.L} ${u}真实K线　右：正在载入趋势模型路径…${laterNote}</span></div>
         <div id="chart1"></div>
         <div class="legend">
           <span><i style="background:#c0392b"></i>阳线</span><span><i style="background:#1e8449"></i>阴线</span>
-          <span><i style="background:#8e44ad"></i>相似片段的平均后续路径</span>
-          <span><i style="background:#c0392b"></i>相似片段 25~75 分位</span>
-          <span><i style="background:#f0c9c4"></i>相似片段 10~90 分位</span>
+          <span><i style="background:#8e44ad"></i>趋势模型预测路径（实验性）</span>
           ${(t.later && (t.real||[]).some(b=>b))?'<span><i style="background:#555"></i>该股真实后续</span>':''}
         </div>
       </div>
@@ -436,9 +435,40 @@ function render(d) {
     <div id="v2cases"></div>
     <details class="rep-more" id="v2more"><summary>预测可信度与依据</summary>
       <div id="v2detail"><div class="idle">加载中…</div></div></details>`;
+  REND = d;
   drawMain($('#chart1'), d);
   $('#v2w').onchange = loadV2;
   loadV2();
+  loadTrendPath();
+}
+
+// ---------- 趋势模型路径（紫色线）----------
+let REND = null;
+async function loadTrendPath() {
+  if (!REND || !OV || !CUR) return;
+  const H = REND.horizon;
+  const i1 = OV.offset + SEL.i1;
+  const cap = document.getElementById('tpcap');
+  const badge = document.getElementById('tpbadge');
+  try {
+    const r = await fetch(`/api/trend/path?period=${PERIOD}&code=${CUR.code}&horizon=${H}&as_of_index=${i1}`);
+    const j = await r.json();
+    if (j.error) throw new Error(j.error);
+    REND.trendpath = j;
+    drawMain($('#chart1'), REND);
+    if (badge) {
+      const s = j.state_proba || {};
+      badge.innerHTML = `趋势状态 <b>${j.trend_state}</b>（上涨 ${((s['上涨']||0)*100).toFixed(0)}% / `
+        + `震荡 ${((s['震荡']||0)*100).toFixed(0)}% / 下跌 ${((s['下跌']||0)*100).toFixed(0)}%）`;
+    }
+    if (cap) {
+      cap.innerHTML = `左：你选的 ${REND.target.L} ${REND.unit}真实K线　右：<b>紫色实线=趋势模型预测路径</b>（${j.nodes.length} 个节点，节点间为可视化连线）　`
+        + `<span style="color:#b03a3a">实验性：绝对水平不比随机游走好，只有截面排序有信息（样本外 IC≈0.12）</span>`;
+    }
+  } catch (e) {
+    if (cap) cap.innerHTML = `左：你选的 ${REND.target.L} ${REND.unit}真实K线　右：<b>紫色线=相似片段平均后续路径</b>`
+      + `（趋势模型路径不可用：${e.message}）`;
+  }
 }
 
 // ---------- 风险与统计（EWMA + 个股自身历史 + 相似案例展示） ----------
@@ -568,7 +598,9 @@ function drawMain(el, d) {
   const xmin = -(L - 1), xmax = H;
   let ys = [];
   bars.forEach(b => { if (b) ys.push(b[1], b[2]); });
-  if (fc['10']) ys.push(...fc['10'], ...fc['90']);
+  const tp = (d.trendpath && d.trendpath.path && d.trendpath.path.length) ? d.trendpath.path : null;
+  if (tp) tp.forEach(q => ys.push(q.price));
+  if (fc['10'] && d.showAnalog) ys.push(...fc['10'], ...fc['90']);
   (d.target.real || []).forEach(b => { if (b) ys.push(b[1], b[2]); });
   ys = ys.filter(v => isFinite(v));
   if (!ys.length) { el.innerHTML = '<div class="idle">无数据</div>'; return; }
@@ -587,7 +619,7 @@ function drawMain(el, d) {
       <text x="${W-pad.r+5}" y="${Y(v)+3.5}" font-size="10.5" fill="#b8bec5">${pct>0?'+':''}${pct.toFixed(0)}%</text>`;
   }
   s += `<g clip-path="url(#cm)"><rect x="${X(0)}" y="${pad.t}" width="${W-pad.r-X(0)}" height="${HH-pad.t-pad.b}" fill="#fcfaf9"/>`;
-  if (fc['10']) {
+  if (fc['10'] && d.showAnalog) {
     const n = fc['10'].length;
     const band = (a,b,col,op) => {
       let dd = `M ${X(0)} ${Y(a[0])}`;
@@ -597,17 +629,33 @@ function drawMain(el, d) {
     };
     s += band(fc['10'], fc['90'], '#c0392b', .12);
     s += band(fc['25'], fc['75'], '#c0392b', .19);
-    // 预测路径：大盘中位路径 + 个股超额中位路径；没有 predpath 时退回历史均值路径
+    // 相似片段的平均后续路径（仅在没接趋势模型时用）
     const pline = (d.predpath && d.predpath.length)
       ? d.predpath.map(v => d.target.price * Math.exp(v))
       : (fc['mean'] || null);
-    if (pline) {
+    if (pline && !tp) {
       let dp = `M ${X(0)} ${Y(pline[0])}`;
       for (let i = 1; i < pline.length; i++) dp += ` L ${X(i)} ${Y(pline[i])}`;
       s += `<path d="${dp}" fill="none" stroke="#8e44ad" stroke-width="2.6" opacity=".95"/>`;
     }
   }
   s += candles(bars, i => X(xmin+i), Y, Math.max(1.5, step*.66));
+  if (tp) {
+    // 节点之间线性连接：可视化连线，不是独立预测
+    const H = d.horizon, nodes = tp;
+    const px = [];
+    let kk = 0;
+    for (let i = 0; i <= H; i++) {
+      while (kk < nodes.length - 1 && nodes[kk + 1].step < i) kk++;
+      const a = nodes[kk], b = nodes[Math.min(kk + 1, nodes.length - 1)];
+      const t = (b.step === a.step) ? 0 : (i - a.step) / (b.step - a.step);
+      px.push(a.price + (b.price - a.price) * Math.max(0, Math.min(1, t)));
+    }
+    let dp = `M ${X(0)} ${Y(px[0])}`;
+    for (let i = 1; i < px.length; i++) dp += ` L ${X(i)} ${Y(px[i])}`;
+    s += `<path d="${dp}" fill="none" stroke="#8e44ad" stroke-width="2.8" opacity=".95"/>`;
+    nodes.forEach(q => { s += `<circle cx="${X(q.step)}" cy="${Y(q.price)}" r="2.6" fill="#8e44ad"/>`; });
+  }
   s += gapMarks(bars, i => X(xmin + i), Y, d.unit);
   // 真实后续
   const realBars = (d.target.real || []);
