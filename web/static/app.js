@@ -495,8 +495,6 @@ function legendHTML(t) {
   })();
   const tp0 = (REND && REND.trendpath) || null;
   const SIM0 = (tp0 && tp0.sim) ? tp0.sim : null;
-  const ROLL0 = (tp0 && tp0.roll) || null;
-  const hasRoll = !!(ROLL0 && ROLL0.has_prev && (ROLL0.inherited || []).length > 1);
 
   // 图例必须跟着**实际画法**走：以前不管有没有情景路径，都把
   // 「昨天的路径 / 今天的重预测」列出来，于是"节点插值 + 市场条件情景"那张图上，
@@ -512,13 +510,10 @@ function legendHTML(t) {
       <button type="button" class="lgbtn" id="bandToggle" style="margin-left:auto">看波动带（零漂移）</button>`;
   }
 
-  const rollLegend = hasRoll
-    ? `<span><i style="background:#7d8b98;opacity:.75"></i>昨天的路径（只作对照，实线细）</span>
-       <span><i style="background:#9b7bc4;opacity:.7"></i>今天的重预测（实线细）</span>`
-    : `<span class="lgmode">首次查看，暂时没有"昨天的路径"可对照</span>`;
+  // 「昨天的路径」已从图上移除（2026-12，用户要求）：它和主路径常常差 40% 以上，
+  // 画在一起既占空间又容易被误读成"坐标没对齐"。roll 数据仍留在接口里供评估。
   return `${modeChip}
     <span><i style="background:#6b3fa0"></i><b id="lgsimname">${baseNm}</b>（点线可切换）</span>
-    ${rollLegend}
     <span class="lgwrap"><i style="background:#cbbfe0"></i>其他可能${
       [1, 2, 3].map(i => `<button type="button" class="scenchip${SCENIDX === i ? ' on' : ''}" data-scen="${i}">可能 ${i}</button>`).join('')
     }<button type="button" class="lgbtn" id="lgscenToggle">换一条 ↻</button></span>
@@ -588,7 +583,7 @@ let SCENIDX = 0;
 function scenPaths(tp) {
   if (!tp || !tp.sim) return [];
   // 主路径**一律**是今天的重预测（sim.medoid）。
-  // 昨天的路径只作对照画一条细实线，不再参与生成——昨天错了，今天不该继续背着它。
+  // 昨天的路径已从图上移除（只留在接口里供评估），所以这里只有主路径 + 备选情景。
   return [{ name: '最有可能的样子', arr: tp.sim.medoid }]
     .concat((tp.sim.scenarios || []).slice(0, 3).map((sc, i) => ({ name: '可能 ' + (i + 1), arr: sc })));
 }
@@ -614,27 +609,9 @@ function paintSimCaption() {
   // 第一项图例永远指主路径本身（选别的情景会体现在小按钮高亮和下面那句话里）
   const nm = document.getElementById('lgsimname');
   if (nm) nm.textContent = paths[0].name;
-  const R = tp.roll || null;
-  let extra = '';
-  if (R && R.has_prev) {
-    // 昨天的路径不再参与生成，只作对照：这里说清它的角色，避免被误读成"继承权重"。
-    // 同时把"它当时预测今天多少、实际多少"写出来——否则这条线和紫线分开一大截，
-    // 看起来像坐标没对齐，其实是昨天那次预测就错了（sz300979 那次错了 25%）。
-    const inh0 = ((R.inherited_full || []).find(q => q.step === 0)) || null;
-    const pNow = tp.current_price;
-    let gapTxt = '';
-    if (inh0 && pNow) {
-      const gp = (pNow / inh0.price - 1) * 100;
-      gapTxt = `；它当时预测今天 <b>${inh0.price.toFixed(2)}</b>，实际 <b>${pNow.toFixed(2)}</b>，`
-        + `${gp >= 0 ? '偏低' : '偏高'} ${Math.abs(gp).toFixed(1)}%`;
-    }
-    extra = `　· 灰蓝细实线=昨天的路径（<b>只作对照，不参与今天的预测</b>${gapTxt}）`
-      + `，浅紫细实线=今天的重预测`;
-  } else if (R) {
-    extra = `　· 首次查看，今天这条完全是重预测结果`;
-  }
+  // 「昨天的路径」已从图上移除（2026-12），这里不再为它写说明文字。
+  // roll 数据仍在 /api/trend/path 里，供评估脚本读取。
   cap.innerHTML = `正在看：<b>${paths[i].name}</b>（终点 ${a1.toFixed(2)}，${chg > 0 ? '+' : ''}${chg.toFixed(1)}%）`
-    + extra
     + `　<span style="color:#b03a3a">是“可能的样子”，不是预测</span>`;
   // 图例里的名字与日期依赖 trendpath（模板里先渲染过一次时还没有），这里补一次
   refreshLegend();
@@ -1014,12 +991,6 @@ function drawMain(el, d) {
     (SIM.medoid || []).forEach(q => ys.push(q.price));
     (SIM.scenarios || []).forEach(sc => sc.forEach(q => ys.push(q.price)));
   }
-  // 昨天的完整路径（含已走完的部分）也要计入纵轴范围，
-  // 否则它在历史区里的价格可能超出视野、被裁掉一截，又变回"不完整"。
-  {
-    const rl0 = (d.trendpath && d.trendpath.roll) || null;
-    if (rl0 && rl0.inherited_full) rl0.inherited_full.forEach(q => ys.push(q.price));
-  }
   (d.target.real || []).forEach(b => { if (b) ys.push(b[1], b[2]); });
   ys = ys.filter(v => isFinite(v));
   if (!ys.length) { el.innerHTML = '<div class="idle">无数据</div>'; return; }
@@ -1138,51 +1109,12 @@ function drawMain(el, d) {
     });
   }
   s += gapMarks(bars, i => X(xmin + i), Y, d.unit);
-  const ROLL = (d.trendpath && d.trendpath.roll) || null;
   if (SIM && !BD) {
     const paths = scenPaths(d.trendpath);
-    // 继承（昨天的路径）与今天的重预测：各画一条参考线。
-    //
-    // 2026-12 定稿：**昨天的路径画实线**，不再用 stroke-dasharray。
-    // 原因：dasharray 用的是 viewBox 单位，会随画布整体缩放，在常见窗口尺寸下
-    // 每段实线只剩一两像素，看起来像"线断了"（前后被误判过三次：以为是数据缺失、
-    // 以为是缓存没刷新、其实是虚线本身）。实线 + 细 + 低透明度同样能表达"辅助参考"，
-    // 而且绝不会被读成断线。
-    if (ROLL && ROLL.has_prev) {
-      const rl = (arr, col, w, op, dash, tip) => {
-        if (!arr || arr.length < 2) return '';
-        let dd2 = `M ${X(arr[0].step)} ${Y(arr[0].price)}`;
-        for (let i = 1; i < arr.length; i++) dd2 += ` L ${X(arr[i].step)} ${Y(arr[i].price)}`;
-        return `<path d="${dd2}" fill="none" stroke="${col}" stroke-width="${w}" opacity="${op}"
-          stroke-linejoin="round" ${dash ? `stroke-dasharray="${dash}"` : ''}><title>${tip}</title></path>`;
-      };
-      // 两条都画实线（不传 dash）：昨天的路径是灰蓝细线，今天重预测是浅紫细线，
-      // 与主路径（粗紫 + 光晕）在粗细和颜色上已经足够区分，不需要虚线。
-      // 画的是**完整版**（inherited_full，含已经走完的部分，step 从负数起）：
-      // inherited 只有"还剩没走"的那一截（step 从 1 起），画出来从中间冒出来、到
-      // 原长-elapsed 就结束，看起来是"不完整/断了"。完整版有起点有终点。
-      const inh = (ROLL.inherited_full && ROLL.inherited_full.length > 1)
-        ? ROLL.inherited_full : ROLL.inherited;
-      const inh0 = (inh || []).find(q => q.step === 0);
-      const pNow = d.trendpath.current_price;
-      let gap = '';
-      if (inh0 && pNow) {
-        const gp = (pNow / inh0.price - 1) * 100;
-        gap = `；它当时预测今天 ${inh0.price.toFixed(2)}，实际 ${pNow.toFixed(2)}，`
-          + `${gp >= 0 ? '偏低' : '偏高'} ${Math.abs(gp).toFixed(1)}%`;
-      }
-      s += rl(inh, '#7d8b98', 1.4, .75, '',
-              `昨天的路径（${ROLL.prev_as_of || ''} 那次的完整预测，只作对照，不参与今天的预测${gap}）`);
-      s += rl(ROLL.fresh, '#9b7bc4', 1.4, .7, '',
-              '今天的重预测（主路径的另一种画法）');
-      // 在"今天"这条竖线上点一个空心圆：昨天预测今天会到这里。
-      // 有了这个点，读者能看出两条线分开是"预测错了"，而不是"坐标画错了"。
-      if (inh0) {
-        s += `<circle cx="${X(0)}" cy="${Y(inh0.price)}" r="2.8" fill="none"
-          stroke="#7d8b98" stroke-width="1.4" opacity=".9"><title>昨天预测的今天：${
-          inh0.price.toFixed(2)}${pNow ? `（实际 ${pNow.toFixed(2)}）` : ''}</title></circle>`;
-      }
-    }
+    // 「昨天的路径」已按用户要求从图上移除（2026-12）：
+    // 它和主路径（今天的重预测）经常差 40% 以上，画在一起既占视觉空间又容易被误读成
+    // "坐标没对齐"。数据仍由 /api/trend/path 的 roll 字段提供，供评估脚本使用
+    // （roll.final_role = "evaluation_only"），只是不再出图。
     const sel = Math.max(0, Math.min(paths.length - 1, d.scenIdx | 0));
     const line = (arr, col, w, op, idx) => {
       if (!arr || arr.length < 2) return '';
@@ -1231,11 +1163,8 @@ function drawMain(el, d) {
       <title>这条路径最高 ${hi.price}（${((hi.price / first.price - 1) * 100).toFixed(1)}%，第 ${hi.step} ${d.unit}）</title></circle>`;
     s += `<text x="${X(hi.step)}" y="${Y(hi.price) - 13}" font-size="10.5" fill="#4f2c74"
       text-anchor="middle" font-variant-numeric="tabular-nums">最高 ${hi.price.toFixed(2)}</text>`;
-    const RW = (d.trendpath && d.trendpath.roll) || null;
-    const rtxt = (RW && RW.has_prev)
-      ? `　昨天的路径仅作对照（那一期偏了 ${RW.dev_pct != null ? RW.dev_pct + '%' : '—'}）` : '';
     s += `<circle cx="${X(last.step)}" cy="${Y(last.price)}" r="3.2" fill="#6b3fa0" class="pulseNode">
-      <title>${paths[sel].name} 终点 ${last.price}（${((last.price / first.price - 1) * 100).toFixed(1)}%）${rtxt}${why ? '\n' + why : ''}</title></circle>`;
+      <title>${paths[sel].name} 终点 ${last.price}（${((last.price / first.price - 1) * 100).toFixed(1)}%）${why ? '\n' + why : ''}</title></circle>`;
   }
   // 真实后续
   const realBars = (d.target.real || []);
