@@ -193,6 +193,12 @@ body{background:#f6f7f9}
  font-size:11.5px;background:#faf6fd;user-select:none;transition:background .15s ease}
 .lgbtn:hover{background:#f0e6f8}
 #chart1 path[data-scen]:hover{stroke-width:2.4 !important;opacity:.95 !important}
+.replaybox .rpback{margin-left:auto;font-size:12px;color:var(--gray)}
+.rpstat{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 0}
+.rpstat .chip{font-size:11.5px;padding:3px 10px;border-radius:20px;border:1px solid var(--line);
+ background:#fbfcfd;color:#4b5563}
+.rpstat .chip.bad{border-color:#f0c9c4;background:#fdf6f5;color:#b03a3a}
+.rpstat .chip.good{border-color:#cfe6d8;background:#f4faf6;color:#1e8449}
 details.rep-fold{margin-top:18px;border:1px solid var(--line);border-radius:12px;padding:11px 15px;background:#fff}
 details.rep-fold>summary{cursor:pointer;font-size:13.5px;font-weight:600;color:#374151;list-style:none}
 details.rep-fold>summary::-webkit-details-marker{display:none}
@@ -565,6 +571,16 @@ function render(d) {
     </div>
     <div class="rep-kpis" id="v2side"><div class="idle">正在算风险估计…</div></div>
     <div id="v2cases"></div>
+    <div id="replaybox" class="replaybox">
+      <div class="rep-sub" style="margin-top:16px">历史预测回放
+        <span>把过去某一天模型会画的紫线调出来，和后来真实走势对比</span>
+        <span class="rpback">回看 <select id="rpback">
+          <option value="4">4 期前</option><option value="8">8 期前</option>
+          <option value="13" selected>13 期前</option><option value="26">26 期前</option>
+          <option value="52">52 期前</option></select></span>
+      </div>
+      <div id="rpchart"><div class="idle">正在回放…</div></div>
+    </div>
     <details class="rep-fold"><summary>这些数字靠不靠谱（点开看依据）</summary>
       <div id="v2detail"><div class="idle">正在算…</div></div>
     </details>`;
@@ -572,6 +588,8 @@ function render(d) {
   d.scenIdx = SCENIDX;
   const tog = document.getElementById('lgscenToggle');
   if (tog) tog.onclick = () => selectScen(SCENIDX + 1);
+  const rpback = document.getElementById('rpback');
+  if (rpback) rpback.onchange = () => loadReplay();
   REND = d;
   drawMain($('#chart1'), d);
   $('#v2w').onchange = () => { loadV2(); if (REND) { REND.horizon = +$('#v2w').value; delete REND.trendpath; loadTrendPath(); } };
@@ -713,10 +731,83 @@ async function loadTrendPath() {
     }
     paintSimCaption();
     bindScenClicks();
+    loadReplay();
   } catch (e) {
     hideChartLoad();
     if (cap) cap.innerHTML = `左：你选的 ${REND.target.L} ${REND.unit}真实K线　右：<b>紫色线=相似片段平均后续路径</b>`
       + `（趋势模型路径不可用：${e.message}）`;
+  }
+}
+
+// ---------- 历史预测回放 ----------
+function drawReplay(box, r) {
+  const pred = r.pred || [], act = r.actual || [];
+  if (pred.length < 2) { box.innerHTML = '<div class="idle">没有回放数据</div>'; return; }
+  const W = 1240, HH = 240, pad = {l: 54, r: 16, t: 12, b: 26};
+  const xs = pred.map(q => q.step);
+  const xmax = Math.max(...xs), ys = pred.concat(act).map(q => q.price);
+  const y0 = Math.min(...ys), y1 = Math.max(...ys), pd2 = (y1 - y0) * .1 || 1;
+  const X = v => scale(v, [0, xmax], [pad.l, W - pad.r]);
+  const Y = v => scale(v, [y0 - pd2, y1 + pd2], [HH - pad.b, pad.t]);
+  let svg = `<svg viewBox="0 0 ${W} ${HH}">`;
+  for (let t = 0; t <= 4; t++) {
+    const v = (y0 - pd2) + (y1 + pd2 - y0 + 2 * pd2) * t / 4;
+    svg += `<line x1="${pad.l}" x2="${W - pad.r}" y1="${Y(v)}" y2="${Y(v)}"
+      stroke="#eef1f4"/><text x="${pad.l - 8}" y="${Y(v) + 3.5}" font-size="10" fill="#9aa0a6"
+      text-anchor="end">${v.toFixed(1)}</text>`;
+  }
+  const amap = {}; act.forEach(q => amap[q.step] = q.price);
+  const both = pred.filter(q => amap[q.step] != null);
+  if (both.length > 1) {
+    let d = `M ${X(both[0].step)} ${Y(both[0].price)}`;
+    both.forEach(q => d += ` L ${X(q.step)} ${Y(amap[q.step])}`);
+    let back = ` L ${X(both[both.length-1].step)} ${Y(both[both.length-1].price)}`;
+    for (let i = both.length - 1; i >= 0; i--) back += ` L ${X(both[i].step)} ${Y(both[i].price)}`;
+    svg += `<path d="${d}${back}" fill="#8e44ad" opacity=".08"/>`;
+  }
+  let dp = `M ${X(pred[0].step)} ${Y(pred[0].price)}`;
+  pred.forEach(q => dp += ` L ${X(q.step)} ${Y(q.price)}`);
+  svg += `<path d="${dp}" fill="none" stroke="#8e44ad" stroke-width="2.4"/>`;
+  if (act.length > 1) {
+    let da = `M ${X(act[0].step)} ${Y(act[0].price)}`;
+    act.forEach(q => da += ` L ${X(q.step)} ${Y(q.price)}`);
+    svg += `<path d="${da}" fill="none" stroke="#374151" stroke-width="2"/>`;
+  }
+  [[pred, '#8e44ad'], [act, '#374151']].forEach(([arr, col]) => {
+    const q = arr[arr.length - 1];
+    if (q) svg += `<circle cx="${X(q.step)}" cy="${Y(q.price)}" r="3" fill="${col}"><title>${q.price}</title></circle>`;
+  });
+  svg += `<text x="${pad.l}" y="${HH - 8}" font-size="10.5" fill="#9aa0a6">回放日 ${r.as_of}（价 ${r.price}） → 往后 ${r.H} 期</text>`;
+  svg += `<text x="${W - pad.r}" y="${HH - 8}" font-size="10.5" fill="#8e44ad" text-anchor="end">紫线＝当时的预测</text>`;
+  svg += `<text x="${W - pad.r}" y="${HH - 20}" font-size="10.5" fill="#374151" text-anchor="end">黑线＝后来实际</text>`;
+  svg += `</svg>`;
+  const m = r.metrics || {};
+  const chips = [
+    `<span class="chip ${m.dir_ok ? 'good' : 'bad'}">方向${m.dir_ok ? '对' : '错'}（预测 ${m.pred_ret_pct}% / 实际 ${m.actual_ret_pct}%）</span>`,
+    `<span class="chip">终点误差 ${m.end_err_pct}%</span>`,
+    `<span class="chip">路径平均误差 ${m.path_mae_pt}pt</span>`,
+    `<span class="chip">回撤 预测 ${m.mdd_pred_pct}% / 实际 ${m.mdd_actual_pct}%</span>`,
+    (act.length < pred.length
+      ? `<span class="chip">实际只走到 ${act[act.length-1] ? act[act.length-1].step : 0} 期（后面还没发生），误差只算重叠部分</span>`
+      : ''),
+    `<span class="chip">${r.in_train ? '该点早于训练切点（样本外）' : '该点在训练切点之后（参数见过，误差偏乐观）'}</span>`
+  ];
+  box.innerHTML = svg + `<div class="rpstat">${chips.join('')}</div>`;
+}
+
+async function loadReplay() {
+  const box = document.getElementById('rpchart');
+  const sel = document.getElementById('rpback');
+  if (!box || !sel || !CUR) return;
+  const H = (REND && REND.horizon) || 26;
+  box.innerHTML = '<div class="idle">正在回放…</div>';
+  try {
+    const r = await fetch(`/api/trend/replay?period=${PERIOD}&code=${CUR.code}&back=${sel.value}&horizon=${H}`);
+    const j = await r.json();
+    if (j.error) { box.innerHTML = `<div class="idle">回放不可用：${j.error}</div>`; return; }
+    drawReplay(box, j);
+  } catch (e) {
+    box.innerHTML = `<div class="idle">回放失败：${e.message}</div>`;
   }
 }
 

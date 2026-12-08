@@ -106,6 +106,22 @@ def update_start():
     return jsonify({"ok": True, "fast": fast})
 
 
+@app.get("/api/trend/replay")
+def trend_replay():
+    """历史预测回放：把过去某一天模型会画的紫线与后来真实走势对比。"""
+    period = request.args.get("period", "w")
+    code = request.args.get("code")
+    back = int(request.args.get("back", 13))
+    H = int(request.args.get("horizon", 26))
+    if not code:
+        return jsonify({"error": "缺少 code"})
+    try:
+        from trend.replay import replay
+        return jsonify(replay(_td(period), code, back, H))
+    except Exception as e:
+        return jsonify({"error": repr(e)})
+
+
 @app.get("/api/update/status")
 def update_status():
     d = E.get("w")
