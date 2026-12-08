@@ -106,6 +106,36 @@ def inherit(prev, p0_new, elapsed=1):
     return out
 
 
+def inherit_full(prev, p0_new, elapsed=1):
+    """昨天那条路径的**完整版**（含已经走完的部分），step 相对今天（过去为负）。
+
+    `inherit()` 只保留"还剩没走"的部分（step 从 1 起），长度 = 原长 - elapsed。
+    画在图上就是从中间冒出来的一截，既没有起点也没有终点——用户的原话是"它不完整"。
+    这里把整条都给出：step = s - elapsed，于是它从 -elapsed（昨天的位置）一直画到
+    原长度 - elapsed，和今天的路径在同一个坐标系里首尾相接。
+
+    价格仍按"相对昨天 p0 的对数收益 × 今天 p0"重新对齐，所以已经走完的那一段会与
+    真实 K 线有偏差：这个偏差正是"昨天预测错了多少"，看得见反而有用。
+    """
+    path = prev.get("path") or []
+    p0_old = float(prev.get("p0") or 0)
+    if p0_old <= 0 or len(path) < 2:
+        return []
+    el = int(elapsed)
+    out = []
+    for q in path:
+        try:
+            s = int(q["step"])
+            pr = float(q["price"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if pr <= 0:
+            continue
+        r = float(np.log(pr / p0_old))
+        out.append({"step": s - el, "price": round(float(p0_new * np.exp(r)), 2)})
+    return out
+
+
 def fuse(old_path, new_path, p0, w):
     """对数收益空间融合。**长度以今天的新预测为准。**
 
@@ -404,6 +434,7 @@ def roll_forward(td, code, H, sim_now, as_of_index=None):
     if prevs:
         prev = prevs[-1]
     old = []
+    old_full = []
     dev = None
     if prev:
         elapsed = 1
@@ -412,8 +443,10 @@ def roll_forward(td, code, H, sim_now, as_of_index=None):
             elapsed = max(1, i - k_prev)
         except Exception:
             elapsed = 1
-        old = inherit({"p0": prev.get("p0"), "path": prev.get("prev_new") or prev.get("final") or []},
-                      p0, elapsed=elapsed)
+        prev_path = prev.get("prev_new") or prev.get("final") or []
+        old = inherit({"p0": prev.get("p0"), "path": prev_path}, p0, elapsed=elapsed)
+        # 完整版（含已走完的部分）：图上画这个，否则那条线从中间开始、到 17 期就没了
+        old_full = inherit_full({"p0": prev.get("p0"), "path": prev_path}, p0, elapsed=elapsed)
         try:
             p1 = _pred_step1(prev.get("prev_new") or [])
             dev = abs(p0 / p1 - 1) * 100 if p1 else None
@@ -429,7 +462,10 @@ def roll_forward(td, code, H, sim_now, as_of_index=None):
     return dict(as_of=as_of, p0=round(p0, 2), w=w_used, bucket=buck,
                 dev_pct=round(dev, 2) if dev is not None else None,
                 has_prev=bool(prev), prev_as_of=(prev or {}).get("as_of"),
-                inherited=old, fresh=new, final=fused,
+                elapsed=int(elapsed) if prev else 0,
+                inherited=old,            # 只剩没走的部分（评估用：和今天预测同起点同长度）
+                inherited_full=old_full,  # 完整版（画图用：从昨天一直画到原定终点）
+                fresh=new, final=fused,
                 # 2026-12 起：继承只用于评估/对照，**不参与**紫线生成。
                 # 页面主路径一律是 sim.medoid（今天的重预测）；final 只留给"继承到底有没有用"的评估。
                 final_role="evaluation_only",

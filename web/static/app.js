@@ -1005,6 +1005,12 @@ function drawMain(el, d) {
     (SIM.medoid || []).forEach(q => ys.push(q.price));
     (SIM.scenarios || []).forEach(sc => sc.forEach(q => ys.push(q.price)));
   }
+  // 昨天的完整路径（含已走完的部分）也要计入纵轴范围，
+  // 否则它在历史区里的价格可能超出视野、被裁掉一截，又变回"不完整"。
+  {
+    const rl0 = (d.trendpath && d.trendpath.roll) || null;
+    if (rl0 && rl0.inherited_full) rl0.inherited_full.forEach(q => ys.push(q.price));
+  }
   (d.target.real || []).forEach(b => { if (b) ys.push(b[1], b[2]); });
   ys = ys.filter(v => isFinite(v));
   if (!ys.length) { el.innerHTML = '<div class="idle">无数据</div>'; return; }
@@ -1143,8 +1149,13 @@ function drawMain(el, d) {
       };
       // 两条都画实线（不传 dash）：昨天的路径是灰蓝细线，今天重预测是浅紫细线，
       // 与主路径（粗紫 + 光晕）在粗细和颜色上已经足够区分，不需要虚线。
-      s += rl(ROLL.inherited, '#7d8b98', 1.4, .75, '',
-              `昨天的路径（${ROLL.prev_as_of || ''}，只作对照，不参与今天的预测）`);
+      // 画的是**完整版**（inherited_full，含已经走完的部分，step 从负数起）：
+      // inherited 只有"还剩没走"的那一截（step 从 1 起），画出来从中间冒出来、到
+      // 原长-elapsed 就结束，看起来是"不完整/断了"。完整版有起点有终点。
+      const inh = (ROLL.inherited_full && ROLL.inherited_full.length > 1)
+        ? ROLL.inherited_full : ROLL.inherited;
+      s += rl(inh, '#7d8b98', 1.4, .75, '',
+              `昨天的路径（${ROLL.prev_as_of || ''} 那次的完整预测，只作对照，不参与今天的预测）`);
       s += rl(ROLL.fresh, '#9b7bc4', 1.4, .7, '',
               '今天的重预测（主路径的另一种画法）');
     }
