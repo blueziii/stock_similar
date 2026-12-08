@@ -195,6 +195,9 @@ def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True,
         raise RuntimeError(f"残差池完整样本太少（{eps.shape[0]} 行）")
     vol = X[pool_rows][:, vol_col].astype(np.float32)
     vol = np.where(np.isfinite(vol) & (vol > 0), vol, np.nanmedian(vol))
+    mom_col = FEATURE_ORDER.index("mom13") if "mom13" in FEATURE_ORDER else 0
+    pmom = X[pool_rows][:, mom_col].astype(np.float32)
+    pmom = np.where(np.isfinite(pmom), pmom, np.nanmedian(pmom))
 
     # 3) 块长用数据选：让"重抽样序列的一阶自相关/波动聚集"最接近真实残差
     choice = _choose_block(eps, BLOCKS, seed=seed)
@@ -203,7 +206,8 @@ def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True,
 
     import joblib
     joblib.dump(dict(sig=data_sig(td),
-                     reg=reg, eps=eps, vol=vol, H=H, period=period, features=list(FEATURE_ORDER),
+                     reg=reg, eps=eps, vol=vol, pmom=pmom, H=H, period=period,
+                     features=list(FEATURE_ORDER),
                      block=choice["best"], block_evidence=choice["evidence"],
                      pool_span=[str(ud[int(round(n * 0.75))]), ud[-1]],
                      trained_at=time.time(), n_pool=int(pool_rows.size)),
@@ -270,7 +274,7 @@ def _trend_increments(td, i, code, b):
     return mu
 
 
-def simulate(td, code, as_of_index=None, H=26, n_paths=300, n_show=6, verbose=False,
+def simulate(td, code, as_of_index=None, H=26, n_paths=500, n_show=6, verbose=False,
              lazy_build=None):
     if lazy_build is None:          # 默认允许按需构建；TREND_SIM_LAZY=0 可全局关掉（例如打游戏时）
         lazy_build = os.environ.get("TREND_SIM_LAZY", "1") not in ("0", "false", "False", "off")
@@ -309,13 +313,37 @@ def simulate(td, code, as_of_index=None, H=26, n_paths=300, n_show=6, verbose=Fa
     eps = eps[okrow]
     volpool = volpool[okrow]
     n, Hh = eps.shape
+    # ---- 条件化抽样：只从"当前趋势档 + 当前波动档"相同的历史残差里抽 ----
+    pool_idx = np.arange(n)
+    nsel = n
+    pmom = b.get("pmom")
+    if pmom is not None:
+        pmom = np.asarray(pmom, dtype=float)[okrow]
+    mom_col = FEATURE_ORDER.index("mom13") if "mom13" in FEATURE_ORDER else None
+    cur_mom = float(xrow[mom_col]) if mom_col is not None else np.nan
+    try:
+        if pmom is not None and pmom.size == n and np.isfinite(cur_mom):
+            qm = np.nanpercentile(pmom, [33, 66])
+            qv = np.nanpercentile(volpool, [33, 66])
+            cell_m = int(np.digitize(cur_mom, qm))
+            cell_v = int(np.digitize(sig_now, qv))
+            mv = np.digitize(pmom, qm) == cell_m
+            vv = np.digitize(volpool, qv) == cell_v
+            cand = np.where(mv & vv)[0]
+            if cand.size >= 3000:
+                pool_idx, nsel = cand, cand.size
+            elif np.where(mv)[0].size >= 5000:
+                pool_idx = np.where(mv)[0]
+                nsel = pool_idx.size
+    except Exception:
+        pool_idx, nsel = np.arange(n), n
     seed = int(hashlib.md5(f"{code}|{d.dates[i]}|{td.period}|{Hh}|sim".encode()).hexdigest()[:8], 16)
     rng = np.random.default_rng(seed)
     paths, rets = [], []
     for _ in range(n_paths):
         out, rows = [], []
         while len(out) < Hh:
-            r = int(rng.integers(0, n))
+            r = int(pool_idx[int(rng.integers(0, nsel))])
             st = int(rng.integers(0, max(1, Hh - L + 1)))
             blk = eps[r, st:st + L]
             scale = float(np.clip(sig_now / max(1e-6, volpool[r]), 0.4, 2.5))
@@ -346,7 +374,8 @@ def simulate(td, code, as_of_index=None, H=26, n_paths=300, n_show=6, verbose=Fa
         return out
     skel = p0 * np.exp(np.cumsum(mu[:Hh]))
     return dict(
-        H=Hh, block=L, p0=round(p0, 2), n_paths=n_paths,
+        H=Hh, block=L, p0=round(p0, 2), n_paths=n_paths, pool_used=int(nsel),
+        pool_cond=bool(nsel < n),
         trend=[round(float(v) * 100, 3) for v in mu],           # 每期趋势增量（%）
         medoid=to_path(paths[med], p0),
         trend_path=to_path(skel, p0),                 # 纯骨架（无残差），供图上一根细点线
@@ -356,7 +385,7 @@ def simulate(td, code, as_of_index=None, H=26, n_paths=300, n_show=6, verbose=Fa
                      medoid_mdd=round(float(mdd[med]) * 100, 2),
                      pool_median_end=round(float(np.expm1(np.median(term))) * 100, 2),
                      pool_vol_median=round(float(np.median(rv)) * 100, 2)),
-        note=("代表性走势情景（从 300 条里选出的 medoid）：不是点预测、不是数学期望，"
+        note=("代表性走势情景（从候选里选出的 medoid）：不是点预测、不是数学期望，"
               "趋势骨架来自逐期模型、起伏来自样本外残差的连续块抽样"),
         block_evidence=b.get("block_evidence"), pool_span=b.get("pool_span"))
 

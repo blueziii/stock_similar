@@ -536,6 +536,30 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
     mkt_stat = market_status(td.period, H)
     scen_paths, scen_meta = ((None, None) if not _sw("TREND_PATH_SCEN")
                             else scenarios(td.period, H, code, str(d.dates[i]), nodes, p0))
+    stage = None
+    try:
+        from trend.structure import struct_feats, stage_of, STRUCT_NAMES
+        j0 = int(d.idx[code])
+        sel = np.array([j0])
+        sf = struct_feats(td.d, i, sel)[0]
+        lab = stage_of(td.d, i, sel)[0]
+        fx = dict(zip(STRUCT_NAMES, [round(float(v), 4) for v in sf]))
+        stage = dict(label=str(lab),
+                     hh=bool(fx["st_hh"] > 0.5), hl=bool(fx["st_hl"] > 0.5),
+                     lh=bool(fx["st_lh"] > 0.5), ll=bool(fx["st_ll"] > 0.5),
+                     pullback_pct=round(float(np.expm1(fx["st_pb_depth"])) * 100, 1),
+                     pullback_len=int(round(fx["st_pb_len"] * 120)),
+                     retrace=round(float(fx["st_retr"]) * 100, 0),
+                     pos120=round(float(fx["st_pos120"]) * 100, 0),
+                     atr_pct=round(float(fx["st_atr_pct"]), 2),
+                     atr_rank=round(float(fx["st_atr_rank"]) * 100, 0),
+                     vol_exp=round(float(fx["st_vol_exp"]), 2),
+                     vol_asym=round(float(fx["st_vol_asym"]), 2),
+                     upvol=round(float(fx["st_upvol"]), 2),
+                     stall=round(float(fx["st_stall"]), 1),
+                     false_break=bool(fx["st_fbrk"] > 0.5))
+    except Exception:
+        stage = None
     rank_pct = rank_percentile(td, i, b, nodes, code)
     sim = None
     if _sw("TREND_PATH_SIM"):
@@ -581,6 +605,7 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
         "path": path,
         "nodes": [int(k) for k in nodes],
         "validation": validation_summary(td.period, H),
+        "stage": stage,               # 趋势阶段（规则判定）+ 结构摘要
         "sim": sim,                    # 逐期模拟：medoid 代表性情景 + 6 条情景 + 纯骨架
         "rank_pct": rank_pct,                 # 模式 A：相对强弱分位（0~100，右轴）
         "cond_scenarios": cond_scen,          # 模式 B：市场强/中/弱 三种条件价格情景
