@@ -274,7 +274,13 @@ def _trend_increments(td, i, code, b):
 
 
 def simulate(td, code, as_of_index=None, H=26, n_paths=500, n_show=6, verbose=False,
-             lazy_build=None):
+             lazy_build=None, resid_scale=1.0):
+    """resid_scale：残差幅度系数（默认 1.0 = 原行为）。
+
+    调小 → 路径更平、终点更接近"不涨不跌"，形态也更不像真实价格序列；
+    调大 → 更起伏。这是"像不像"和"准不准"之间唯一的显式旋钮，
+    用 `trend/path_sim_tune.py` 扫过一遍再决定取多少。
+    """
     if lazy_build is None:          # 默认允许按需构建；TREND_SIM_LAZY=0 可全局关掉（例如打游戏时）
         lazy_build = os.environ.get("TREND_SIM_LAZY", "1") not in ("0", "false", "False", "off")
     import joblib
@@ -345,7 +351,7 @@ def simulate(td, code, as_of_index=None, H=26, n_paths=500, n_show=6, verbose=Fa
             r = int(pool_idx[int(rng.integers(0, nsel))])
             st = int(rng.integers(0, max(1, Hh - L + 1)))
             blk = eps[r, st:st + L]
-            scale = float(np.clip(sig_now / max(1e-6, volpool[r]), 0.4, 2.5))
+            scale = float(np.clip(sig_now / max(1e-6, volpool[r]), 0.4, 2.5)) * float(resid_scale)
             out += (blk * scale).tolist()
             rows.append(r)
         r = np.array(out[:Hh], dtype=float) + mu[:Hh]

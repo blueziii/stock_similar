@@ -209,8 +209,10 @@ def fit_weight(period="w", H=26, codes=None, n_dates=18, n_paths=120, save=True,
             r = _one_date(td, c, i, H, n_paths)
             if r:
                 samples.append(r)
+    samples.sort(key=lambda r: int(r.get("i", 0)))
     if verbose:
-        print(f"[roll] 回测样本 {len(samples)} 个（{len(codes)} 只 × {len(picks)} 个时点）", flush=True)
+        print(f"[roll] 回测样本 {len(samples)} 个（{len(codes)} 只 × {len(picks)} 个时点，已按日期排序）",
+              flush=True)
     if not samples:
         return None
 
@@ -225,19 +227,21 @@ def fit_weight(period="w", H=26, codes=None, n_dates=18, n_paths=120, save=True,
         return float(np.mean(errs)) if errs else np.nan
 
     # 全局最优 w（前 2/3 拟合，后 1/3 检验）
+    # 按时间排序再切分（原来 samples 是"先股票后日期"，切 2/3 等于按股票切）
     cut = max(1, int(len(samples) * 2 / 3))
     fit_s, test_s = samples[:cut], samples[cut:] or samples[:cut]
     grid = [(w, score(w, fit_s), score(w, test_s)) for w in WGRID]
     best = min(grid, key=lambda x: x[1] if np.isfinite(x[1]) else 9e9)
-    # 按"昨天偏差"分档的最优 w
+    # 按"昨天偏差"分档的最优 w：**只在拟合段上拟合**（原来用了全部样本，等于样本内自评）
     by_bucket = {}
     for buck in ("低", "中", "高"):
-        sub = [s for s in samples if deviation_bucket(s["dev"]) == buck]
-        if len(sub) < 3:
+        sub = [s for s in fit_s if deviation_bucket(s["dev"]) == buck]
+        if len(sub) < 5:
             continue
         g = [(w, score(w, sub)) for w in WGRID]
         bb = min(g, key=lambda x: x[1] if np.isfinite(x[1]) else 9e9)
-        by_bucket[buck] = dict(w=float(bb[0]), err=round(float(bb[1]), 5), n=len(sub))
+        by_bucket[buck] = dict(w=float(bb[0]), err=round(float(bb[1]), 5), n=len(sub),
+                               note="仅诊断，不参与融合（见 trend/path_roll_shrink.py）")
     w_best, err_w0 = float(best[0]), float(score(0.0, test_s))
     guard = None
     # 闸门：融合必须在检验段真的优于"纯重预测"，否则一律退回 w=0（不为了继承而继承）
@@ -297,10 +301,9 @@ def roll_forward(td, code, H, sim_now, as_of_index=None):
     new = [{"step": int(q["step"]), "price": float(q["price"])} for q in (sim_now.get("medoid") or [])]
     buck = deviation_bucket(dev)
     w = float(wcfg.get("w", 0.0))
-    by = wcfg.get("by_bucket") or {}
-    # 闸门关掉的档位（w=0）不启用分档权重，避免绕回继承
-    if w > 0 and buck in by and old:
-        w = float(by[buck]["w"])
+    # 分档权重（by_bucket）只作诊断留档，**不再参与**：
+    # `path_roll_shrink` 按时间顺序重做检验，分档在样本外比"只用全局 w"更差
+    # （周线 H=26 检验误差 0.2042 vs 0.2011），收缩越彻底越好，最优就是不分档。
     fused, w_used = fuse(old, new, p0, w)
     return dict(as_of=as_of, p0=round(p0, 2), w=w_used, bucket=buck,
                 dev_pct=round(dev, 2) if dev is not None else None,
