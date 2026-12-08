@@ -143,20 +143,82 @@ tbody tr:hover{background:#fdf7f6}
 .sig-strong{background:#e8f5e9;color:#1b7a2f;border:1px solid #a5d6a7}
 .sig-mid{background:#e3f2fd;color:#1565c0;border:1px solid #90caf9}
 .sig-weak{background:#fdecea;color:#b3261e;border:1px solid #f5c2bd}
+
+/* ================= V2.9 版面重排 ================= */
+:root{--radius:14px;--shadow:0 1px 2px rgba(20,30,50,.04),0 6px 18px rgba(20,30,50,.05)}
+body{background:#f6f7f9}
+.topbar{position:sticky;top:0;z-index:30;display:flex;flex-wrap:wrap;align-items:center;gap:10px;
+ background:rgba(255,255,255,.94);backdrop-filter:blur(10px);border-bottom:1px solid var(--line);
+ padding:10px 20px}
+.topbar .brand{font-size:15px;font-weight:700;letter-spacing:.01em}
+.topbar .topmeta{margin-left:auto;font-size:12.5px;color:var(--gray);display:flex;align-items:center;gap:10px}
+.why{flex-basis:100%;font-size:12.5px;color:var(--gray)}
+.why summary{cursor:pointer;color:#4b5563;list-style:none}
+.why summary::-webkit-details-marker{display:none}
+.why summary:before{content:"▸ ";color:#9aa0a6}
+.why[open] summary:before{content:"▾ "}
+.why-body{margin:8px 0 2px;padding:12px 14px;background:#fbfcfd;border:1px solid var(--line);
+ border-radius:10px;line-height:1.75;color:#4b5563}
+.why-body p{margin:0 0 8px}
+.why-body p:last-child{margin:0}
+.why-meta{color:#9aa0a6}
+.app{max-width:1380px;margin:0 auto;padding:18px 20px 48px;display:flex;flex-direction:column;gap:18px}
+.card{background:#fff;border:1px solid var(--line);border-radius:var(--radius);padding:16px 18px;
+ box-shadow:var(--shadow)}
+.toolbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.ph{margin-left:auto;text-align:right}
+.ph h2{font-size:16px;margin:0}
+.rep-head{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+.rep-head b{font-size:19px}
+.rep-head .px{color:#c0392b}
+.verdict{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;padding:10px 13px;margin-bottom:14px;
+ background:#fbfafc;border:1px solid var(--line);border-radius:11px;font-size:13px;line-height:1.6}
+.verdict .vcap{color:var(--gray);font-size:12.5px}
+.rep-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-top:16px}
+@media(max-width:1120px){.rep-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.kpi{border:1px solid var(--line);border-radius:12px;padding:13px 15px;background:#fff;
+ transition:box-shadow .18s ease,transform .18s ease}
+.kpi:hover{box-shadow:0 4px 14px rgba(20,30,50,.07);transform:translateY(-1px)}
+.kpi .v{font-size:27px;font-weight:800;letter-spacing:-.6px;line-height:1.1;font-variant-numeric:tabular-nums}
+.kpi .k{font-size:13px;font-weight:600;margin-top:7px;color:#374151}
+.kpi .s{font-size:11.5px;color:var(--gray);margin-top:5px;line-height:1.55}
+.kpinote{grid-column:1/-1;font-size:12px;color:var(--gray);background:#fbfcfd;border:1px dashed var(--line);
+ border-radius:10px;padding:10px 13px;line-height:1.65}
+details.rep-fold{margin-top:18px;border:1px solid var(--line);border-radius:12px;padding:11px 15px;background:#fff}
+details.rep-fold>summary{cursor:pointer;font-size:13.5px;font-weight:600;color:#374151;list-style:none}
+details.rep-fold>summary::-webkit-details-marker{display:none}
+details.rep-fold>summary:before{content:"▸ ";color:#9aa0a6}
+details.rep-fold[open]>summary:before{content:"▾ "}
+details.rep-fold[open]>summary{margin-bottom:8px;border-bottom:1px solid var(--line);padding-bottom:8px}
+#result .idle{padding:28px 0}
+@media(max-width:820px){
+  .app{padding:12px}
+  .card{padding:13px 14px}
+  .rep-head b{font-size:17px}
+  .kpi .v{font-size:23px}
+}
 </style>
 </head>
 <body>
-<header>
-  <div class="brand">PATTERN ANALOGY</div>
-  <h1>在 K 线图上拖选任意一段走势，看历史上像它的片段之后怎么走</h1>
-  <p>日 / 周 / 月三周期 · 全 A 股 2019—2026 · 等比前复权 · 数据截至 <span id="last">—</span>
-     <button id="updbtn" class="ghost">更新数据</button>
-     <span id="updtip" class="updtip"></span></p>
-  <p class="updtip">这个工具做三件事：① 找历史上跟这段走势像的片段，看它们后来怎么走；
-     ② 估一下这只股票未来大概能晃多厉害（用<b>它自己的历史</b>算）；
-     ③ 模拟一条未来可能的价格路径。<br>
-     我们已经用<b>没参与过训练的历史数据</b>检验过：这个模型判断“涨还是跌”的准确度和抛硬币差不多，
-     所以页面上<b>不给目标价、不给上涨概率</b>。请当研究参考，不要当买卖信号。</p>
+<header class="topbar">
+  <div class="brand">股票历史相似行情 · 风险参考</div>
+  <div class="topmeta">
+    数据截至 <span id="last">—</span>
+    <button id="updbtn" class="ghost">更新数据</button>
+    <span id="updtip" class="updtip"></span>
+  </div>
+  <details class="why">
+    <summary>这个工具能做什么、怎么看（点开）</summary>
+    <div class="why-body">
+      <p>① <b>找历史上跟这段走势像的片段</b>，看它们后来怎么走；
+         ② <b>估这只股票未来大概能晃多厉害</b>（用它自己的历史算，不看相似案例）；
+         ③ <b>模拟一条未来可能的价格路径</b>（粗紫线；另外 6 条细线是别种可能）。</p>
+      <p>我们用<b>没参与过训练的历史数据</b>检验过：这个模型判断“涨还是跌”的准确度和抛硬币差不多，
+         能稍微靠谱的只有“这只股票比别的股票强还是弱”。所以页面上<b>不给目标价、不给上涨概率</b>。
+         请当研究参考，不要当买卖信号。</p>
+      <p class="why-meta">日 / 周 / 月三周期 · 全 A 股 2019—2026 · 等比前复权</p>
+    </div>
+  </details>
 </header>
 
 <div class="app">
@@ -453,41 +515,38 @@ function render(d) {
     unknown: ['sig-mid', '尺度样本不足（无法判断三个长度是否同向）'],
   };
   const [sigCls, sigTxt] = sigMap[S.level] || sigMap.unknown;
-  // 一个页面 = 一个报告：左边走势与分布，右边风险与统计，下面案例，细节折叠
+  // 版面：结论条 → 全宽图 → 四个关键数字 → 历史片段 → 折叠的"靠不靠谱"
   $('#result').innerHTML = `
     ${(t.later && t.gap < d.horizon) ? `<div class="tipbox">该股在所选区间之后只剩 <b>${t.gap} ${u}</b> 的交易数据
       （之后停牌或退市），所以灰色虚线只画到那里。</div>` : ''}
     <div class="rep-head">
       <b>${t.name}</b><span class="code">${t.code.slice(2)}</span>
-      <span class="meta">截至 ${t.end} · 现价 ${t.price}</span>
-      <span class="meta">所选 ${t.L} ${u} · 相似片段 ${d.total} 段 / 独立情形 ${d.effN != null ? d.effN : '?'}</span>
+      <span class="meta">截至 ${t.end}　现价 <b class="px">${t.price}</b></span>
+      <span class="meta">所选 ${t.L} ${u}</span>
       <span class="w">看未来 <select id="v2w">${
         (V2W[PERIOD]||[26]).map(w=>`<option value="${w}"${w===d.mainW?' selected':''}>${w} ${u}</option>`).join('')
       }</select></span>
     </div>
-    <div class="rep-grid">
-      <div class="rep-main">
-        <div class="rep-sub"><span class="sig ${sigCls}">${sigTxt}</span>
-          <span id="tpbadge">趋势状态 计算中…</span>
-          <span id="tpcap">左：你选的 ${t.L} ${u}真实K线　右：正在载入趋势模型路径…${laterNote}</span>
-          </div>
-        <div id="chart1"></div>
-        <div class="legend">
-          <span><i style="background:#c0392b"></i>阳线</span><span><i style="background:#1e8449"></i>阴线</span>
-          <span><i style="background:#8e44ad"></i>最有可能的样子（模拟）</span>
-          <span><i style="background:#c9a8dd"></i>另外 6 种可能</span>
-          <span><i style="background:#c0392b"></i>相似片段后来的中间一半（历史参考）</span>
-          <span><i style="background:#f0c9c4"></i>相似片段后来的大部分范围</span>
-          <span id="lgscen" style="display:none"><i style="background:#d9c6e8"></i>其他可能（模拟，非概率）</span>
-          <span id="lgband" style="display:none"><i style="background:#e3d3f0"></i>经过检验的波动范围（仅日线）</span>
-          ${(t.later && (t.real||[]).some(b=>b))?'<span><i style="background:#555"></i>该股真实后续</span>':''}
-        </div>
-      </div>
-      <aside class="rep-side" id="v2side"><div class="idle">正在算风险估计…</div></aside>
+    <div class="verdict">
+      <span class="sig ${sigCls}">${sigTxt}</span>
+      <span id="tpbadge">模型倾向 计算中…</span>
+      <span id="tpcap" class="vcap">正在载入未来路径…</span>
     </div>
+    <div id="chart1"></div>
+    <div class="legend">
+      <span><i style="background:#c0392b"></i>阳线</span><span><i style="background:#1e8449"></i>阴线</span>
+      <span><i style="background:#8e44ad"></i>最有可能的样子（模拟）</span>
+      <span><i style="background:#c9a8dd"></i>另外 6 种可能</span>
+      <span id="lgscen" style="display:none"><i style="background:#d9c6e8"></i>其他可能（模拟，非概率）</span>
+      <span id="lgband" style="display:none"><i style="background:#e3d3f0"></i>经过检验的波动范围（仅日线）</span>
+      ${(t.later && (t.real||[]).some(b=>b))?'<span><i style="background:#555"></i>该股真实后续</span>':''}
+    </div>
+    <div class="rep-kpis" id="v2side"><div class="idle">正在算风险估计…</div></div>
     <div id="v2cases"></div>
-    <div id="v2detail" class="rep-detail"><div class="idle">正在算可信度…</div></div>`;
-  d.showAnalog = true;                 // 相似片段结局分布：与趋势路径一起显示（图例标注历史参考）
+    <details class="rep-fold"><summary>这些数字靠不靠谱（点开看依据）</summary>
+      <div id="v2detail"><div class="idle">正在算…</div></div>
+    </details>`;
+  d.showAnalog = false;                // 相似片段的结局分布带已按需求移除（只保留模型路径与已检验区间）
   REND = d;
   drawMain($('#chart1'), d);
   $('#v2w').onchange = () => { loadV2(); if (REND) { REND.horizon = +$('#v2w').value; delete REND.trendpath; loadTrendPath(); } };
@@ -624,22 +683,20 @@ function v2spark(path, split) {
     <path d="${dd}" fill="none" stroke="var(--blue)" stroke-width="1.4"/></svg>`;
 }
 function v2side(d) {
-  const B = d.base || {}, A = d.analog_risk || {}, F = d.freq || {}, rg = d.range;
-  const card = (k, v, s, cls) => `<div class="rcard"><div class="v ${cls||''}">${v}</div>
+  const B = d.base || {}, A = d.analog_risk || {}, F = d.freq || {};
+  const kpi = (k, v, s, cls) => `<div class="kpi"><div class="v ${cls||''}">${v}</div>
       <div class="k">${k}</div>${s?`<div class="s">${s}</div>`:''}</div>`;
   return `
-    ${card('近期波动（'+d.horizon+' '+d.unit+'尺度）', v2p(B.vol)+'%',
-           '数字越大＝晃得越厉害。这只股票平时大约 '+v2p(B.vol_p50)+'%（多数时候 '+v2p(B.vol_p10)+'%~'+v2p(B.vol_p90)+'%）')}
-    ${card('最坏能跌多深', v2f(B.mdd2_p50)+'%',
-           '从阶段高点到之后低点的跌幅。多数时候在 '+v2f(B.mdd2_p10)+'% ~ '+v2f(B.mdd2_p90)+'% 之间（按这只股票自己的历史 '+(B.n_windows||0)+' 段算）', 'neg')}
-    ${card('从今天算起的回撤', v2f(B.mdd1_p50)+'%',
-           '如果现在买入，之后最可能先跌这么多。多数时候在 '+v2f(B.mdd1_p10)+'% ~ '+v2f(B.mdd1_p90)+'% 之间', 'neg')}
-    ${card('过去上涨的比例', F.up != null ? (F.up*100).toFixed(0)+'%' : '—',
-           '过去 '+ (F.n||0) +' 段里涨的比例，不是对未来的概率预测')}
-    <div class="rcard rnote">
-      上面的风险数字只用<b>这只股票自己的历史</b>算。作为对照：用相似案例算出来是波动 ${v2p(A.vol)}%、回撤 ${v2f(A.mdd2)}%，
-      检验显示不如上面的算法，所以没采用。
-    </div>`;
+    ${kpi('近期波动（'+d.horizon+' '+d.unit+'尺度）', v2p(B.vol)+'%',
+          '数字越大＝晃得越厉害。这只股票平时约 '+v2p(B.vol_p50)+'%（多数时候 '+v2p(B.vol_p10)+'%~'+v2p(B.vol_p90)+'%）')}
+    ${kpi('最坏能跌多深', v2f(B.mdd2_p50)+'%',
+          '从阶段高点到之后低点。多数时候在 '+v2f(B.mdd2_p10)+'% ~ '+v2f(B.mdd2_p90)+'%（按它自己的历史 '+(B.n_windows||0)+' 段算）', 'neg')}
+    ${kpi('从今天算起的回撤', v2f(B.mdd1_p50)+'%',
+          '现在买入，之后最可能先跌这么多。多数时候在 '+v2f(B.mdd1_p10)+'% ~ '+v2f(B.mdd1_p90)+'%', 'neg')}
+    ${kpi('过去上涨的比例', F.up != null ? (F.up*100).toFixed(0)+'%' : '—',
+          '过去 '+ (F.n||0) +' 段里涨的比例，不是对未来的概率预测')}
+    <div class="kpinote">这些数字只用<b>这只股票自己的历史</b>算，没参考相似案例。
+      对照一下：用相似案例算是波动 ${v2p(A.vol)}%、回撤 ${v2f(A.mdd2)}%，检验显示更差，所以不采用。</div>`;
 }
 function v2cases(d) {
   const sd = x => x > 0 ? 'pos' : (x < 0 ? 'neg' : '');
