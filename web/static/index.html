@@ -60,15 +60,6 @@ svg{display:block;width:100%;height:auto}
  border-radius:6px;background:#fff;color:#33415c;cursor:pointer}
 .rep-grid{display:grid;grid-template-columns:minmax(0,1fr) 292px;gap:18px;align-items:start}
 @media(max-width:1180px){.rep-grid{grid-template-columns:1fr}}
-.pchips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 4px}
-.pchip{border:1px solid var(--line);border-radius:8px;padding:5px 8px;min-width:74px;
- font-variant-numeric:tabular-nums;line-height:1.35}
-.pchip b{display:block;font-size:11px;color:var(--gray);font-weight:600}
-.pchip .pp{font-size:13.5px;font-weight:700}
-.pchip .pos{color:var(--red)} .pchip .neg{color:var(--green)}
-.pchip span{font-size:11.5px}
-.pchip .pd{display:block;color:var(--gray);font-size:10.5px}
-.pnote{font-size:12px;color:var(--gray);margin-top:2px}
 .rep-tgl{font-size:12px;color:var(--gray);display:inline-flex;align-items:center;gap:4px;cursor:pointer;
  margin-left:auto;white-space:nowrap}
 .rep-tgl input{accent-color:#8e44ad;cursor:pointer}
@@ -448,7 +439,6 @@ function render(d) {
       </div>
       <aside class="rep-side" id="v2side"><div class="idle">正在算风险估计…</div></aside>
     </div>
-    <div id="tpnode"></div>
     <div id="v2cases"></div>
     <div id="v2detail" class="rep-detail"><div class="idle">正在算可信度…</div></div>`;
   d.showAnalog = true;                 // 相似片段结局分布：默认显示（明确标注是历史参考）
@@ -485,26 +475,13 @@ async function loadTrendPath() {
         + (Vs.ic_mean != null ? `　<span class="sig ${hcls}">模型健康度：${Vs.ic_mean.toFixed(3)}</span>` : '');
     }
     if (j.band) { const lb = document.getElementById('lgband'); if (lb) lb.style.display = ''; }
-    const nbox = document.getElementById('tpnode');
-    if (nbox && j.path) {
-      const V = j.validation || {};
-      const cells = j.path.map(q => {
-        const cls = q.ret > 0 ? 'pos' : (q.ret < 0 ? 'neg' : '');
-        return `<div class="pchip"><b>${q.step}${REND.unit === '周' ? '周' : (REND.unit === '天' ? '天' : '月')}</b>
-          <span class="pp">${q.price}</span>
-          <span class="${cls}">${q.step ? v2f(q.ret) + '%' : '—'}</span>
-          <span class="pd">${q.date ? q.date.replace('W','-W') : ''}</span></div>`;
-      }).join('');
-      nbox.innerHTML = `<div class="rep-sub" style="margin-top:14px">趋势模型路径节点
-        <span>${j.path_basis || ''}　${(j.path_basis_note||'')}</span></div>
-        <div class="pchips">${cells}</div>
-        <div class="pnote">共 ${j.path.length - 1} 个预测节点，每点是单独训练的模型；节点之间为平滑连线，不是独立预测。
-          训练于 ${j.trained_at}${V.ic_mean != null ? `；该档位样本外最后节点截面 IC ${V.ic_mean.toFixed(3)}（${V.n_folds} 折，最低 t ${V.t_min}）` : ''}</div>`;
-    }
     if (LASTV2) { const dt2 = document.getElementById('v2detail'); if (dt2) dt2.innerHTML = v2detail(LASTV2); }
     if (cap) {
-      cap.innerHTML = `左：你选的 ${REND.target.L} ${REND.unit}真实K线　右：<b>紫色实线=趋势模型预测路径</b>（${j.nodes.length} 个节点，节点间为平滑连线）　`
-        + `<span style="color:#b03a3a">实验性：绝对水平不比随机游走好，只有截面排序有信息（样本外 IC≈0.12）</span>`;
+      const V2 = j.validation || {};
+      cap.innerHTML = `左：你选的 ${REND.target.L} ${REND.unit}真实K线　右：<b>紫色实线=趋势模型预测路径</b>`
+        + `（${Math.max(0, j.path.length - 1)} 个预测节点，悬停可见日期与幅度）　`
+        + `<span style="color:#b03a3a">截面超额口径：水平按随机游走，只表达相对全市场的强弱`
+        + (V2.ic_mean != null ? `（样本外 IC ${V2.ic_mean.toFixed(3)}）` : '') + `</span>`;
     }
   } catch (e) {
     if (cap) cap.innerHTML = `左：你选的 ${REND.target.L} ${REND.unit}真实K线　右：<b>紫色线=相似片段平均后续路径</b>`
@@ -755,10 +732,23 @@ function drawMain(el, d) {
     let dp = `M ${X(0)} ${Y(px[0])}`;
     for (let i = 1; i < px.length; i++) dp += ` L ${X(i)} ${Y(px[i])}`;
     s += `<path d="${dp}" fill="none" stroke="#8e44ad" stroke-width="2.8" opacity=".95"/>`;
-    const every = Math.max(1, Math.ceil(nodes.length / 8));
+    const stepLab = Math.max(1, Math.round(nodes.length / 4));
     nodes.forEach((q, i) => {
-      if (i % every === 0 || i === nodes.length - 1) {
-        s += `<circle cx="${X(q.step)}" cy="${Y(q.price)}" r="2.4" fill="#8e44ad"/>`;
+      const cx = X(q.step), cy = Y(q.price);
+      const tip = `${q.date || ''}  第 ${q.step} ${d.unit}  价 ${q.price}  ${q.ret > 0 ? '+' : ''}${q.ret}%`;
+      s += `<circle cx="${cx}" cy="${cy}" r="2.6" fill="#8e44ad"><title>${tip}</title></circle>`;
+      const isLast = i === nodes.length - 1;
+      if (i % stepLab === 0 || isLast) {
+        const lbl = `${q.ret > 0 ? '+' : ''}${q.ret.toFixed(1)}%`;
+        const above = i % 2 === 0;
+        const anch = isLast ? 'end' : 'middle';
+        const dx = isLast ? 3 : 0;
+        s += `<text x="${cx + dx}" y="${above ? cy - 8 : cy + 13}" font-size="10.5" fill="#8e44ad"
+          text-anchor="${anch}" font-variant-numeric="tabular-nums">${lbl}</text>`;
+        if (isLast && q.date) {
+          s += `<text x="${cx + dx}" y="${above ? cy - 20 : cy + 25}" font-size="10" fill="#9aa0a6"
+            text-anchor="${anch}">${String(q.date).replace('W','-W')}</text>`;
+        }
       }
     });
   }
