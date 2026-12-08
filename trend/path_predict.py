@@ -34,6 +34,28 @@ CACHE_DIR = os.path.join(ROOT, "data", "trend")
 _VAL = {}
 
 
+def _cls_summary(period, H):
+    """三分类状态模型的样本外记录（trend.validate 落盘）。"""
+    import json as _json
+    fp = os.path.join(CACHE_DIR, f"validate_{period}_H{H}_lgbm.json")
+    if not os.path.exists(fp):
+        return {}
+    try:
+        d = _json.load(open(fp, encoding="utf-8"))
+        f1, mcc = [], []
+        for f in d.get("folds", []):
+            a = (f.get("ablations") or {}).get("ABCD") or (f.get("ablations") or {}).get("ABC")
+            if a:
+                f1.append(round(float(a["macro_f1"]), 3))
+                mcc.append(round(float(a["mcc"]), 3))
+        if not f1:
+            return {}
+        return dict(macro_f1=f1, macro_f1_mean=round(float(sum(f1) / len(f1)), 3),
+                    mcc=mcc, mcc_min=min(mcc), mcc_max=max(mcc))
+    except Exception:
+        return {}
+
+
 def validation_summary(period, H):
     """读路径模型的样本外验收结果（path_validate 落盘的 JSON），给页面用的摘要。"""
     key = (period, H)
@@ -57,7 +79,7 @@ def validation_summary(period, H):
             ts = [x for x in ts if x is not None]
             sk = [x for x in sk if x is not None]
             if ics:
-                out = dict(final_node=int(kmax), n_folds=len(ics),
+                out = dict(final_node=int(kmax), n_folds=len(ics), cls=_cls_summary(period, H),
                            ic_mean=round(float(sum(ics) / len(ics)), 3),
                            t_min=round(float(min(ts)), 2) if ts else None,
                            skill_min=round(float(min(sk)) * 100, 1) if sk else None,

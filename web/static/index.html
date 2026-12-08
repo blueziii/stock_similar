@@ -547,8 +547,12 @@ function v2detail(d) {
   const span = F.span ? F.span[0]+' ~ '+F.span[1] : (B.own_span ? B.own_span[0]+' ~ '+B.own_span[1] : '—');
   const row = (k, v) => `<tr><td>${k}</td><td>${v}</td></tr>`;
   const tpRow = V.ic_mean != null
-    ? `节点 ${V.final_node} 的截面 IC 均值 <b>${V.ic_mean.toFixed(3)}</b>（${V.n_folds} 折，t 最低 ${V.t_min}）；
-       MAE 相对随机游走 ${V.skill_min}% ~ +${V.skill_max}%；训练于 ${tp.trained_at}`
+    ? `<b>路径回归（紫线）</b>：节点 ${V.final_node} 截面 IC 均值 <b>${V.ic_mean.toFixed(3)}</b>`
+      + `（${V.n_folds} 折，t 最低 ${V.t_min}）；MAE 相对随机游走 ${V.skill_min}% ~ +${V.skill_max}%`
+      + `（水平不可信，只有排序有信息）；训练于 ${tp.trained_at}`
+      + `<br><span class="v2note">状态分类器（涨/震荡/跌概率）：Macro-F1 ${(V.cls?.macro_f1||[]).join(' / ') || '—'}`
+      + `（均值 ${V.cls?.macro_f1_mean ?? '—'}），MCC ${V.cls?.mcc_min ?? '—'} ~ ${V.cls?.mcc_max ?? '—'}`
+      + `　弱且不稳，仅作辅助，不决定紫线</span>`
     : (tp ? `已加载路径（${(tp.nodes||[]).length} 个节点），<span class="v2note">该档位还没有样本外验收记录</span>` : '未加载');
   return `
   <div class="rep-sub" style="margin-top:18px">可信度与依据
@@ -561,8 +565,8 @@ function v2detail(d) {
         ${row('案例间分歧（收益 IQR）', T.disp_iqr != null ? v2f(T.disp_iqr)+'pt（'+v2f(T.disp_min)+'% ~ '+v2f(T.disp_max)+'%）' : '—')}
         ${row('当前波动位置（z）', (T.vol_z != null ? v2f(T.vol_z,2) : '—')
             + (T.mae_same_vol != null ? '　同波动区间历史误差 '+v2f(T.mae_same_vol)+'pt（'+T.n_same_vol+' 条）' : ''))}
-        ${row('风险估计样本量', `${B.n_windows||0} 个不重叠窗口　统计范围 ${span}`)}
-        ${row('趋势路径模型（本档位）', tpRow)}
+        ${row('个股自身历史基准', `${B.n_windows||0} 个不重叠窗口（${span}）；波动中位 ${v2p(B.vol_p50)}%，EWMA 现值 ${v2p(B.vol)}%`)}
+        ${row('趋势模型（本档位）', tpRow)}
         ${row('不做什么', '不给收益点预测；不给模型上涨概率；相似案例不参与风险估计')}
       </table>
     </div>
