@@ -823,11 +823,15 @@ function v2side(d) {
   const B = d.base || {};
   const kpi = (k, v, s2, cls) => `<div class="kpi"><div class="v ${cls||''}">${v}</div>
       <div class="k">${k}</div>${s2?`<div class="s">${s2}</div>`:''}</div>`;
+  // 样本不足时后端会返回 null（原来是 NaN，浏览器 JSON.parse 直接报错），这里显示「—」
+  const pc = (x, n = 1) => (x == null || isNaN(x)) ? '—'
+    : (x > 0 ? '+' : '') + Number(x).toFixed(n) + '%';
+  const rg = (a, b) => (a == null || b == null || isNaN(a) || isNaN(b)) ? '样本不足'
+    : `${v2f(a)}% ~ ${v2f(b)}%`;
   return `
-    ${kpi('近期波动', v2p(B.vol)+'%', '越大＝晃得越厉害；它平时约 '+v2p(B.vol_p50)+'%')}
-    ${kpi('最坏能跌多深', v2f(B.mdd2_p50)+'%', '从阶段高点到低点，多半在 '
-          +v2f(B.mdd2_p10)+'% ~ '+v2f(B.mdd2_p90)+'%', 'neg')}
-    ${kpi('从今天算起的回撤', v2f(B.mdd1_p50)+'%', '现在买入，之后最可能先跌这么多', 'neg')}`;
+    ${kpi('近期波动', pc(B.vol, 1).replace('+', ''), '越大＝晃得越厉害；它平时约 ' + pc(B.vol_p50) + '')}
+    ${kpi('最坏能跌多深', pc(B.mdd2_p50), '从阶段高点到低点，多半在 ' + rg(B.mdd2_p10, B.mdd2_p90), 'neg')}
+    ${kpi('从今天算起的回撤', pc(B.mdd1_p50), '现在买入，之后最可能先跌这么多', 'neg')}`;
 }
 function v2cases(d) {
   const sd = x => x > 0 ? 'pos' : (x < 0 ? 'neg' : '');

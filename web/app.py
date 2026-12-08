@@ -1,12 +1,52 @@
 # -*- coding: utf-8 -*-
 """动态相似形态网站后端 v2（日/周/月，模板可在 K 线图上自选）。"""
-import os, sys, gc, re, time, subprocess, threading
+import os, sys, gc, re, math, time, subprocess, threading
 from functools import lru_cache
 from flask import Flask, jsonify, request, make_response, send_from_directory
+from flask.json.provider import DefaultJSONProvider
 from engine import Engine, UNIT, PRESETS, DEFAULT_W, TMPL_LEN, MAIN_H
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 app = Flask(__name__, static_folder=os.path.join(HERE, "static"), static_url_path="")
+
+
+def _json_safe(o):
+    """把 NaN / ±Infinity 换成 null。
+
+    Python 的 json 默认会写出裸的 NaN / Infinity，这不是合法 JSON，
+    浏览器 JSON.parse 直接抛 "Unexpected token 'N'"。风险估计在样本不足时会返回
+    nan（见 prediction_v2/baseline.py），一路发到前端就报这个错。
+    """
+    if isinstance(o, float):
+        return o if math.isfinite(o) else None
+    if isinstance(o, dict):
+        return {k: _json_safe(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_json_safe(v) for v in o]
+    if isinstance(o, (str, int, bool)) or o is None:
+        return o
+    item = getattr(o, "item", None)            # numpy 标量
+    if callable(item):
+        try:
+            return _json_safe(item())
+        except Exception:
+            pass
+    tolist = getattr(o, "tolist", None)          # numpy 数组
+    if callable(tolist):
+        try:
+            return _json_safe(tolist())
+        except Exception:
+            pass
+    return o
+
+
+class _SafeJSON(DefaultJSONProvider):
+    def dumps(self, obj, **kwargs):
+        kwargs.setdefault("allow_nan", False)    # 有漏网的 NaN 就报错，别再默默产出坏 JSON
+        return super().dumps(_json_safe(obj), **kwargs)
+
+
+app.json = _SafeJSON(app)
 E = Engine("w")
 print("engine ready:", [(p, s.T, s.N) for p, s in E.sets.items()], flush=True)
 
