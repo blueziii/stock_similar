@@ -38,7 +38,8 @@ CACHE_DIR = os.path.join(ROOT, "data", "trend")
 
 # ---- 回滚开关（环境变量，默认全开；出问题逐项关掉即可）----
 #   TREND_PATH_NEUTRAL=0  → 紫线改回"绝对收益"目标（旧版行为）
-#   TREND_PATH_SCEN=0     → 不画情景轨迹
+#   TREND_PATH_SCEN=0     → 不画残差情景轨迹
+#   TREND_PATH_SIM=0      → 不生成逐期模拟路径（紫线退回节点中位数插值）
 def _sw(name, default="1"):
     return os.environ.get(name, default) not in ("0", "false", "False", "off")
 _VAL = {}
@@ -511,6 +512,13 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
     scen_paths, scen_meta = ((None, None) if not _sw("TREND_PATH_SCEN")
                             else scenarios(td.period, H, code, str(d.dates[i]), nodes, p0))
     rank_pct = rank_percentile(td, i, b, nodes, code)
+    sim = None
+    if _sw("TREND_PATH_SIM"):
+        try:
+            from trend.path_sim import simulate as sim_run
+            sim = sim_run(td, code, as_of_index=i, H=H)
+        except Exception as e:
+            sim = None
     cond_scen, cond_meta = cond_scenarios(td, i, nodes, p0, rs)
     probs = b["cls"].predict_proba(x.reshape(1, -1))[0]
     # 概率标定：训练时固化的 temp+prior（按市场状态分组），不再用写死的 λ
@@ -548,6 +556,7 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
         "path": path,
         "nodes": [int(k) for k in nodes],
         "validation": validation_summary(td.period, H),
+        "sim": sim,                    # 逐期模拟：medoid 代表性情景 + 6 条情景 + 纯骨架
         "rank_pct": rank_pct,                 # 模式 A：相对强弱分位（0~100，右轴）
         "cond_scenarios": cond_scen,          # 模式 B：市场强/中/弱 三种条件价格情景
         "cond_note": (cond_meta or {}).get("note"),
