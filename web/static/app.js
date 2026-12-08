@@ -513,8 +513,8 @@ function legendHTML(t) {
   }
 
   const rollLegend = hasRoll
-    ? `<span><i style="background:repeating-linear-gradient(90deg,#3f5866 0 5px,transparent 5px 7.5px)"></i>昨天的路径（只作对照）</span>
-       <span><i style="background:repeating-linear-gradient(90deg,#8a6db8 0 4px,transparent 4px 6px)"></i>今天的重预测</span>`
+    ? `<span><i style="background:#7d8b98;opacity:.75"></i>昨天的路径（只作对照，实线细）</span>
+       <span><i style="background:#9b7bc4;opacity:.7"></i>今天的重预测（实线细）</span>`
     : `<span class="lgmode">首次查看，暂时没有"昨天的路径"可对照</span>`;
   return `${modeChip}
     <span><i style="background:#6b3fa0"></i><b id="lgsimname">${baseNm}</b>（点线可切换）</span>
@@ -588,7 +588,7 @@ let SCENIDX = 0;
 function scenPaths(tp) {
   if (!tp || !tp.sim) return [];
   // 主路径**一律**是今天的重预测（sim.medoid）。
-  // 昨天的路径只作对照画一条虚线，不再参与生成——昨天错了，今天不该继续背着它。
+  // 昨天的路径只作对照画一条细实线，不再参与生成——昨天错了，今天不该继续背着它。
   return [{ name: '最有可能的样子', arr: tp.sim.medoid }]
     .concat((tp.sim.scenarios || []).slice(0, 3).map((sc, i) => ({ name: '可能 ' + (i + 1), arr: sc })));
 }
@@ -618,8 +618,8 @@ function paintSimCaption() {
   let extra = '';
   if (R && R.has_prev) {
     // 昨天的路径不再参与生成，只作对照：这里说清它的角色，避免被误读成"继承权重"
-    extra = `　· 冷灰蓝长虚线=昨天的路径（<b>只作对照，不参与今天的预测</b>）`
-      + `，浅紫点线=今天的重预测`
+    extra = `　· 灰蓝细实线=昨天的路径（<b>只作对照，不参与今天的预测</b>）`
+      + `，浅紫细实线=今天的重预测`
       + (R.dev_pct != null ? `（昨天那一期偏了 ${R.dev_pct}%）` : '');
   } else if (R) {
     extra = `　· 首次查看，今天这条完全是重预测结果`;
@@ -1126,20 +1126,26 @@ function drawMain(el, d) {
   const ROLL = (d.trendpath && d.trendpath.roll) || null;
   if (SIM && !BD) {
     const paths = scenPaths(d.trendpath);
-    // 继承（昨天滚动过来）与今天重预测：各画一条细参考线
-    // dash 用 viewBox 单位、会跟着图一起缩放，所以这里给得比"看起来合适"的更密一点；
-    // 原来的 6 4 + 1.5px 线宽在常见缩放下像断成几截，容易被误认为数据缺失。
+    // 继承（昨天的路径）与今天的重预测：各画一条参考线。
+    //
+    // 2026-12 定稿：**昨天的路径画实线**，不再用 stroke-dasharray。
+    // 原因：dasharray 用的是 viewBox 单位，会随画布整体缩放，在常见窗口尺寸下
+    // 每段实线只剩一两像素，看起来像"线断了"（前后被误判过三次：以为是数据缺失、
+    // 以为是缓存没刷新、其实是虚线本身）。实线 + 细 + 低透明度同样能表达"辅助参考"，
+    // 而且绝不会被读成断线。
     if (ROLL && ROLL.has_prev) {
       const rl = (arr, col, w, op, dash, tip) => {
         if (!arr || arr.length < 2) return '';
         let dd2 = `M ${X(arr[0].step)} ${Y(arr[0].price)}`;
         for (let i = 1; i < arr.length; i++) dd2 += ` L ${X(arr[i].step)} ${Y(arr[i].price)}`;
         return `<path d="${dd2}" fill="none" stroke="${col}" stroke-width="${w}" opacity="${op}"
-          stroke-linecap="round" ${dash ? `stroke-dasharray="${dash}"` : ''}><title>${tip}</title></path>`;
+          stroke-linejoin="round" ${dash ? `stroke-dasharray="${dash}"` : ''}><title>${tip}</title></path>`;
       };
-      s += rl(ROLL.inherited, '#3f5866', 2.2, .95, '3 2',
+      // 两条都画实线（不传 dash）：昨天的路径是灰蓝细线，今天重预测是浅紫细线，
+      // 与主路径（粗紫 + 光晕）在粗细和颜色上已经足够区分，不需要虚线。
+      s += rl(ROLL.inherited, '#7d8b98', 1.4, .75, '',
               `昨天的路径（${ROLL.prev_as_of || ''}，只作对照，不参与今天的预测）`);
-      s += rl(ROLL.fresh, '#8a6db8', 1.8, .9, '2 2',
+      s += rl(ROLL.fresh, '#9b7bc4', 1.4, .7, '',
               '今天的重预测（主路径的另一种画法）');
     }
     const sel = Math.max(0, Math.min(paths.length - 1, d.scenIdx | 0));
