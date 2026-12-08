@@ -360,7 +360,6 @@ function render(d) {
       </div>
       <div class="vline2">
         <span id="tpcap" class="vcap">正在载入未来路径…</span>
-        <button type="button" class="lgbtn" id="lgscenToggle">换一条 ↻</button>
       </div>
     </div>
 
@@ -400,7 +399,7 @@ function render(d) {
       PERIOD === 'd' ? '日线' : (PERIOD === 'm' ? '月线' : '周线')
     } · 比对长度 ${t.L} ${u} · 候选片段 ${d.total || 0} 段 / 去重后 ${d.effN || 0} 段 · 数据截至 ${t.end}</p>`;
   d.scenIdx = SCENIDX;
-  bindBandToggle();
+  bindLegend();
   const tog = document.getElementById('lgscenToggle');
   if (tog) tog.onclick = () => selectScen(SCENIDX + 1);
   const rpback = document.getElementById('rpback');
@@ -469,7 +468,9 @@ function legendHTML(t) {
   return `<span><i style="background:#6b3fa0"></i><b id="lgsimname">融合路径</b>（点线可切换）</span>
     <span><i style="background:repeating-linear-gradient(90deg,#4f6b78 0 5px,transparent 5px 8px)"></i>昨天的路径</span>
     <span><i style="background:repeating-linear-gradient(90deg,#9b7bc4 0 2px,transparent 2px 5px)"></i>今天的重预测</span>
-    <span><i style="background:#cbbfe0"></i>其他可能</span>
+    <span class="lgwrap"><i style="background:#cbbfe0"></i>其他可能${
+      [1, 2, 3].map(i => `<button type="button" class="scenchip${SCENIDX === i ? ' on' : ''}" data-scen="${i}">可能 ${i}</button>`).join('')
+    }<button type="button" class="lgbtn" id="lgscenToggle">换一条 ↻</button></span>
     <span id="lgband" style="display:none"><i style="background:#e6dbf0"></i>检验过的波动范围</span>${real}
     <button type="button" class="lgbtn" id="bandToggle" style="margin-left:auto">看波动带（零漂移）</button>`;
 }
@@ -506,17 +507,27 @@ async function toggleBand() {
       ol.textContent = REND._oneline;
     }
   }
-  const sc = document.getElementById('lgscenToggle');
-  if (sc) sc.style.display = want ? 'none' : '';
   drawMain(document.getElementById('chart1'), REND);
   bindScenClicks();
-  bindBandToggle();
+  refreshLegend();
   paintSimCaption();
 }
 
-function bindBandToggle() {
-  const btn = document.getElementById('bandToggle');
-  if (btn) btn.onclick = toggleBand;
+function bindLegend() {
+  const cyc = document.getElementById('lgscenToggle');
+  if (cyc) cyc.onclick = () => selectScen(SCENIDX + 1);
+  document.querySelectorAll('#legend .scenchip').forEach(b => {
+    b.onclick = () => selectScen(+b.dataset.scen);
+  });
+  const bt = document.getElementById('bandToggle');
+  if (bt) bt.onclick = toggleBand;
+}
+
+// 选中情景 / 切模式后重画图例（顺便刷新哪个小按钮是亮的）
+function refreshLegend() {
+  const lg = document.getElementById('legend');
+  if (lg) lg.innerHTML = legendHTML(REND && REND.target);
+  bindLegend();
 }
 
 // 情景切换：0 = 最有可能的样子（融合/medoid），1..3 = 另外 3 种可能
@@ -580,6 +591,7 @@ function selectScen(i) {
   REND.scenIdx = SCENIDX;
   drawMain(document.getElementById('chart1'), REND);
   bindScenClicks();
+  refreshLegend();
   paintSimCaption();
 }
 
