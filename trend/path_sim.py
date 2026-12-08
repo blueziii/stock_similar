@@ -46,7 +46,8 @@ def sim_path(period, H):
 
 
 # ---------------- 构建：逐期趋势模型 + 逐期残差池 ----------------
-def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True):
+def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True,
+          max_train_rows=260000, max_pool_rows=120000):
     t0 = time.time()
     td = TrendData(period)
     d = td.d
@@ -64,6 +65,16 @@ def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True):
     cut_i = int(didx[np.isin(dates, [cut])].min())
     tr = didx + H <= cut_i
     pool = (didx >= cut_i) & (didx + H < d.T)
+    # 行数上限：日线面板 80 万行 × H 个模型太慢；骨架模型对行数不敏感（已验 IC 不变）
+    rng0 = np.random.default_rng(seed)
+    tr_idx = np.where(tr)[0]
+    if tr_idx.size > max_train_rows:
+        tr_idx = rng0.choice(tr_idx, size=max_train_rows, replace=False)
+    tr = np.zeros(len(didx), dtype=bool); tr[tr_idx] = True
+    pool_idx = np.where(pool)[0]
+    if pool_idx.size > max_pool_rows:
+        pool_idx = rng0.choice(pool_idx, size=max_pool_rows, replace=False)
+    pool = np.zeros(len(didx), dtype=bool); pool[pool_idx] = True
     if verbose:
         print(f"[sim] {period} H={H}：训练 {int(tr.sum())} 行 / 残差池 {int(pool.sum())} 行"
               f"（池子时点 {ud[int(round(n*0.75))]} 起）", flush=True)
