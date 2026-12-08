@@ -49,6 +49,8 @@ FEATURE_GROUP = {
     # --- D：公告事件（业绩预告） ---
     "ev_net90": "D", "ev_cnt90": "D", "ev_pos90": "D", "ev_neg90": "D",
     "ev_net180": "D", "ev_last_sign": "D", "ev_last_str": "D", "ev_days": "D",
+    "ev_fc90": "D", "ev_reduce90": "D", "ev_add90": "D", "ev_buyback90": "D",
+    "ev_unlock90": "D", "ev_contract90": "D", "ev_legal90": "D",
 }
 
 FEATURE_ORDER = list(FEATURE_GROUP.keys())

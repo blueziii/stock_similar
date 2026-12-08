@@ -98,6 +98,78 @@ def normalize(r):
     }
 
 
+# ---------- 第二批：股东增减持（东财结构化报表，含公告时间）----------
+def fetch_holder(start="2019-01-01", end="2026-12-31", page_size=500):
+    rows, page = [], 1
+    while True:
+        q = {
+            "reportName": "RPT_SHARE_HOLDER_INCREASE", "columns": "ALL",
+            "pageNumber": page, "pageSize": page_size,
+            "sortColumns": "NOTICE_DATE", "sortTypes": "-1",
+            "source": "WEB", "client": "WEB",
+            "filter": "(NOTICE_DATE>='%s')(NOTICE_DATE<='%s')" % (start, end),
+        }
+        url = BASE + "?" + urllib.parse.urlencode(q, safe="(),'=")   # '>' '<' 必须转义，否则 400
+        j = get(url)
+        res = j.get("result") or {}
+        data = res.get("data") or []
+        if not data:
+            break
+        rows += data
+        pages = int(res.get("pages") or 1)
+        print(f"  增减持 第 {page}/{pages} 页 +{len(data)}（累计 {len(rows)}）", flush=True)
+        if page >= pages:
+            break
+        page += 1
+        time.sleep(0.15)
+    return rows
+
+
+def normalize_holder(r):
+    sym = r.get("CHANGE_NUM_SYMBOL")
+    try:
+        sym = float(sym)
+    except Exception:
+        return None
+    sign = 1.0 if sym > 0 else -1.0
+    try:
+        rate = abs(float(r.get("CHANGE_RATE") or 0))
+    except Exception:
+        rate = 0.0
+    return {
+        "code6": str(r.get("SECURITY_CODE") or ""),
+        "name": r.get("SECURITY_NAME_ABBR"),
+        "type": "增持" if sign > 0 else "减持",
+        "sign": sign,
+        "strength": round(min(3.0, 0.5 + rate / 2.0), 3),
+        "num": sym,
+        "rate": rate,
+        "ann_date": str(r.get("NOTICE_DATE") or "")[:10],     # 公告时间
+        "end_date": str(r.get("END_DATE") or "")[:10],
+        "source": "eastmoney:RPT_SHARE_HOLDER_INCREASE",
+    }
+
+
+def main_holder(start="2019-01-01", end="2026-12-31"):
+    os.makedirs(OUT_DIR, exist_ok=True)
+    fp = os.path.join(OUT_DIR, "holder.jsonl")
+    rows = fetch_holder(start, end)
+    n = 0
+    seen = set()
+    with open(fp, "w", encoding="utf-8") as f:
+        for r in rows:
+            rec = normalize_holder(r)
+            if not rec or not rec["code6"] or len(rec["code6"]) != 6:
+                continue
+            key = (rec["code6"], rec["ann_date"], rec["type"], rec["num"])
+            if key in seen:
+                continue
+            seen.add(key)
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            n += 1
+    print(f"写入 {fp}：{n} 条（原始 {len(rows)}）")
+
+
 def main(start="2018-01-01"):
     os.makedirs(OUT_DIR, exist_ok=True)
     fp = os.path.join(OUT_DIR, "forecast.jsonl")
@@ -127,5 +199,9 @@ def main(start="2018-01-01"):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--start", default="2018-01-01")
+    ap.add_argument("--holder-only", action="store_true")
     a = ap.parse_args()
-    main(a.start)
+    if a.holder_only:
+        main_holder()
+    else:
+        main(a.start)

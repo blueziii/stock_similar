@@ -27,11 +27,31 @@ sys.path.insert(0, os.path.join(ROOT, "web"))
 from trend.data import TrendData, FEATURE_ORDER  # noqa: E402
 from trend.path_model import nodes_for, make_regressor, predict_path  # noqa: E402
 from trend.model import make_model  # noqa: E402
+from trend.calib import (fit_grouped, apply_grouped, regime_edges,  # noqa: E402
+                         regime_of)
 from trend.events import get_book  # noqa: E402
 from trend import ENGINE_VERSION  # noqa: E402
 
 CACHE_DIR = os.path.join(ROOT, "data", "trend")
 _VAL = {}
+
+
+def intervals_summary(period, H):
+    """读区间验收结果（P3）。没通过就明确返回 enabled=False，附覆盖率证据。"""
+    import json as _json
+    fp = os.path.join(CACHE_DIR, f"path_intervals_{period}_H{H}.json")
+    if not os.path.exists(fp):
+        return dict(enabled=False, status="该档位还没有区间验收记录")
+    try:
+        d = _json.load(open(fp, encoding="utf-8"))
+    except Exception:
+        return dict(enabled=False, status="区间验收文件损坏")
+    v = d.get("verdict") or {}
+    covs = v.get("coverages") or []
+    return dict(enabled=bool(v.get("enabled")),
+                status=("已通过独立验证，可默认开启" if v.get("enabled")
+                        else "未通过独立验证：覆盖率 %s（要求 72~88%%）" % "/".join("%.1f%%" % c for c in covs)),
+                coverages=covs, gains=v.get("gains"), final_node=v.get("final_node"))
 
 
 def _cls_summary(period, H):
@@ -122,11 +142,16 @@ def features_row(td, i, code):
 
 
 def build_cache(td, H=13, seed=0, n_jobs=6, verbose=True):
-    """用全部"标签已成熟"的样本训练路径回归 + 状态分类，存盘。"""
+    """用全部"标签已成熟"的样本训练路径回归 + 状态分类，并固化分组概率标定，存盘。"""
     d = td.d
     P = td.panel(H=H, stride=3)
     X, didx, jidx = P["X"], P["didx"], P["jidx"]
     ok_tr = didx + H <= td.T - 1
+    # 训练段内部切出末尾 20% 时点做概率校准（标签同样成熟）
+    tr_i = didx[ok_tr]
+    thr = float(np.quantile(tr_i, 0.8))
+    fit_mask = ok_tr & (didx < thr)
+    cal_mask = ok_tr & (didx >= thr)
     Xtr = X[ok_tr]
     reg = {}
     for k in nodes_for(H):
@@ -143,12 +168,30 @@ def build_cache(td, H=13, seed=0, n_jobs=6, verbose=True):
         if verbose:
             print(f"  节点 {k}: {int(sel.sum())} 行", flush=True)
     ycls = P["y"][ok_tr]
+    # ---- 分组概率标定（temp+prior，按市场 20 期动量分 5 档）----
+    col_mom = FEATURE_ORDER.index("mkt_mom20")
+    prior = np.bincount(P["y"][fit_mask], minlength=3) / max(1, fit_mask.sum())
+    edges = regime_edges(X[fit_mask][:, col_mom])
+    cal_params = {"global": [1.0, 0.5], "groups": {}}
+    try:
+        cls_tmp = make_model("lgbm", seed=seed, n_jobs=n_jobs)
+        cls_tmp.fit(X[fit_mask], P["y"][fit_mask])
+        p_cal = cls_tmp.predict_proba(X[cal_mask])
+        g_cal = regime_of(X[cal_mask][:, col_mom], edges)
+        cal_params = fit_grouped(p_cal, P["y"][cal_mask], g_cal, prior)
+        if verbose:
+            print(f"  标定：全局 T={cal_params['global'][0]:.2f} λ={cal_params['global'][1]:.2f}，"
+                  f"分组 {len(cal_params['groups'])} 个", flush=True)
+    except Exception as e:
+        if verbose:
+            print("  标定失败，退回默认 λ=0.5：", e)
     cls = make_model("lgbm", seed=seed, n_jobs=n_jobs)
     cls.fit(Xtr, ycls)
-    prior = np.bincount(ycls, minlength=3) / max(1, len(ycls))
     os.makedirs(CACHE_DIR, exist_ok=True)
     import joblib
     joblib.dump(dict(reg=reg, cls=cls, prior=prior, H=H, period=td.period,
+                     cal=cal_params, cal_edges=[float(v) for v in edges],
+                     cal_col=int(col_mom),
                      n_train=len(Xtr),
                      trained_at=time.time(),
                      version=ENGINE_VERSION), cache_path(td.period, H))
@@ -186,10 +229,16 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
         path.append({"step": int(k), "price": round(p0 * float(np.exp(rs[k])), 2),
                      "ret": round(float(np.expm1(rs[k]) * 100), 2)})
     probs = b["cls"].predict_proba(x.reshape(1, -1))[0]
-    # 概率校准（V2.5.1：向训练先验收缩 + 温度），参数取自 calib 的默认经验值
+    # 概率标定：训练时固化的 temp+prior（按市场状态分组），不再用写死的 λ
     pr = b.get("prior")
     prior = np.asarray(pr if pr is not None else [1 / 3, 1 / 3, 1 / 3], dtype=float)
-    probs_cal = 0.5 * probs + 0.5 * prior        # λ=0.5 保守收缩（未逐段标定时不放大自信）
+    cal_all = b.get("cal") or {"global": [1.0, 0.5], "groups": {}}
+    # 分组标定经验证不稳定（V2.6 验收：三折里两折比全局差），所以**只用全局 temp+prior**
+    cal_params = {"global": cal_all["global"], "groups": {}}
+    edges = b.get("cal_edges") or []
+    ci = int(b.get("cal_col", FEATURE_ORDER.index("mkt_mom20")))
+    g = regime_of(np.array([x[ci]]), edges)
+    probs_cal = apply_grouped(probs.reshape(1, -1), g, cal_params, prior)[0]
     cls_i = int(np.argmax(probs_cal))
     return {
         "status": "experimental",
@@ -204,9 +253,15 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
         "trend_state": CLS_NAMES[cls_i],
         "state_proba": {CLS_NAMES[k]: round(float(probs_cal[k]), 3) for k in (0, 1, 2)},
         "state_proba_raw": {CLS_NAMES[k]: round(float(probs[k]), 3) for k in (0, 1, 2)},
+        "calibration": {"method": "temp+prior（全局；分组标定经验证不稳定，未启用）",
+                        "regime": int(g[0]),
+                        "groups_fitted": len(cal_all.get("groups") or {}),
+                        "T": cal_params["global"][0], "lam": cal_params["global"][1]},
         "path": path,
         "nodes": [int(k) for k in nodes],
         "validation": validation_summary(td.period, H),
+        "band": None,                      # 区间默认不下发：未通过验证前不给浅紫带
+        "band_status": intervals_summary(td.period, H),
         "trained_at": time.strftime("%Y-%m-%d", time.localtime(b.get("trained_at", 0))),
     }
 

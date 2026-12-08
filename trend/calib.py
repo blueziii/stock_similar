@@ -49,7 +49,7 @@ def logloss(p, y):
     return float(-np.mean(np.log(p[np.arange(len(y)), y])))
 
 
-def fit_temp(p, y, grid=np.arange(0.5, 4.01, 0.05)):
+def fit_temp(p, y, grid=np.arange(0.5, 6.01, 0.05)):
     best, bd = 1.0, np.inf
     for T in grid:
         b = brier(apply_temp(p, T), y)
@@ -106,3 +106,70 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+# ---------- 按市场状态分组标定 ----------
+def regime_edges(x, n=5):
+    """用训练集的分布切分位（x = 当时的市场动量类特征），返回分位点。"""
+    x = np.asarray(x, dtype=float)
+    x = x[np.isfinite(x)]
+    if len(x) < 1000:
+        return np.array([])
+    qs = np.linspace(0, 1, n + 1)[1:-1]
+    return np.quantile(x, qs)
+
+
+def regime_of(x, edges):
+    """0..n-1 组号；edges 为空则全归 0。"""
+    if edges is None or len(edges) == 0:
+        return np.zeros(len(x), dtype=int)
+    return np.searchsorted(edges, np.asarray(x, dtype=float), side="right").astype(int)
+
+
+def fit_grouped(p_cal, y_cal, g_cal, prior, min_n=3000,
+                grid_t=np.arange(0.6, 6.01, 0.1), grid_l=np.arange(0.0, 0.96, 0.05)):
+    """全局 + 分组标定参数。分组样本不足时回退到全局参数。"""
+    T0, _ = fit_temp(p_cal, y_cal, grid=grid_t)
+    l0, _ = fit_prior_lam(p_cal, y_cal, prior, grid=grid_l)
+    params = {"global": [float(T0), float(l0)], "groups": {}}
+    for g in np.unique(g_cal):
+        s = g_cal == g
+        if s.sum() < min_n:
+            continue
+        Tg, _ = fit_temp(p_cal[s], y_cal[s], grid=grid_t)
+        lg, _ = fit_prior_lam(p_cal[s], y_cal[s], prior, grid=grid_l)
+        params["groups"][int(g)] = [float(Tg), float(lg)]
+    return params
+
+
+def apply_grouped(p, g, params, prior):
+    """先温度缩放，再向先验收缩；按组取参数，缺组回退全局。"""
+    p = np.asarray(p, dtype=float)
+    g = np.asarray(g, dtype=int)
+    T = np.full(len(p), params["global"][0])
+    lam = np.full(len(p), params["global"][1])
+    for gi, (Tg, lg) in (params.get("groups") or {}).items():
+        m = g == gi
+        T[m], lam[m] = Tg, lg
+    out = np.empty_like(p)
+    for t in np.unique(T):
+        m = T == t
+        out[m] = _softmax(np.log(np.clip(p[m], 1e-6, 1.0)) / t)
+    for l in np.unique(lam):
+        m = lam == l
+        out[m] = (1 - l) * out[m] + l * np.asarray(prior)[None, :]
+    return out
+
+
+def compare_calibration(p_cal, y_cal, g_cal, prior, p_te, y_te, g_te):
+    """在测试段对比：未校准 / 全局 temp+prior / 分组 temp+prior。"""
+    out = {"raw": brier(p_te, y_te),
+           "prior_only": brier(np.tile(prior, (len(y_te), 1)), y_te)}
+    glob_params = {"global": [float(fit_temp(p_cal, y_cal)[0]),
+                             float(fit_prior_lam(p_cal, y_cal, prior)[0])], "groups": {}}
+    out["global"] = brier(apply_grouped(p_te, g_te, glob_params, prior), y_te)
+    grp = fit_grouped(p_cal, y_cal, g_cal, prior)
+    out["grouped"] = brier(apply_grouped(p_te, g_te, grp, prior), y_te)
+    out["params"] = grp
+    out["n_groups"] = 1 + len(grp["groups"])
+    return out

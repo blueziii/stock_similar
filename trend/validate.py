@@ -26,7 +26,7 @@ sys.path.insert(0, ROOT)
 
 from trend.data import TrendData, CLS_NAMES, FEATURE_GROUP  # noqa: E402
 from trend.model import fit_predict, HAS_LGB  # noqa: E402
-from trend.calib import calibrate  # noqa: E402
+from trend.calib import calibrate, compare_calibration, regime_edges, regime_of  # noqa: E402
 from trend import ENGINE_VERSION  # noqa: E402
 
 OUT = os.path.join(ROOT, "data", "trend")
@@ -86,11 +86,11 @@ def macro_f1_of(y, p):
 
 
 def run(period="w", H=13, stride=2, folds=3, model="lgbm", tau_c=0.5,
-        min_train_dates=8, seed=0, smoke=False, save=True):
+        min_train_dates=8, seed=0, smoke=False, save=True, min_hist=80):
     t0 = time.time()
     td = TrendData(period)
     print(f"[{ENGINE_VERSION}] {period} 周期，目标 {H} 期，stride {stride}，模型 {model}")
-    P = td.panel(H=H, stride=stride, tau_c=tau_c)
+    P = td.panel(H=H, stride=stride, tau_c=tau_c, min_hist=min_hist)
     X, y, dates, didx = P["X"], P["y"], P["dates"], P["didx"]
     feats = P["features"]
     udates = sorted(set(dates.tolist()))
@@ -163,12 +163,23 @@ def run(period="w", H=13, stride=2, folds=3, model="lgbm", tau_c=0.5,
                                             X[cal_mask][:, cols_best], seed=seed)
                 p_best = fold["_pABCD"] if best_key == "ABCD" else fold["_test_p"]
                 calres = calibrate(p_cal_only, y[cal_mask], p_best, y[te_mask])
+                # 分组标定：按「当时的市场 20 期动量」分 5 档（分位点只用训练段）
+                col_mom = feats.index("mkt_mom20") if "mkt_mom20" in feats else 0
+                edges = regime_edges(X[fit_mask][:, col_mom])
+                g_cal = regime_of(X[cal_mask][:, col_mom], edges)
+                g_te = regime_of(X[te_mask][:, col_mom], edges)
+                prior_tr = np.bincount(y[fit_mask], minlength=3) / max(1, fit_mask.sum())
+                gc = compare_calibration(p_cal_only, y[cal_mask], g_cal, prior_tr,
+                                         p_best, y[te_mask], g_te)
+                calres["grouped"] = dict(brier=gc["grouped"], n_groups=gc["n_groups"],
+                                         params=gc["params"], edges=[float(x) for x in edges])
                 fold["calibration"] = dict(group=best_key, **calres)
                 line.append("    概率校准（" + best_key + "）："
                             f"raw Brier={calres['raw']['brier']:.4f} → "
                             f"temp={calres['temp']['brier']:.4f} / "
                             f"prior={calres['prior']['brier']:.4f} / "
-                            f"temp+prior={calres['temp+prior']['brier']:.4f}"
+                            f"temp+prior={calres['temp+prior']['brier']:.4f} / "
+                            f"分组={gc['grouped']:.4f}（{gc['n_groups']} 组）"
                             f"　先验基准={calres['prior_only']['brier']:.4f}"
                             f"　(T={calres['params']['T']:.2f}, λ={calres['params']['lam']:.2f})")
         except Exception as e:
@@ -215,9 +226,10 @@ if __name__ == "__main__":
     ap.add_argument("--model", default="lgbm")
     ap.add_argument("--tau-c", type=float, default=0.5)
     ap.add_argument("--smoke", action="store_true")
+    ap.add_argument("--min-hist", type=int, default=80)
     a = ap.parse_args()
     if a.smoke:
         run(period="w", H=13, stride=6, folds=2, model="logit", min_train_dates=6, save=False)
     else:
         run(period=a.period, H=a.H, stride=a.stride, folds=a.folds, model=a.model,
-            tau_c=a.tau_c)
+            tau_c=a.tau_c, min_hist=a.min_hist)

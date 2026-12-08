@@ -75,11 +75,11 @@ def build_targets(td, P, H):
     return out
 
 
-def run(period="w", H=13, stride=3, folds=3, seed=0, smoke=False, save=True, n_jobs=6):
+def run(period="w", H=13, stride=3, folds=3, seed=0, smoke=False, save=True, n_jobs=6, min_hist=80):
     t0 = time.time()
     td = TrendData(period)
     print(f"[{ENGINE_VERSION}] Trend Path：{period} 周期，目标 {H} 期，节点 {nodes_for(H)}")
-    P = td.panel(H=H, stride=stride)
+    P = td.panel(H=H, stride=stride, min_hist=min_hist)
     X, didx, dates = P["X"], P["didx"], P["dates"]
     Y = build_targets(td, P, H)
     udates = sorted(set(dates.tolist()))
@@ -187,8 +187,9 @@ if __name__ == "__main__":
     ap.add_argument("--stride", type=int, default=3)
     ap.add_argument("--folds", type=int, default=3)
     ap.add_argument("--smoke", action="store_true")
+    ap.add_argument("--min-hist", type=int, default=80)
     a = ap.parse_args()
     if a.smoke:
         run(period="w", H=13, stride=8, folds=2, save=False, n_jobs=4)
     else:
-        run(period=a.period, H=a.H, stride=a.stride, folds=a.folds)
+        run(period=a.period, H=a.H, stride=a.stride, folds=a.folds, min_hist=a.min_hist)
