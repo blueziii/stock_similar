@@ -960,6 +960,12 @@ function drawMain(el, d) {
     const stepLab = Math.max(1, Math.round(nodes.length / 4));
     const lastNx = X(nodes[nodes.length - 1].step);
     let lblX = -1e9, ord = 0;
+    let hiNode = nodes[0];
+    nodes.forEach(q => { if (q.price > hiNode.price) hiNode = q; });
+    s += `<circle cx="${X(hiNode.step)}" cy="${Y(hiNode.price)}" r="3.6" fill="#8e44ad"
+      stroke="#fff" stroke-width="1.6"><title>这条路径最高 ${hiNode.price}（第 ${hiNode.step} ${d.unit}）</title></circle>`;
+    s += `<text x="${X(hiNode.step)}" y="${Y(hiNode.price) - 13}" font-size="10.5" fill="#6b3b8f"
+      text-anchor="middle" font-variant-numeric="tabular-nums">最高 ${hiNode.price.toFixed(2)}</text>`;
     nodes.forEach((q, i) => {
       const cx = X(q.step), cy = Y(q.price);
       const tip = `${q.date || ''}  第 ${q.step} ${d.unit}  价 ${q.price}  ${q.ret > 0 ? '+' : ''}${q.ret}%`;
@@ -1016,6 +1022,13 @@ function drawMain(el, d) {
         font-size="10.5" fill="#8e44ad" text-anchor="${isLast ? 'end' : 'middle'}"
         font-variant-numeric="tabular-nums">${pct > 0 ? '+' : ''}${pct.toFixed(1)}%</text>`;
     });
+    // 最高点：加一个点并标出手数
+    let hi = cur[0];
+    cur.forEach(q => { if (q.price > hi.price) hi = q; });
+    s += `<circle cx="${X(hi.step)}" cy="${Y(hi.price)}" r="3.6" fill="#8e44ad" stroke="#fff" stroke-width="1.6">
+      <title>这条路径最高 ${hi.price}（${((hi.price / first.price - 1) * 100).toFixed(1)}%，第 ${hi.step} ${d.unit}）</title></circle>`;
+    s += `<text x="${X(hi.step)}" y="${Y(hi.price) - 13}" font-size="10.5" fill="#6b3b8f"
+      text-anchor="middle" font-variant-numeric="tabular-nums">最高 ${hi.price.toFixed(2)}</text>`;
     s += `<circle cx="${X(last.step)}" cy="${Y(last.price)}" r="3.2" fill="#8e44ad" class="pulseNode">
       <title>${paths[sel].name} 终点 ${last.price}（${((last.price / first.price - 1) * 100).toFixed(1)}%）</title></circle>`;
   }
