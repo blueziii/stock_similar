@@ -85,6 +85,94 @@ def market_status(period, H):
 
 
 _SCEN = {}
+_XSEC = {}          # (period,H,date) → 全市场各节点分数矩阵，供"相对强弱分位"用
+
+
+def _xsec_scores(td, i, b, nodes, verbose=False):
+    """给定日期，算出**全市场**每只股票在每个节点的模型分数（截面分位要用到）。"""
+    key = (td.period, b.get("H"), str(td.d.dates[i]))
+    if key in _XSEC:
+        return _XSEC[key]
+    d = td.d
+    N = td.N
+    k_of = td.p2.k_of
+    mf = td.market_feats(i)
+    inf = td.industry_feats(i, k_of)
+    sf = td.stock_feats(i, k_of)
+    book = get_book()
+    Xall = np.full((N, len(FEATURE_ORDER)), np.nan, dtype=np.float32)
+    for c_, name in enumerate(FEATURE_ORDER):
+        if name in mf:
+            Xall[:, c_] = mf[name]
+        elif name in inf:
+            Xall[:, c_] = inf[name]
+        elif name.startswith("ev_"):
+            continue          # 事件特征下面单独按股票填
+        else:
+            v = sf.get(name)
+            if v is not None:
+                Xall[:, c_] = v
+    if book.ok:
+        ev_cols = {n: c_ for c_, n in enumerate(FEATURE_ORDER) if n.startswith("ev_")}
+        asof = d.dates[i]
+        for j_, code_ in enumerate(d.codes):
+            f = book.features(code_, asof)
+            for nm, val in f.items():
+                col = ev_cols.get(nm)
+                if col is not None:
+                    Xall[j_, col] = val
+    scores = np.full((len(nodes), N), np.nan, dtype=np.float32)
+    for ci_, k in enumerate(nodes):
+        mdl = b["reg"].get(int(k))
+        if mdl is not None:
+            scores[ci_] = mdl.predict(Xall)
+    _XSEC[key] = (scores, Xall)
+    return _XSEC[key]
+
+
+def rank_percentile(td, i, b, nodes, code):
+    """目标股票在每个节点的**截面分位**（0~100，越高=预计相对越强）。"""
+    nodes = sorted(b["reg"].keys())        # 用缓存里真实存在的节点，避免出现 None
+    try:
+        scores, _ = _xsec_scores(td, i, b, nodes)
+        j = int(td.d.idx[code])
+        out = [{"step": 0, "pct": 50.0}]
+        for ci_, k in enumerate(nodes):
+            row = scores[ci_]
+            ok = np.isfinite(row)
+            if ok.sum() < 50:
+                out.append({"step": int(k), "pct": None})
+                continue
+            v = row[j]
+            pct = float(np.mean(row[ok] < v) * 100) if np.isfinite(v) else None
+            out.append({"step": int(k), "pct": round(pct, 1) if pct is not None else None})
+        return out
+    except Exception:
+        return None
+
+
+def cond_scenarios(td, i, nodes, p0, rs, sig_m=None):
+    """条件价格情景：给定三种大盘假设（强/中/弱），个股超额叠加假设的市场漂移。
+
+    市场漂移 = ±1σ_m·√k（σ_m 用 as_of 之前 20 期市场波动），**这是假设，不是预测**。
+    """
+    try:
+        m = np.asarray(td.p2.mkt_lg, dtype=float)
+        lo = max(0, i - 20)
+        sig = float(np.nanstd(np.diff(m[lo:i + 1]))) if i - lo > 5 else 0.0
+    except Exception:
+        sig = 0.0
+    out = []
+    for name, mult in (("市场偏强", 1.0), ("市场中性", 0.0), ("市场偏弱", -1.0)):
+        path = [{"step": 0, "price": round(p0, 2)}]
+        for k in nodes:
+            drift = mult * sig * np.sqrt(int(k))
+            path.append({"step": int(k), "price": round(p0 * float(np.exp(rs[k] + drift)), 2)})
+        out.append({"name": name, "sigma_mult": mult,
+                    "market_drift_pct": round(float(np.expm1(mult * sig * np.sqrt(max(nodes)))) * 100, 1),
+                    "path": path})
+    return out, dict(sigma_per_period=round(sig * 100, 2),
+                     note="三条线是「假设大盘强/中/弱」下的条件情景，不是模型对大盘的预测，也不是概率")
 
 
 def scenarios(period, H, code, as_of, nodes, p0, n_show=6):
@@ -422,6 +510,8 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
     mkt_stat = market_status(td.period, H)
     scen_paths, scen_meta = ((None, None) if not _sw("TREND_PATH_SCEN")
                             else scenarios(td.period, H, code, str(d.dates[i]), nodes, p0))
+    rank_pct = rank_percentile(td, i, b, nodes, code)
+    cond_scen, cond_meta = cond_scenarios(td, i, nodes, p0, rs)
     probs = b["cls"].predict_proba(x.reshape(1, -1))[0]
     # 概率标定：训练时固化的 temp+prior（按市场状态分组），不再用写死的 λ
     pr = b.get("prior")
@@ -458,6 +548,9 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
         "path": path,
         "nodes": [int(k) for k in nodes],
         "validation": validation_summary(td.period, H),
+        "rank_pct": rank_pct,                 # 模式 A：相对强弱分位（0~100，右轴）
+        "cond_scenarios": cond_scen,          # 模式 B：市场强/中/弱 三种条件价格情景
+        "cond_note": (cond_meta or {}).get("note"),
         "market": mkt_stat,
         "scenarios": scen_paths,
         "scenario_note": (scen_meta or {}).get("note"),

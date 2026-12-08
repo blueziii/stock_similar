@@ -467,7 +467,8 @@ function render(d) {
         <div id="chart1"></div>
         <div class="legend">
           <span><i style="background:#c0392b"></i>阳线</span><span><i style="background:#1e8449"></i>阴线</span>
-          <span><i style="background:#8e44ad"></i>趋势模型预测路径</span>
+          <span><i style="background:#8e44ad"></i>相对强弱分位（0~100，右轴）</span>
+          <span><i style="background:#c0392b"></i><i style="background:#8a8a8a"></i><i style="background:#1e8449"></i>条件情景：市场强/中/弱（非概率）</span>
           <span><i style="background:#c0392b"></i>相似片段结局 25~75 分位（历史参考，与紫线同期）</span>
           <span><i style="background:#f0c9c4"></i>相似片段结局 10~90 分位</span>
           <span id="lgscen" style="display:none"><i style="background:#d9c6e8"></i>情景轨迹（残差重抽样，非概率）</span>
@@ -553,10 +554,10 @@ async function loadTrendPath() {
     if (LASTV2) { const dt2 = document.getElementById('v2detail'); if (dt2) dt2.innerHTML = v2detail(LASTV2); }
     if (cap) {
       const V2 = j.validation || {};
-      cap.innerHTML = `左：你选的 ${REND.target.L} ${REND.unit}真实K线　右：<b>紫色实线=趋势模型预测路径</b>`
-        + `（${Math.max(0, j.path.length - 1)} 个预测节点，悬停可见日期与幅度）　`
-        + `<span style="color:#b03a3a">截面超额口径：水平按随机游走，只表达相对全市场的强弱`
-        + (V2.ic_mean != null ? `（样本外 IC ${V2.ic_mean.toFixed(3)}）` : '') + `</span>`;
+      cap.innerHTML = `左：你选的 ${REND.target.L} ${REND.unit}真实K线　`
+        + `右：<b>紫线=相对强弱分位</b>（0~100，右轴；越高=预计比越多股票强），`
+        + `<b>三条虚线=假设大盘强/中/弱时的价格情景</b>（非概率、非预测）`
+        + (V2.ic_mean != null ? `　样本外 RankIC ${V2.ic_mean.toFixed(3)}` : '');
     }
   } catch (e) {
     hideChartLoad();
@@ -727,7 +728,7 @@ function candles(bars, X, Y, bw) {  let s = '';
 }
 function drawMain(el, d) {
   const L = d.target.L, H = d.horizon, bars = d.target.ohlc || [], fc = d.forecast || {};
-  const W = 1280, HH = 470, pad = {l: 62, r: 50, t: 16, b: 34};
+  const W = 1280, HH = 470, pad = {l: 62, r: 78, t: 16, b: 34};
   const xmin = -(L - 1), xmax = H;
   let ys = [];
   bars.forEach(b => { if (b) ys.push(b[1], b[2]); });
@@ -735,6 +736,7 @@ function drawMain(el, d) {
   if (tp) {
     tp.forEach(q => ys.push(q.price));
     if (d.trendpath.band) d.trendpath.band.forEach(q => ys.push(q.lo, q.hi));
+    (d.trendpath.cond_scenarios || []).forEach(sc => (sc.path || []).forEach(q => ys.push(q.price)));
   }
   if (fc['10'] && d.showAnalog) ys.push(...fc['10'], ...fc['90']);
   (d.target.real || []).forEach(b => { if (b) ys.push(b[1], b[2]); });
@@ -776,6 +778,17 @@ function drawMain(el, d) {
     }
   }
   s += candles(bars, i => X(xmin+i), Y, Math.max(1.5, step*.66));
+  if (tp && d.trendpath.cond_scenarios) {
+    const COL = { '市场偏强': '#c0392b', '市场中性': '#8a8a8a', '市场偏弱': '#1e8449' };
+    d.trendpath.cond_scenarios.forEach(sc => {
+      const pp = sc.path || [];
+      if (pp.length < 2) return;
+      let dp3 = `M ${X(pp[0].step)} ${Y(pp[0].price)}`;
+      for (let i = 1; i < pp.length; i++) dp3 += ` L ${X(pp[i].step)} ${Y(pp[i].price)}`;
+      s += `<path d="${dp3}" fill="none" stroke="${COL[sc.name] || '#8a8a8a'}" stroke-width="1.3"
+        stroke-dasharray="5 4" opacity=".7"><title>${sc.name}（条件情景，非概率）</title></path>`;
+    });
+  }
   if (tp && d.trendpath.scenarios) {
     d.trendpath.scenarios.forEach(sc => {
       if (!sc || sc.length < 2) return;
@@ -848,6 +861,27 @@ function drawMain(el, d) {
   }
   s += gapMarks(bars, i => X(xmin + i), Y, d.unit);
   // 真实后续
+  // ---- 模式 A：相对强弱分位（0~100，右轴）----
+  if (tp && d.trendpath.rank_pct) {
+    const rp = d.trendpath.rank_pct.filter(q => q.pct != null);
+    if (rp.length > 1) {
+      const Y2 = v => scale(v, [0, 100], [HH - pad.b, pad.t]);
+      [0, 25, 50, 75, 100].forEach(v => {
+        s += `<text x="${W - pad.r + 34}" y="${Y2(v) + 3.5}" font-size="9.5" fill="#a97fc4"
+          text-anchor="start">${v}</text>`;
+      });
+      s += `<text x="${W - pad.r + 34}" y="${pad.t - 4}" font-size="9.5" fill="#8e44ad">分位</text>`;
+      let dp4 = `M ${X(rp[0].step)} ${Y2(rp[0].pct)}`;
+      for (let i = 1; i < rp.length; i++) dp4 += ` L ${X(rp[i].step)} ${Y2(rp[i].pct)}`;
+      s += `<path d="${dp4}" fill="none" stroke="#8e44ad" stroke-width="2.2" opacity=".95"
+        stroke-dasharray="0"/>`;
+      rp.forEach(q => { s += `<circle cx="${X(q.step)}" cy="${Y2(q.pct)}" r="2.2" fill="#8e44ad">
+        <title>${q.step} 期：相对强弱分位 ${q.pct}</title></circle>`; });
+      const last = rp[rp.length - 1];
+      s += `<text x="${X(last.step) - 2}" y="${Y2(last.pct) - 8}" font-size="10.5" fill="#8e44ad"
+        text-anchor="end">${last.pct.toFixed(0)} 分位</text>`;
+    }
+  }
   const realBars = (d.target.real || []);
   const realOk = d.target.later && realBars.some(b => b);
   if (realOk) {
