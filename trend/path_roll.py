@@ -114,8 +114,11 @@ def inherit_full(prev, p0_new, elapsed=1):
     这里把整条都给出：step = s - elapsed，于是它从 -elapsed（昨天的位置）一直画到
     原长度 - elapsed，和今天的路径在同一个坐标系里首尾相接。
 
-    价格仍按"相对昨天 p0 的对数收益 × 今天 p0"重新对齐，所以已经走完的那一段会与
-    真实 K 线有偏差：这个偏差正是"昨天预测错了多少"，看得见反而有用。
+    **价格用原始绝对价，不按今天的收盘价重新对齐。**
+    `inherit()` 会重新对齐（`× 今天p0 / 昨天p0`），那是因为它只剩"未来段"、起点就是今天；
+    但完整版带着已经走完的历史段，历史段必须落在当时的真实价位上，否则整条线会平移、
+    与 K 线错位（-elapsed 处的价格会变成今天的价，而不是昨天的价）。
+    p0_new 参数保留只为签名兼容，这里不使用。
     """
     path = prev.get("path") or []
     p0_old = float(prev.get("p0") or 0)
@@ -131,8 +134,7 @@ def inherit_full(prev, p0_new, elapsed=1):
             continue
         if pr <= 0:
             continue
-        r = float(np.log(pr / p0_old))
-        out.append({"step": s - el, "price": round(float(p0_new * np.exp(r)), 2)})
+        out.append({"step": s - el, "price": round(pr, 2)})
     return out
 
 

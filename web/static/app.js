@@ -617,10 +617,19 @@ function paintSimCaption() {
   const R = tp.roll || null;
   let extra = '';
   if (R && R.has_prev) {
-    // 昨天的路径不再参与生成，只作对照：这里说清它的角色，避免被误读成"继承权重"
-    extra = `　· 灰蓝细实线=昨天的路径（<b>只作对照，不参与今天的预测</b>）`
-      + `，浅紫细实线=今天的重预测`
-      + (R.dev_pct != null ? `（昨天那一期偏了 ${R.dev_pct}%）` : '');
+    // 昨天的路径不再参与生成，只作对照：这里说清它的角色，避免被误读成"继承权重"。
+    // 同时把"它当时预测今天多少、实际多少"写出来——否则这条线和紫线分开一大截，
+    // 看起来像坐标没对齐，其实是昨天那次预测就错了（sz300979 那次错了 25%）。
+    const inh0 = ((R.inherited_full || []).find(q => q.step === 0)) || null;
+    const pNow = tp.current_price;
+    let gapTxt = '';
+    if (inh0 && pNow) {
+      const gp = (pNow / inh0.price - 1) * 100;
+      gapTxt = `；它当时预测今天 <b>${inh0.price.toFixed(2)}</b>，实际 <b>${pNow.toFixed(2)}</b>，`
+        + `${gp >= 0 ? '偏低' : '偏高'} ${Math.abs(gp).toFixed(1)}%`;
+    }
+    extra = `　· 灰蓝细实线=昨天的路径（<b>只作对照，不参与今天的预测</b>${gapTxt}）`
+      + `，浅紫细实线=今天的重预测`;
   } else if (R) {
     extra = `　· 首次查看，今天这条完全是重预测结果`;
   }
@@ -1154,10 +1163,25 @@ function drawMain(el, d) {
       // 原长-elapsed 就结束，看起来是"不完整/断了"。完整版有起点有终点。
       const inh = (ROLL.inherited_full && ROLL.inherited_full.length > 1)
         ? ROLL.inherited_full : ROLL.inherited;
+      const inh0 = (inh || []).find(q => q.step === 0);
+      const pNow = d.trendpath.current_price;
+      let gap = '';
+      if (inh0 && pNow) {
+        const gp = (pNow / inh0.price - 1) * 100;
+        gap = `；它当时预测今天 ${inh0.price.toFixed(2)}，实际 ${pNow.toFixed(2)}，`
+          + `${gp >= 0 ? '偏低' : '偏高'} ${Math.abs(gp).toFixed(1)}%`;
+      }
       s += rl(inh, '#7d8b98', 1.4, .75, '',
-              `昨天的路径（${ROLL.prev_as_of || ''} 那次的完整预测，只作对照，不参与今天的预测）`);
+              `昨天的路径（${ROLL.prev_as_of || ''} 那次的完整预测，只作对照，不参与今天的预测${gap}）`);
       s += rl(ROLL.fresh, '#9b7bc4', 1.4, .7, '',
               '今天的重预测（主路径的另一种画法）');
+      // 在"今天"这条竖线上点一个空心圆：昨天预测今天会到这里。
+      // 有了这个点，读者能看出两条线分开是"预测错了"，而不是"坐标画错了"。
+      if (inh0) {
+        s += `<circle cx="${X(0)}" cy="${Y(inh0.price)}" r="2.8" fill="none"
+          stroke="#7d8b98" stroke-width="1.4" opacity=".9"><title>昨天预测的今天：${
+          inh0.price.toFixed(2)}${pNow ? `（实际 ${pNow.toFixed(2)}）` : ''}</title></circle>`;
+      }
     }
     const sel = Math.max(0, Math.min(paths.length - 1, d.scenIdx | 0));
     const line = (arr, col, w, op, idx) => {
