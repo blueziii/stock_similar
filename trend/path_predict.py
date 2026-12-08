@@ -14,6 +14,7 @@
 """
 import os
 import sys
+import glob
 import json
 import time
 
@@ -140,6 +141,49 @@ def cache_path(period, H):
     return os.path.join(CACHE_DIR, f"path_cache_{period}_{H}.pkl")
 
 
+def _panel_sig(period, H, stride, min_hist):
+    """面板缓存的指纹：周期/目标/步长/特征集/事件文件大小与时间。"""
+    import hashlib
+    ev = []
+    for fp in sorted(glob.glob(os.path.join(ROOT, "data", "events", "*.jsonl"))):
+        try:
+            st = os.stat(fp)
+            ev.append(f"{os.path.basename(fp)}:{st.st_size}:{int(st.st_mtime)}")
+        except OSError:
+            pass
+    key = "|".join([period, str(H), str(stride), str(min_hist),
+                    ",".join(FEATURE_ORDER), ";".join(ev)])
+    return hashlib.md5(key.encode("utf-8")).hexdigest()[:12]
+
+
+def load_or_build_panel(td, H, stride, min_hist, verbose=False):
+    """面板落盘缓存：特征工程要 18s 左右，重复构建没必要。"""
+    sig = _panel_sig(td.period, H, stride, min_hist)
+    fp = os.path.join(CACHE_DIR, f"panel_{td.period}_{H}_{stride}_{sig}.npz")
+    if os.path.exists(fp):
+        try:
+            z = np.load(fp, allow_pickle=True)
+            if verbose:
+                print(f"  面板缓存命中 {os.path.basename(fp)}", flush=True)
+            return dict(X=z["X"], y=z["y"], dates=z["dates"], didx=z["didx"],
+                        jidx=z["jidx"], codes=z["codes"], features=list(z["features"]),
+                        groups=z["groups"].item())
+        except Exception:
+            pass
+    P = td.panel(H=H, stride=stride, min_hist=min_hist)
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        np.savez(fp, X=P["X"], y=P["y"], dates=P["dates"], didx=P["didx"], jidx=P["jidx"],
+                 codes=P["codes"], features=np.array(P["features"]),
+                 groups=np.array(P["groups"], dtype=object))
+        if verbose:
+            print(f"  面板已缓存 {os.path.basename(fp)}", flush=True)
+    except Exception as e:
+        if verbose:
+            print("  面板缓存写入失败：", e)
+    return P
+
+
 def _future_label(last_label, k, period):
     """把"最后一根 K 线的标签"往后推 k 期，得到预测节点的日期（未来没有真实 K 线）。"""
     import datetime
@@ -194,7 +238,8 @@ def build_cache(td, H=13, seed=0, n_jobs=6, verbose=True, stride=None, dense=Tru
     d = td.d
     if stride is None:
         stride = {"d": 10, "w": 3, "m": 1}.get(td.period, 3)
-    P = td.panel(H=H, stride=stride, min_hist=min(80, max(40, H)))
+    mh = min(80, max(40, H))
+    P = load_or_build_panel(td, H, stride, mh, verbose=verbose)
     X, didx, jidx = P["X"], P["didx"], P["jidx"]
     ok_tr = didx + H <= td.T - 1
     # 训练段内部切出末尾 20% 时点做概率校准（标签同样成熟）
@@ -228,9 +273,9 @@ def build_cache(td, H=13, seed=0, n_jobs=6, verbose=True, stride=None, dense=Tru
     edges = regime_edges(X[fit_mask][:, col_mom])
     cal_params = {"global": [1.0, 0.5], "groups": {}}
     try:
-        cls_tmp = make_model("lgbm", seed=seed, n_jobs=n_jobs)
-        cls_tmp.fit(X[fit_mask], P["y"][fit_mask])
-        p_cal = cls_tmp.predict_proba(X[cal_mask])
+        cls_fit = make_model("lgbm", seed=seed, n_jobs=n_jobs)
+        cls_fit.fit(X[fit_mask], P["y"][fit_mask])
+        p_cal = cls_fit.predict_proba(X[cal_mask])
         g_cal = regime_of(X[cal_mask][:, col_mom], edges)
         cal_params = fit_grouped(p_cal, P["y"][cal_mask], g_cal, prior)
         if verbose:
@@ -239,8 +284,11 @@ def build_cache(td, H=13, seed=0, n_jobs=6, verbose=True, stride=None, dense=Tru
     except Exception as e:
         if verbose:
             print("  标定失败，退回默认 λ=0.5：", e)
-    cls = make_model("lgbm", seed=seed, n_jobs=n_jobs)
-    cls.fit(Xtr, ycls)
+    # 直接用拟合段上的那个分类器：cal 段对它是纯样本外，标定不脏；省掉一次全量训练
+    cls = locals().get("cls_fit")
+    if cls is None:
+        cls = make_model("lgbm", seed=seed, n_jobs=n_jobs)
+        cls.fit(Xtr, ycls)
     os.makedirs(CACHE_DIR, exist_ok=True)
     import joblib
     joblib.dump(dict(reg=reg, cls=cls, prior=prior, H=H, period=td.period,

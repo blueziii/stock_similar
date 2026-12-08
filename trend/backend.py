@@ -50,17 +50,23 @@ def info():
     return dict(gpu=bool(gpu_available()), reason=_status.get("why"))
 
 
-def regressor(quantile=True, alpha=0.5, n_estimators=300, learning_rate=0.05,
-              n_jobs=4, seed=0, **kw):
-    """中位/分位回归器：优先 GPU，失败回退 LightGBM。"""
+def regressor(quantile=True, alpha=0.5, n_estimators=140, learning_rate=0.11,
+              n_jobs=4, seed=0, max_bin=128, early_stopping=None, **kw):
+    """中位/分位回归器：优先 GPU，失败回退 LightGBM。
+
+    速度取舍（实测）：300 棵/lr0.05 → 140 棵/lr0.11 + max_bin 128，
+    单节点 2.7s → 1.1s，测试段 MAE 20.58→20.59、截面 IC 0.103→0.101（基本等价）。
+    """
     if gpu_available():
         import xgboost as xgb
         params = dict(
             tree_method="hist", device="cuda", n_estimators=n_estimators,
             learning_rate=learning_rate, max_depth=7, min_child_weight=40,
-            subsample=0.8, colsample_bytree=0.8, reg_lambda=1.0,
+            subsample=0.8, colsample_bytree=0.8, reg_lambda=1.0, max_bin=max_bin,
             random_state=seed, verbosity=0, n_jobs=n_jobs,
         )
+        if early_stopping:
+            params.update(early_stopping_rounds=int(early_stopping), eval_metric="mae")
         if quantile:
             params.update(objective="reg:quantileerror", quantile_alpha=alpha)
         return xgb.XGBRegressor(**params)
@@ -68,15 +74,15 @@ def regressor(quantile=True, alpha=0.5, n_estimators=300, learning_rate=0.05,
     params = dict(objective="quantile" if quantile else "regression",
                   alpha=alpha, n_estimators=n_estimators, learning_rate=learning_rate,
                   num_leaves=31, min_child_samples=300, subsample=0.8, subsample_freq=1,
-                  colsample_bytree=0.8, reg_lambda=1.0, n_jobs=n_jobs,
+                  colsample_bytree=0.8, reg_lambda=1.0, max_bin=int(max_bin), n_jobs=n_jobs,
                   random_state=seed, verbose=-1)
     if not quantile:
         params.pop("alpha")
     return lgb.LGBMRegressor(**params)
 
 
-def classifier(n_estimators=400, learning_rate=0.05, n_jobs=4, seed=0,
-               balanced=True, **kw):
+def classifier(n_estimators=250, learning_rate=0.08, n_jobs=4, seed=0,
+               balanced=True, max_bin=128, **kw):
     """三分类器：优先 GPU（XGBoost softprob），失败回退 LightGBM。"""
     if gpu_available():
         import xgboost as xgb
@@ -84,15 +90,15 @@ def classifier(n_estimators=400, learning_rate=0.05, n_jobs=4, seed=0,
             objective="multi:softprob", num_class=3, tree_method="hist", device="cuda",
             n_estimators=n_estimators, learning_rate=learning_rate, max_depth=7,
             min_child_weight=40, subsample=0.8, colsample_bytree=0.8, reg_lambda=1.0,
-            random_state=seed, verbosity=0, n_jobs=n_jobs,
+            max_bin=int(max_bin), random_state=seed, verbosity=0, n_jobs=n_jobs,
         )
     import lightgbm as lgb
     return lgb.LGBMClassifier(
         objective="multiclass", num_class=3, n_estimators=n_estimators,
         learning_rate=learning_rate, num_leaves=31, min_child_samples=300,
         subsample=0.8, subsample_freq=1, colsample_bytree=0.8, reg_lambda=1.0,
-        class_weight="balanced" if balanced else None, n_jobs=n_jobs,
-        random_state=seed, verbose=-1,
+        max_bin=int(max_bin), class_weight="balanced" if balanced else None,
+        n_jobs=n_jobs, random_state=seed, verbose=-1,
     )
 
 

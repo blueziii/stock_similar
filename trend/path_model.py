@@ -44,10 +44,10 @@ def dense_nodes(H):
     return tuple(sorted(set(list(range(5, H + 1, step)) + [H])))
 
 
-def make_regressor(seed=0, n_jobs=4, alpha=0.5):
+def make_regressor(seed=0, n_jobs=4, alpha=0.5, **kw):
     """中位/分位回归：GPU(XGBoost CUDA) 优先，回退 LightGBM CPU。"""
     from trend.backend import regressor
-    return regressor(quantile=True, alpha=alpha, n_jobs=n_jobs, seed=seed)
+    return regressor(quantile=True, alpha=alpha, n_jobs=n_jobs, seed=seed, **kw)
 
 
 def train_path_models(X, Y, H, seed=0, n_jobs=4, verbose=False):

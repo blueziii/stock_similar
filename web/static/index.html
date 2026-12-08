@@ -531,7 +531,7 @@ async function loadTrendPath() {
   const cap = document.getElementById('tpcap');
   const badge = document.getElementById('tpbadge');
   if (cap) cap.innerHTML = '正在计算趋势模型路径…';
-  showChartLoad('趋势模型计算中…<br><b>首次分析该档位需构建模型，约 1~2 分钟</b>');
+  showChartLoad('趋势模型计算中…<br><b>首次分析该档位需构建模型，约 30~50 秒</b>');
   try {
     const r = await fetch(`/api/trend/path?period=${PERIOD}&code=${CUR.code}&horizon=${H}&as_of_index=${i1}`);
     const j = await r.json();
