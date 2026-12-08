@@ -55,6 +55,16 @@ def sim_path(period, H):
     return os.path.join(OUT, f"path_sim_{period}_H{H}.pkl")
 
 
+def data_sig(td):
+    """数据指纹：末日期 + 形状 + 特征数。数据一更新就变，缓存随之过期。"""
+    d = td.d
+    try:
+        last = str(d.dates[-1])
+    except Exception:
+        last = "?"
+    return f"{last}|{int(d.T)}x{int(d.N)}|{len(FEATURE_ORDER)}"
+
+
 # ---------------- 构建：逐期趋势模型 + 逐期残差池 ----------------
 def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True,
           max_train_rows=260000, max_pool_rows=120000):
@@ -196,7 +206,8 @@ def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True,
         print(f"  块长选择：{choice['best']}（各块长的 AC1/AC|r| 偏差见 JSON）", flush=True)
 
     import joblib
-    joblib.dump(dict(reg=reg, eps=eps, vol=vol, H=H, period=period, features=list(FEATURE_ORDER),
+    joblib.dump(dict(sig=data_sig(td),
+                     reg=reg, eps=eps, vol=vol, H=H, period=period, features=list(FEATURE_ORDER),
                      block=choice["best"], block_evidence=choice["evidence"],
                      pool_span=[str(ud[int(round(n * 0.75))]), ud[-1]],
                      trained_at=time.time(), n_pool=int(pool_rows.size)),
@@ -269,10 +280,17 @@ def simulate(td, code, as_of_index=None, H=26, n_paths=300, n_show=6, verbose=Fa
         lazy_build = os.environ.get("TREND_SIM_LAZY", "1") not in ("0", "false", "False", "off")
     import joblib
     fp = sim_path(td.period, H)
-    if not os.path.exists(fp):
+    need = not os.path.exists(fp)
+    if not need:
+        try:
+            old = joblib.load(fp)
+            need = old.get("sig") != data_sig(td)     # 数据更新过 → 重建
+        except Exception:
+            need = True
+    if need:
         if not lazy_build:
             return None
-        try:                       # 按需构建：某个档位第一次分析时建一次（周 26 约 40s）
+        try:                       # 进入哪个档位就建哪个（数据更新后也会重建一次）
             build(td.period, H, verbose=False)
         except Exception:
             return None
