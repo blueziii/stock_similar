@@ -30,6 +30,7 @@ from trend.model import make_model  # noqa: E402
 from trend.calib import (fit_grouped, apply_grouped, regime_edges,  # noqa: E402
                          regime_of)
 from trend.events import get_book  # noqa: E402
+from trend.path_neutral import xsec_mean  # noqa: E402
 from trend import ENGINE_VERSION  # noqa: E402
 
 CACHE_DIR = os.path.join(ROOT, "data", "trend")
@@ -85,12 +86,19 @@ def _cls_summary(period, H):
 
 
 def validation_summary(period, H):
-    """读路径模型的样本外验收结果（path_validate 落盘的 JSON），给页面用的摘要。"""
+    """读路径模型的样本外验收结果，给页面用的摘要。
+
+    优先用「截面超额口径」的验收（`path_neutral_*`，就是现在模型实际在学的目标）；
+    没有再退回老的绝对收益口径（`path_validate_*`）。
+    """
     key = (period, H)
     if key in _VAL:
         return _VAL[key]
     import json as _json
-    fp = os.path.join(CACHE_DIR, f"path_validate_{period}_H{H}.json")
+    fp = os.path.join(CACHE_DIR, f"path_neutral_{period}_H{H}_raw.json")
+    neutral_file = os.path.exists(fp)
+    if not neutral_file:
+        fp = os.path.join(CACHE_DIR, f"path_validate_{period}_H{H}.json")
     out = {}
     if os.path.exists(fp):
         try:
@@ -99,6 +107,12 @@ def validation_summary(period, H):
             kmax = max(nodes) if nodes else None
             ics, ts, sk = [], [], []
             for f in d.get("folds", []):
+                rows = f.get("rows")
+                if rows is not None:                     # 截面超额口径：rows 是列表
+                    v = next((r for r in rows if int(r.get("node", -1)) == int(kmax)), None)
+                    if v:
+                        ics.append(v.get("ic")); ts.append(v.get("t")); sk.append(v.get("skill"))
+                    continue
                 v = (f.get("nodes") or {}).get(str(kmax)) or (f.get("nodes") or {}).get(kmax)
                 if not v:
                     continue
@@ -112,6 +126,8 @@ def validation_summary(period, H):
                            t_min=round(float(min(ts)), 2) if ts else None,
                            skill_min=round(float(min(sk)) * 100, 1) if sk else None,
                            skill_max=round(float(max(sk)) * 100, 1) if sk else None,
+                           ic_by_fold=[round(float(x), 3) for x in ics if x is not None],
+                           status=("可用" if ics and min(ics) > 0.05 else "谨慎（最近一折偏弱）"),
                            span=[d["folds"][0]["test_dates"], d["folds"][-1]["test_dates"]])
         except Exception:
             out = {}
@@ -122,6 +138,28 @@ CLS_NAMES = {0: "下跌", 1: "震荡", 2: "上涨"}
 
 def cache_path(period, H):
     return os.path.join(CACHE_DIR, f"path_cache_{period}_{H}.pkl")
+
+
+def _future_label(last_label, k, period):
+    """把"最后一根 K 线的标签"往后推 k 期，得到预测节点的日期（未来没有真实 K 线）。"""
+    import datetime
+    lab = str(last_label)
+    try:
+        if "W" in lab:                                    # 周线 2026W49
+            y, w = lab.split("W")
+            d0 = datetime.date.fromisocalendar(int(y), int(w), 5)
+            iso = (d0 + datetime.timedelta(days=7 * int(k))).isocalendar()
+            return f"{iso[0]}W{iso[1]:02d}"
+        if len(lab) == 7:                                 # 月线 2026-12
+            y, m = int(lab[:4]), int(lab[5:7])
+            m2 = m + int(k)
+            y += (m2 - 1) // 12
+            m2 = (m2 - 1) % 12 + 1
+            return f"{y}-{m2:02d}"
+        d0 = datetime.date.fromisoformat(lab[:10])        # 日线：按自然日 ≈1.45 倍（含周末）
+        return (d0 + datetime.timedelta(days=round(1.45 * int(k)))).isoformat()
+    except Exception:
+        return lab
 
 
 def features_row(td, i, code):
@@ -149,7 +187,8 @@ def features_row(td, i, code):
     return x
 
 
-def build_cache(td, H=13, seed=0, n_jobs=6, verbose=True, stride=None, dense=True):
+def build_cache(td, H=13, seed=0, n_jobs=6, verbose=True, stride=None, dense=True,
+                neutral=True):
     """stride 默认按周期取：周线 3、日线 10、月线 1（日线按 3 会生成 300 万行，没必要）。"""
     """用全部"标签已成熟"的样本训练路径回归 + 状态分类，并固化分组概率标定，存盘。"""
     d = td.d
@@ -171,6 +210,9 @@ def build_cache(td, H=13, seed=0, n_jobs=6, verbose=True, stride=None, dense=Tru
         ok = didx + k < td.T
         idx = didx[ok] + k
         y[ok] = d.Lg[idx, jidx[ok]] - d.Lg[didx[ok], jidx[ok]]
+        if neutral:
+            # 只学"当日截面超额"：水平交给随机游走（实测水平不可预测、超额排序有信息）
+            y = y - xsec_mean(y, didx)
         sel = ok_tr & np.isfinite(y)
         if sel.sum() < 5000:
             continue
@@ -202,7 +244,7 @@ def build_cache(td, H=13, seed=0, n_jobs=6, verbose=True, stride=None, dense=Tru
     os.makedirs(CACHE_DIR, exist_ok=True)
     import joblib
     joblib.dump(dict(reg=reg, cls=cls, prior=prior, H=H, period=td.period,
-                     features=list(FEATURE_ORDER), dense=bool(dense),
+                     features=list(FEATURE_ORDER), dense=bool(dense), neutral=bool(neutral),
                      cal=cal_params, cal_edges=[float(v) for v in edges],
                      cal_col=int(col_mom),
                      n_train=len(Xtr),
@@ -211,7 +253,7 @@ def build_cache(td, H=13, seed=0, n_jobs=6, verbose=True, stride=None, dense=Tru
     return dict(reg=reg, cls=cls, prior=prior)
 
 
-def get_cache(td, H=13, max_age_days=7, verbose=False, dense=True):
+def get_cache(td, H=13, max_age_days=7, verbose=False, dense=True, neutral=True):
     """取模型缓存；特征清单/列数不一致（代码改过特征集）或过期就重建。"""
     fp = cache_path(td.period, H)
     if os.path.exists(fp):
@@ -221,19 +263,21 @@ def get_cache(td, H=13, max_age_days=7, verbose=False, dense=True):
             fresh = time.time() - b.get("trained_at", 0) < max_age_days * 86400
             same_feats = list(b.get("features") or []) == list(FEATURE_ORDER)
             same_mode = bool(b.get("dense", False)) == bool(dense)
+            same_basis = bool(b.get("neutral", False)) == bool(neutral)
             ncol_ok = all(getattr(m, "n_features_in_", len(FEATURE_ORDER)) == len(FEATURE_ORDER)
                           for m in (b.get("reg") or {}).values())
-            if fresh and same_feats and ncol_ok and same_mode:
+            if fresh and same_feats and ncol_ok and same_mode and same_basis:
                 return b
             if verbose:
                 why = ("特征集变了" if not same_feats or not ncol_ok
-                       else "节点密度变了" if not same_mode else "缓存过期")
+                       else "节点密度变了" if not same_mode
+                       else "训练口径变了" if not same_basis else "缓存过期")
                 print(f"缓存 {os.path.basename(fp)} {why}，重建", flush=True)
         except Exception:
             pass
     if verbose:
         print("构建路径模型缓存…", flush=True)
-    return build_cache(td, H=H, verbose=verbose, dense=dense)
+    return build_cache(td, H=H, verbose=verbose, dense=dense, neutral=neutral)
 
 
 def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
@@ -247,10 +291,13 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
     nodes = sorted(b["reg"].keys())
     rs = predict_path(b["reg"], x)
     p0 = float(np.exp(d.Lg[i, j]))
-    path = [{"step": 0, "price": round(p0, 2), "ret": 0.0}]
+    path = [{"step": 0, "price": round(p0, 2), "ret": 0.0, "excess": 0.0,
+             "date": str(d.dates[i])}]
     for k in nodes:
         path.append({"step": int(k), "price": round(p0 * float(np.exp(rs[k])), 2),
-                     "ret": round(float(np.expm1(rs[k]) * 100), 2)})
+                     "ret": round(float(np.expm1(rs[k])) * 100, 2),
+                     "excess": round(float(np.expm1(rs[k])) * 100, 2),
+                     "date": _future_label(d.dates[i], k, td.period), "future": True})
     band_info = intervals_summary(td.period, H)
     band = None
     if band_info.get("enabled") and band_info.get("method") == "naive_normal":
@@ -263,6 +310,7 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
                 band.append({"step": int(k),
                              "lo": round(p0 * float(np.exp(rs[k] - half)), 2),
                              "hi": round(p0 * float(np.exp(rs[k] + half)), 2)})
+    neutral = bool(b.get("neutral", False))
     probs = b["cls"].predict_proba(x.reshape(1, -1))[0]
     # 概率标定：训练时固化的 temp+prior（按市场状态分组），不再用写死的 λ
     pr = b.get("prior")
@@ -277,6 +325,10 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
     cls_i = int(np.argmax(probs_cal))
     return {
         "status": "experimental",
+        "path_basis": ("截面超额（水平按随机游走）" if neutral else "绝对收益（未扣市场）"),
+        "path_basis_note": ("紫线 = 当前价 × exp(模型预测的截面超额)：水平不假装可预测，"
+                            "只表达个股相对全市场的强弱路径" if neutral else
+                            "紫线 = 当前价 × exp(预测的绝对累计收益)"),
         "engine": ENGINE_VERSION,
         "period": td.period,
         "horizon": int(H),

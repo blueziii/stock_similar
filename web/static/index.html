@@ -60,6 +60,15 @@ svg{display:block;width:100%;height:auto}
  border-radius:6px;background:#fff;color:#33415c;cursor:pointer}
 .rep-grid{display:grid;grid-template-columns:minmax(0,1fr) 292px;gap:18px;align-items:start}
 @media(max-width:1180px){.rep-grid{grid-template-columns:1fr}}
+.pchips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 4px}
+.pchip{border:1px solid var(--line);border-radius:8px;padding:5px 8px;min-width:74px;
+ font-variant-numeric:tabular-nums;line-height:1.35}
+.pchip b{display:block;font-size:11px;color:var(--gray);font-weight:600}
+.pchip .pp{font-size:13.5px;font-weight:700}
+.pchip .pos{color:var(--red)} .pchip .neg{color:var(--green)}
+.pchip span{font-size:11.5px}
+.pchip .pd{display:block;color:var(--gray);font-size:10.5px}
+.pnote{font-size:12px;color:var(--gray);margin-top:2px}
 .rep-tgl{font-size:12px;color:var(--gray);display:inline-flex;align-items:center;gap:4px;cursor:pointer;
  margin-left:auto;white-space:nowrap}
 .rep-tgl input{accent-color:#8e44ad;cursor:pointer}
@@ -439,6 +448,7 @@ function render(d) {
       </div>
       <aside class="rep-side" id="v2side"><div class="idle">正在算风险估计…</div></aside>
     </div>
+    <div id="tpnode"></div>
     <div id="v2cases"></div>
     <div id="v2detail" class="rep-detail"><div class="idle">正在算可信度…</div></div>`;
   d.showAnalog = true;                 // 相似片段结局分布：默认显示（明确标注是历史参考）
@@ -446,7 +456,7 @@ function render(d) {
   drawMain($('#chart1'), d);
   const tg = document.getElementById('tgana');
   if (tg) tg.onchange = () => { REND.showAnalog = tg.checked; drawMain($('#chart1'), REND); };
-  $('#v2w').onchange = loadV2;
+  $('#v2w').onchange = () => { loadV2(); if (REND) { REND.horizon = +$('#v2w').value; delete REND.trendpath; loadTrendPath(); } };
   loadV2();
   loadTrendPath();
 }
@@ -468,10 +478,29 @@ async function loadTrendPath() {
     drawMain($('#chart1'), REND);
     if (badge) {
       const s = j.state_proba || {};
+      const Vs = (j.validation || {});
+      const hcls = (Vs.ic_mean != null && Vs.ic_mean > 0.08) ? 'sig-mid' : 'sig-strong';
       badge.innerHTML = `趋势状态 <b>${j.trend_state}</b>（上涨 ${((s['上涨']||0)*100).toFixed(0)}% / `
-        + `震荡 ${((s['震荡']||0)*100).toFixed(0)}% / 下跌 ${((s['下跌']||0)*100).toFixed(0)}%）`;
+        + `震荡 ${((s['震荡']||0)*100).toFixed(0)}% / 下跌 ${((s['下跌']||0)*100).toFixed(0)}%）`
+        + (Vs.ic_mean != null ? `　<span class="sig ${hcls}">模型健康度：${Vs.ic_mean.toFixed(3)}</span>` : '');
     }
     if (j.band) { const lb = document.getElementById('lgband'); if (lb) lb.style.display = ''; }
+    const nbox = document.getElementById('tpnode');
+    if (nbox && j.path) {
+      const V = j.validation || {};
+      const cells = j.path.map(q => {
+        const cls = q.ret > 0 ? 'pos' : (q.ret < 0 ? 'neg' : '');
+        return `<div class="pchip"><b>${q.step}${REND.unit === '周' ? '周' : (REND.unit === '天' ? '天' : '月')}</b>
+          <span class="pp">${q.price}</span>
+          <span class="${cls}">${q.step ? v2f(q.ret) + '%' : '—'}</span>
+          <span class="pd">${q.date ? q.date.replace('W','-W') : ''}</span></div>`;
+      }).join('');
+      nbox.innerHTML = `<div class="rep-sub" style="margin-top:14px">趋势模型路径节点
+        <span>${j.path_basis || ''}　${(j.path_basis_note||'')}</span></div>
+        <div class="pchips">${cells}</div>
+        <div class="pnote">共 ${j.path.length - 1} 个预测节点，每点是单独训练的模型；节点之间为平滑连线，不是独立预测。
+          训练于 ${j.trained_at}${V.ic_mean != null ? `；该档位样本外最后节点截面 IC ${V.ic_mean.toFixed(3)}（${V.n_folds} 折，最低 t ${V.t_min}）` : ''}</div>`;
+    }
     if (LASTV2) { const dt2 = document.getElementById('v2detail'); if (dt2) dt2.innerHTML = v2detail(LASTV2); }
     if (cap) {
       cap.innerHTML = `左：你选的 ${REND.target.L} ${REND.unit}真实K线　右：<b>紫色实线=趋势模型预测路径</b>（${j.nodes.length} 个节点，节点间为平滑连线）　`
