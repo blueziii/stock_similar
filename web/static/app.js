@@ -1,0 +1,1025 @@
+
+const $ = s => document.querySelector(s);
+let STOCKS = [], CURSOR = -1, FILTERED = [];
+let CUR = null, PERIOD = 'w';
+const THR = 0.85, WMODE = 'heavy';
+let OV = null;                 // overview 数据
+let SEL = {i0: 0, i1: 0};      // 当前选区（overview 局部索引）
+let dragging = false, dragFrom = 0;
+const DEFLEN = {d: 120, w: 52, m: 24};
+const PW = 1280, PH = 332, PPAD = {l: 64, r: 18, t: 16, b: 26};
+
+// ---------- 数据更新 ----------
+async function doUpdate() {
+  return startUpdate(0, '抓取最新行情 + 重建缓存');
+}
+async function doRebuild() {
+  return startUpdate(1, '只重建本地缓存（不抓行情）');
+}
+async function startUpdate(fast, label) {
+  const btn = $('#updbtn'), btn2 = $('#updbtn2'), tip = $('#updtip');
+  btn.disabled = true; if (btn2) btn2.disabled = true;
+  btn.textContent = '更新中…'; tip.textContent = label + '，正在启动…';
+  try {
+    const r = await fetch('/api/update?fast=' + fast, {method: 'POST'});
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || '启动失败');
+    pollUpdate();
+  } catch (e) {
+    btn.disabled = false; if (btn2) btn2.disabled = false;
+    btn.textContent = '更新数据'; tip.textContent = e.message;
+  }
+}
+async function pollUpdate() {
+  const btn = $('#updbtn'), btn2 = $('#updbtn2'), tip = $('#updtip');
+  try {
+    const j = await (await fetch('/api/update/status')).json();
+    if (j.running) {
+      tip.textContent = (j.step || '更新中…').replace(/^\s*\[?\d*\/?\d*\]?\s*/, '');
+      setTimeout(pollUpdate, 1500);
+      return;
+    }
+    btn.disabled = false; if (btn2) btn2.disabled = false; btn.textContent = '更新数据';
+    if (j.ok) { tip.textContent = '已完成，正在重载…'; setTimeout(() => location.reload(), 900); }
+    else { tip.textContent = '更新失败：' + (j.log || []).slice(-2).join(' '); }
+  } catch (e) {
+    btn.disabled = false; if (btn2) btn2.disabled = false; btn.textContent = '更新数据';
+    tip.textContent = '状态查询失败';
+  }
+}
+$('#updbtn').addEventListener('click', doUpdate);
+const _b2 = document.getElementById('updbtn2');
+if (_b2) _b2.addEventListener('click', doRebuild);
+
+// ---------- 股票列表 ----------
+async function loadStocks() {
+  const r = await fetch('/api/stocks?period=' + PERIOD);
+  const j = await r.json();
+  STOCKS = j.stocks;
+  $('#last').textContent = j.last;
+}
+loadStocks().then(() => {
+  const def = STOCKS.find(s => s.code === 'sz300979') || STOCKS[0];
+  if (def) { CUR = def; $('#q').value = def.name + ' ' + def.code.slice(2); loadOverview(); }
+});
+
+$('#q').addEventListener('input', e => {
+  const q = e.target.value.trim().toLowerCase();
+  const box = $('#sug');
+  if (!q) { box.classList.remove('on'); return; }
+  FILTERED = STOCKS.filter(s => s.code.includes(q) || s.name.toLowerCase().includes(q)).slice(0, 30);
+  if (!FILTERED.length) { box.classList.remove('on'); return; }
+  box.innerHTML = FILTERED.map((s, i) =>
+    `<li data-i="${i}"><b>${s.name}</b> <span style="color:#999">${s.code.slice(2)}</span></li>`).join('');
+  box.classList.add('on'); CURSOR = -1;
+});
+$('#sug').addEventListener('click', e => {
+  const li = e.target.closest('li'); if (!li) return;
+  pick(FILTERED[+li.dataset.i]);
+});
+$('#q').addEventListener('keydown', e => {
+  const box = $('#sug');
+  if (box.classList.contains('on')) {
+    const items = box.querySelectorAll('li');
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      CURSOR = (CURSOR + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
+      items.forEach((li, i) => li.classList.toggle('hl', i === CURSOR));
+      items[CURSOR].scrollIntoView({block:'nearest'}); return;
+    }
+    if (e.key === 'Enter' && CURSOR >= 0) { e.preventDefault(); pick(FILTERED[CURSOR]); return; }
+  }
+});
+function pick(s) {
+  CUR = s; $('#q').value = s.name + ' ' + s.code.slice(2);
+  $('#sug').classList.remove('on');
+  loadOverview();
+}
+document.addEventListener('click', e => {
+  if (!e.target.closest('#sug') && e.target.id !== 'q') $('#sug').classList.remove('on');
+});
+
+$('#segP').addEventListener('click', async e => {
+  const b = e.target.closest('button'); if (!b) return;
+  [...$('#segP').children].forEach(x => x.classList.toggle('on', x === b));
+  PERIOD = b.dataset.v;
+  await loadStocks();
+  loadOverview();
+});
+// ---------- 拉单只股票全历史 ----------
+async function loadOverview() {
+  if (!CUR) return;
+  $('#result').innerHTML = '<div class="idle">加载中…</div>';
+  try {
+    const r = await fetch(`/api/overview?period=${PERIOD}&code=${CUR.code}`);
+    const j = await r.json();
+    if (j.error) throw new Error(j.error);
+    OV = j;
+    $('#pname').textContent = j.name;
+    $('#pcode').textContent = j.code.slice(2);
+    $('#pmeta').textContent = `${j.dates[0]} ~ ${j.dates[j.dates.length-1]} · ${j.T} 根${j.unit}K`;
+    // 自动选取实测最优的模板长度（日线 120 / 周线 52 / 月线 24），不用手动拖
+    const n = Math.min(j.tmplLen || DEFLEN[PERIOD], j.T);
+    SEL = {i0: j.T - n, i1: j.T - 1};
+    drawPicker();
+    analyze();
+  } catch (err) {
+    $('#result').innerHTML = `<div class="err">${err.message}</div>`;
+  }
+}
+
+// ---------- 选区图 ----------
+function pickerGeom() {
+  const T = OV.T, step = (PW - PPAD.l - PPAD.r) / Math.max(1, T);
+  return {T, step, X: i => PPAD.l + (i + .5) * step};
+}
+function drawPicker() {
+  if (!OV) return;
+  const {T, step, X} = pickerGeom();
+  const bars = OV.ohlc;
+  let ys = [];
+  bars.forEach(b => { if (b) ys.push(b[1], b[2]); });
+  const y0 = Math.min(...ys), y1 = Math.max(...ys), pd = (y1 - y0) * .06 || 1;
+  const ylo = Math.max(0, y0 - pd), yhi = y1 + pd;
+  const Y = v => PPAD.t + (1 - (v - ylo) / (yhi - ylo)) * (PH - PPAD.t - PPAD.b);
+  const bw = Math.max(.6, step * .72);
+  let s = `<svg viewBox="0 0 ${PW} ${PH}" id="psvg">`;
+  // 网格
+  for (let t = 0; t <= 4; t++) {
+    const v = ylo + (yhi - ylo) * t / 4;
+    s += `<line x1="${PPAD.l}" x2="${PW-PPAD.r}" y1="${Y(v)}" y2="${Y(v)}" stroke="#ece7db"/>
+      <text x="${PPAD.l-6}" y="${Y(v)+3.5}" font-size="11" fill="#a9a294" text-anchor="end">${v.toFixed(v<20?2:1)}</text>`;
+  }
+  // 蜡烛
+  bars.forEach((b, i) => {
+    if (!b) return;
+    const x = X(i), up = b[3] >= b[0], col = up ? '#b02a1f' : '#1c6b4a';
+    s += `<line x1="${x}" x2="${x}" y1="${Y(b[1])}" y2="${Y(b[2])}" stroke="${col}" stroke-width=".7"/>`;
+    const yt = Y(Math.max(b[0], b[3])), yb = Y(Math.min(b[0], b[3]));
+    s += `<rect x="${x-bw/2}" y="${yt}" width="${bw}" height="${Math.max(.7, yb-yt)}" fill="${col}"/>`;
+  });
+  // 选区
+  const xa = X(SEL.i0) - step/2, xb = X(SEL.i1) + step/2;
+  s += `<rect id="selrect" x="${xa}" y="${PPAD.t}" width="${Math.max(1, xb-xa)}" height="${PH-PPAD.t-PPAD.b}"
+     fill="#2f5d8a" opacity="0.13"/>`;
+  s += `<line id="sell" x1="${xa}" x2="${xa}" y1="${PPAD.t}" y2="${PH-PPAD.b}" stroke="#2f5d8a" stroke-width="1.2"/>`;
+  s += `<line id="selr" x1="${xb}" x2="${xb}" y1="${PPAD.t}" y2="${PH-PPAD.b}" stroke="#2f5d8a" stroke-width="1.2"/>`;
+  // 日期
+  [0, Math.floor(T/2), T-1].forEach(i => {
+    const an = i === 0 ? 'start' : (i === T - 1 ? 'end' : 'middle');
+    s += `<text x="${X(i)}" y="${PH-6}" font-size="11" fill="#a9a294" text-anchor="${an}">${(OV.dates[i]||'')}</text>`;
+  });
+  // 事件层
+  s += `<rect id="hit" x="${PPAD.l}" y="${PPAD.t}" width="${PW-PPAD.l-PPAD.r}" height="${PH-PPAD.t-PPAD.b}" fill="transparent" style="cursor:crosshair"/>`;
+  s += `</svg>`;
+  $('#picker').innerHTML = s;
+  updateSelInfo();
+  bindPicker();
+}
+function updateSelInfo() {
+  const a = OV.dates[SEL.i0], b = OV.dates[SEL.i1];
+  const n = SEL.i1 - SEL.i0 + 1;
+  $('#selinfo').innerHTML = `已自动选取最近 <b>${n}</b> ${OV.unit}（实测最优比对长度）：
+    <b>${a} ~ ${b}</b>
+    <span>· 想比对别的区间，在图上左右拖动即可改选</span>`;
+}
+function idxAt(clientX) {
+  const svg = document.getElementById('psvg');
+  if (!svg) return 0;
+  const r = svg.getBoundingClientRect();
+  const x = (clientX - r.left) / r.width * PW;
+  const {T, step} = pickerGeom();
+  let i = Math.round((x - PPAD.l) / step - .5);
+  return Math.max(0, Math.min(T - 1, i));
+}
+function bindPicker() {
+  const hit = document.getElementById('hit');
+  if (!hit) return;
+  hit.addEventListener('mousedown', e => {
+    dragging = true; dragFrom = idxAt(e.clientX);
+    SEL = {i0: dragFrom, i1: dragFrom};
+    paintSel();
+  });
+}
+window.addEventListener('mousemove', e => {
+  if (!dragging) return;
+  const i = idxAt(e.clientX);
+  SEL = {i0: Math.min(dragFrom, i), i1: Math.max(dragFrom, i)};
+  paintSel();
+});
+window.addEventListener('mouseup', e => {
+  if (!dragging) return;
+  dragging = false;
+  if (SEL.i1 - SEL.i0 + 1 < 3) {
+    const n = Math.min(OV.tmplLen || DEFLEN[PERIOD], OV.T);
+    SEL = {i0: OV.T - n, i1: OV.T - 1};
+    drawPicker();
+    return;
+  }
+  analyze();
+});
+function paintSel() {
+  const {step, X} = pickerGeom();
+  const xa = X(SEL.i0) - step/2, xb = X(SEL.i1) + step/2;
+  const rx = document.getElementById('selrect'), l = document.getElementById('sell'), r = document.getElementById('selr');
+  if (!rx) return;
+  rx.setAttribute('x', xa); rx.setAttribute('width', Math.max(1, xb - xa));
+  l.setAttribute('x1', xa); l.setAttribute('x2', xa);
+  r.setAttribute('x1', xb); r.setAttribute('x2', xb);
+  updateSelInfo();
+}
+
+// ---------- 分析 ----------
+async function analyze() {
+  if (!OV || !CUR) return;
+  $('#result').innerHTML = '<div class="idle">正在全市场比对这段形态…</div>';
+  const pickBox = document.getElementById('pickerwrap');
+  if (pickBox) {
+    pickBox.classList.add('loading');
+    let sp = pickBox.querySelector('.chload');
+    if (!sp) { sp = document.createElement('div'); sp.className = 'chload'; pickBox.appendChild(sp); }
+    sp.innerHTML = '<div class="ring"></div><div class="t">正在全市场比对这段形态…</div>';
+  }
+  try {
+    const i0 = OV.offset + SEL.i0, i1 = OV.offset + SEL.i1;
+    const r = await fetch(`/api/analog?period=${PERIOD}&code=${CUR.code}&i0=${i0}&i1=${i1}&thr=${THR}&wmode=${WMODE}`);
+    const j = await r.json();
+    if (j.error) throw new Error(j.error);
+    render(j);
+    const sp = document.querySelector('#pickerwrap .chload');
+    if (sp) sp.remove();
+    if (pickBox) pickBox.classList.remove('loading');
+  } catch (err) {
+    $('#result').innerHTML = `<div class="err">${err.message}</div>`;
+    const sp = document.querySelector('#pickerwrap .chload');
+    if (sp) sp.remove();
+    if (pickBox) pickBox.classList.remove('loading');
+  }
+}
+function fmtPct(v) { return (v > 0 ? '+' : '') + v.toFixed(1) + '%'; }
+
+function render(d) {
+  const t = d.target, u = d.unit;
+  if (!d.total) {
+    $('#result').innerHTML = `<div class="err">这段形态在全市场历史里找不到足够相似的片段（可能太独特，或区间太短、太长）。换一段长度不同的区间再试。</div>`;
+    return;
+  }
+  // 版面：报头 → 结论条 →（左图 + 右栏：三个数字 / 多周期）→ 三个折叠区
+  $('#result').innerHTML = `
+    ${(t.later && t.gap < d.horizon) ? `<div class="tipbox">该股在所选区间之后只剩 <b>${t.gap} ${u}</b> 的交易数据，
+      灰虚线只画到那里。</div>` : ''}
+
+    <div class="rep-head">
+      <b>${t.name}</b><span class="code">${t.code.slice(2)}</span>
+      <span class="meta">截至 ${t.end}　现价 <b class="px">${t.price}</b></span>
+      <span class="w">看未来 <select id="v2w">${
+        (V2W[PERIOD]||[26]).map(w=>`<option value="${w}"${w===d.mainW?' selected':''}>${w} ${u}</option>`).join('')
+      }</select></span>
+    </div>
+
+    <div class="verdict">
+      <div class="vline1">
+        <span id="tpbadge" class="sig">模型倾向 计算中…</span>
+        <span id="oneline" class="oneline"></span>
+      </div>
+      <div class="vline2">
+        <span id="tpcap" class="vcap">正在载入未来路径…</span>
+        <button type="button" class="lgbtn" id="lgscenToggle">换一条 ↻</button>
+      </div>
+    </div>
+
+    <div class="rp-grid">
+      <div class="rp-main">
+        <div id="chart1"></div>
+        <div class="legend">
+          <span><i style="background:#6b3fa0"></i><b id="lgsimname">紫线</b>（点线可切换）</span>
+          <span><i style="background:#a9a294"></i>昨天的路径</span>
+          <span><i style="background:#c2b0d8"></i>其他可能</span>
+          <span id="lgband" style="display:none"><i style="background:#e6dbf0"></i>检验过的波动范围</span>
+          ${(t.later && (t.real||[]).some(b=>b))?'<span><i style="background:#4a463c"></i>真实后续</span>':''}
+          <span id="lgscen" style="display:none"></span>
+        </div>
+      </div>
+      <aside class="rp-side">
+        <div class="rep-sub">风险与状态</div>
+        <div id="v2side" class="kpis"><div class="idle">正在算…</div></div>
+        <div id="mtfbar" class="mtf"></div>
+      </aside>
+    </div>
+
+    <div class="folds">
+      <details class="rep-fold"><summary><span>历史相似片段</span><em>当时之后真的怎么走</em></summary>
+        <div id="stagebar" class="stagebar"></div>
+        <div id="v2cases"></div>
+      </details>
+
+      <details class="rep-fold"><summary><span>回放与误差追踪</span><em>检验准不准</em></summary>
+        <div class="rprow">回看<select id="rpback">
+          <option value="4">4 期前</option><option value="8">8 期前</option>
+          <option value="13" selected>13 期前</option><option value="26">26 期前</option>
+          <option value="52">52 期前</option></select></div>
+        <div id="rpchart"><div class="idle">正在回放…</div></div>
+        <div id="trackstat" class="rpstat"></div>
+      </details>
+
+      <details class="rep-fold"><summary><span>这些数字靠不靠谱</span><em>依据与口径</em></summary>
+        <div id="v2detail"><div class="idle">正在算…</div></div>
+      </details>
+    </div>
+
+    <p class="rep-foot">只作研究参考 · 不给目标价、不给上涨概率　|　${
+      PERIOD === 'd' ? '日线' : (PERIOD === 'm' ? '月线' : '周线')
+    } · 比对长度 ${t.L} ${u} · 候选片段 ${d.total || 0} 段 / 去重后 ${d.effN || 0} 段 · 数据截至 ${t.end}</p>`;
+  d.showAnalog = false;                // 相似片段的结局分布带已按需求移除（只保留模型路径与已检验区间）
+  d.scenIdx = SCENIDX;
+  const tog = document.getElementById('lgscenToggle');
+  if (tog) tog.onclick = () => selectScen(SCENIDX + 1);
+  const rpback = document.getElementById('rpback');
+  if (rpback) rpback.onchange = () => loadReplay();
+  REND = d;
+  drawMain($('#chart1'), d);
+  $('#v2w').onchange = () => { loadV2(); if (REND) { REND.horizon = +$('#v2w').value; delete REND.trendpath; loadTrendPath(); } };
+  loadV2();
+  loadTrendPath();
+}
+
+// ---------- 数字滚动（风险卡） ----------
+function countUp(el) {
+  if (!el || el.dataset.counted) return;
+  const txt = el.textContent.trim();
+  const m = txt.match(/^([+\-]?)(\d+(?:\.\d+)?)(.*)$/);
+  if (!m) return;
+  const sign = m[1], target = parseFloat(m[2]), tail = m[3];
+  if (!isFinite(target) || target === 0) return;
+  el.dataset.counted = '1';
+  const t0 = performance.now(), dur = 520;
+  const step = now => {
+    const k = Math.min(1, (now - t0) / dur);
+    const e = 1 - Math.pow(1 - k, 3);              // ease-out
+    el.textContent = sign + (target * e).toFixed(tail ? 1 : Math.max(0, (m[2].split('.')[1] || '').length)) + tail;
+    if (k < 1) requestAnimationFrame(step);
+    else el.textContent = txt;
+  };
+  requestAnimationFrame(step);
+}
+
+// ---------- 图上的加载遮罩 ----------
+function showChartLoad(msg) {
+  const host = document.getElementById('chart1');
+  if (!host) return;
+  let el = host.querySelector('.chload');
+  if (!el) {
+    el = document.createElement('div');
+    el.className = 'chload';
+    host.appendChild(el);
+  }
+  el.innerHTML = `<div class="ring"></div><div class="t">${msg || '计算中…'}</div>`;
+  host.classList.add('loading');
+}
+function hideChartLoad() {
+  document.querySelectorAll('#chart1 .chload, .rep-main .chload').forEach(el => el.remove());
+  const c1 = document.getElementById('chart1');
+  if (c1) c1.classList.remove('loading');
+}
+
+// ---------- 趋势模型路径（紫色线）----------
+let REND = null;
+
+// 情景切换：0 = 最有可能的样子（medoid），1..6 = 另外 6 种
+let SCENIDX = 0;
+
+function scenPaths(tp) {
+  if (!tp || !tp.sim) return [];
+  const R = tp.roll || null;
+  const base0 = (R && R.final && R.final.length) ? R.final : tp.sim.medoid;
+  const nm0 = (R && R.has_prev) ? '融合路径（继承+重预测）' : '最有可能的样子';
+  return [{ name: nm0, arr: base0 }]
+    .concat((tp.sim.scenarios || []).map((sc, i) => ({ name: '可能 ' + (i + 1), arr: sc })));
+}
+
+function paintSimCaption() {
+  const cap = document.getElementById('tpcap');
+  const tp = (REND && REND.trendpath) || null;
+  if (!cap || !tp || !tp.sim) return;
+  const paths = scenPaths(tp);
+  if (!paths.length) return;
+  const i = Math.max(0, Math.min(paths.length - 1, SCENIDX));
+  const arr = paths[i].arr, a0 = arr[0].price, a1 = arr[arr.length - 1].price;
+  const chg = (a1 / a0 - 1) * 100;
+  const nm = document.getElementById('lgsimname');
+  if (nm) nm.textContent = paths[i].name;
+  const R = tp.roll || null;
+  let extra = '';
+  if (R && R.has_prev) {
+    extra = `　· 融合 w=<b>${(R.w * 100).toFixed(0)}%</b>（昨天偏差 ${R.dev_pct != null ? R.dev_pct + '%/' + R.bucket : '—'}）`
+      + `　· 灰虚线=昨天的路径，点线=今天的重预测`;
+  } else if (R) {
+    extra = `　· 首次查看，今天这条就是重预测结果（下个周期起开始继承）`;
+  }
+  cap.innerHTML = `正在看：<b>${paths[i].name}</b>（终点 ${a1.toFixed(2)}，${chg > 0 ? '+' : ''}${chg.toFixed(1)}%）`
+    + extra
+    + `　<span style="color:#b03a3a">是“可能的样子”，不是预测</span>`;
+}
+
+function bindScenClicks() {
+  document.querySelectorAll('#chart1 path[data-scen]').forEach(p => {
+    p.style.cursor = 'pointer';
+    p.onclick = () => selectScen(+p.dataset.scen);
+  });
+}
+
+function selectScen(i) {
+  const tp = (REND && REND.trendpath) || null;
+  const n = scenPaths(tp).length;
+  if (!n) return;
+  SCENIDX = ((i % n) + n) % n;
+  REND.scenIdx = SCENIDX;
+  drawMain(document.getElementById('chart1'), REND);
+  bindScenClicks();
+  paintSimCaption();
+}
+
+async function loadTrendPath() {
+  if (!REND || !OV || !CUR) return;
+  const H = REND.horizon;
+  const i1 = OV.offset + SEL.i1;
+  const cap = document.getElementById('tpcap');
+  const badge = document.getElementById('tpbadge');
+  if (cap) cap.innerHTML = '正在计算趋势模型路径…';
+  const est = REND.unit === '天' ? '约 20~60 秒' : (REND.unit === '月' ? '约 10 秒' : '约 10~35 秒');
+  showChartLoad(`趋势模型计算中…<br><b>进入该档位会现算一次（${est}），算完就缓存，切换档位/换股秒开</b>`);
+  try {
+    const r = await fetch(`/api/trend/path?period=${PERIOD}&code=${CUR.code}&horizon=${H}&as_of_index=${i1}`);
+    const j = await r.json();
+    if (j.error) throw new Error(j.error);
+    REND.trendpath = j;
+    hideChartLoad();
+    drawMain($('#chart1'), REND);
+    if (badge) {
+      const s = j.state_proba || {};
+      const Vs = (j.validation || {});
+      const hcls = (Vs.ic_mean != null && Vs.ic_mean > 0.08) ? 'sig-mid' : 'sig-strong';
+      badge.innerHTML = `模型倾向 <b>${j.trend_state}</b>（上涨 ${((s['上涨']||0)*100).toFixed(0)}% · `
+        + `横着走 ${((s['震荡']||0)*100).toFixed(0)}% · 下跌 ${((s['下跌']||0)*100).toFixed(0)}%）`
+        + (Vs.ic_mean != null ? `　<span class="sig ${hcls}">排序准确度 ${Vs.ic_mean.toFixed(2)}</span>` : '');
+    }
+    if (j.band) { const lb = document.getElementById('lgband'); if (lb) lb.style.display = ''; }
+    if (j.scenarios && j.scenarios.length) { const ls = document.getElementById('lgscen'); if (ls) ls.style.display = ''; }
+    if (LASTV2) { const dt2 = document.getElementById('v2detail'); if (dt2) dt2.innerHTML = v2detail(LASTV2); }
+    const ol = document.getElementById('oneline');
+    if (ol) {
+      const st = j.stage, mt = j.mtf, rw = j.roll;
+      const a = [];
+      if (st) a.push(st.label);
+      if (mt && mt.verdict) a.push(mt.verdict);
+      if (rw && rw.has_prev) a.push(`紫线按 ${(rw.w * 100).toFixed(0)}% 继承昨天路径`);
+      ol.textContent = a.join(' · ');
+    }
+    const sb = document.getElementById('stagebar');
+    if (sb) {
+      const st = j.stage;
+      if (!st) { sb.innerHTML = ''; }
+      else {
+        const updown = (up, down, hi, lo) => up ? hi : (down ? lo : '—');
+        const chips = [
+          `趋势阶段 <b>${st.label}</b>`,
+          `高点${updown(st.hh, st.lh, '抬高', '降低')}·低点${updown(st.hl, st.ll, '抬高', '降低')}`,
+          `区间位置 <b>${st.pos120}%</b>`,
+          st.false_break ? '疑似假突破' : ''
+        ].filter(Boolean);
+        sb.innerHTML = chips.map(c =>
+          `<span class="chip${c === '疑似假突破' ? ' warn' : ''}">${c}</span>`).join('');
+      }
+    }
+    const mb = document.getElementById('mtfbar');
+    if (mb) {
+      const m = j.mtf;
+      if (!m || !m.items) { mb.innerHTML = ''; }
+      else {
+        const COL = { '上涨': '#b02a1f', '下跌': '#1c6b4a', '震荡': '#8a8375' };
+        const ARR = { '上涨': '↗', '下跌': '↘', '震荡': '→' };
+        mb.innerHTML = m.items.map(it => `
+          <div class="mtfcard">
+            <div class="h">${it.label} · ${it.bars} ${REND.unit}</div>
+            <div class="t" style="color:${COL[it.trend]}">${ARR[it.trend]} ${it.trend}</div>
+            <div class="n">${it.ret_pct > 0 ? '+' : ''}${it.ret_pct}%　位置 ${it.pos_pct}%</div>
+            <div class="bar"><i style="left:0;width:${Math.max(2, Math.min(100, it.pos_pct))}%"></i></div>
+          </div>`).join('')
+          + `<p class="mtfv">${m.verdict}</p>`;
+      }
+    }
+    paintSimCaption();
+    bindScenClicks();
+    loadReplay();
+    loadTrack();
+  } catch (e) {
+    hideChartLoad();
+    if (cap) cap.innerHTML = `左：你选的 ${REND.target.L} ${REND.unit}真实K线　右：<b>紫色线=相似片段平均后续路径</b>`
+      + `（趋势模型路径不可用：${e.message}）`;
+  }
+}
+
+// ---------- 历史预测回放 ----------
+function drawReplay(box, r) {
+  const pred = r.pred || [], act = r.actual || [];
+  if (pred.length < 2) { box.innerHTML = '<div class="idle">没有回放数据</div>'; return; }
+  const W = 1240, HH = 240, pad = {l: 54, r: 16, t: 12, b: 26};
+  const xs = pred.map(q => q.step);
+  const xmax = Math.max(...xs), ys = pred.concat(act).map(q => q.price);
+  const y0 = Math.min(...ys), y1 = Math.max(...ys), pd2 = (y1 - y0) * .1 || 1;
+  const X = v => scale(v, [0, xmax], [pad.l, W - pad.r]);
+  const Y = v => scale(v, [y0 - pd2, y1 + pd2], [HH - pad.b, pad.t]);
+  let svg = `<svg viewBox="0 0 ${W} ${HH}">`;
+  for (let t = 0; t <= 4; t++) {
+    const v = (y0 - pd2) + (y1 + pd2 - y0 + 2 * pd2) * t / 4;
+    svg += `<line x1="${pad.l}" x2="${W - pad.r}" y1="${Y(v)}" y2="${Y(v)}"
+      stroke="#f0ebdf"/><text x="${pad.l - 8}" y="${Y(v) + 3.5}" font-size="10" fill="#a9a294"
+      text-anchor="end">${v.toFixed(1)}</text>`;
+  }
+  const amap = {}; act.forEach(q => amap[q.step] = q.price);
+  const both = pred.filter(q => amap[q.step] != null);
+  if (both.length > 1) {
+    let d = `M ${X(both[0].step)} ${Y(both[0].price)}`;
+    both.forEach(q => d += ` L ${X(q.step)} ${Y(amap[q.step])}`);
+    let back = ` L ${X(both[both.length-1].step)} ${Y(both[both.length-1].price)}`;
+    for (let i = both.length - 1; i >= 0; i--) back += ` L ${X(both[i].step)} ${Y(both[i].price)}`;
+    svg += `<path d="${d}${back}" fill="#6b3fa0" opacity=".08"/>`;
+  }
+  let dp = `M ${X(pred[0].step)} ${Y(pred[0].price)}`;
+  pred.forEach(q => dp += ` L ${X(q.step)} ${Y(q.price)}`);
+  svg += `<path d="${dp}" fill="none" stroke="#6b3fa0" stroke-width="2.4"/>`;
+  if (act.length > 1) {
+    let da = `M ${X(act[0].step)} ${Y(act[0].price)}`;
+    act.forEach(q => da += ` L ${X(q.step)} ${Y(q.price)}`);
+    svg += `<path d="${da}" fill="none" stroke="#3c3931" stroke-width="2"/>`;
+  }
+  [[pred, '#6b3fa0'], [act, '#3c3931']].forEach(([arr, col]) => {
+    const q = arr[arr.length - 1];
+    if (q) svg += `<circle cx="${X(q.step)}" cy="${Y(q.price)}" r="3" fill="${col}"><title>${q.price}</title></circle>`;
+  });
+  svg += `<text x="${pad.l}" y="${HH - 8}" font-size="10.5" fill="#a9a294">回放日 ${r.as_of}（价 ${r.price}） → 往后 ${r.H} 期</text>`;
+  svg += `<text x="${W - pad.r}" y="${HH - 8}" font-size="10.5" fill="#6b3fa0" text-anchor="end">紫线＝当时的预测</text>`;
+  svg += `<text x="${W - pad.r}" y="${HH - 20}" font-size="10.5" fill="#3c3931" text-anchor="end">黑线＝后来实际</text>`;
+  svg += `</svg>`;
+  const m = r.metrics || {};
+  const chips = [
+    `<span class="chip ${m.dir_ok ? 'good' : 'bad'}">方向${m.dir_ok ? '对' : '错'}（预测 ${m.pred_ret_pct}% / 实际 ${m.actual_ret_pct}%）</span>`,
+    `<span class="chip">终点误差 ${m.end_err_pct}%</span>`,
+    `<span class="chip">路径平均误差 ${m.path_mae_pt}pt</span>`,
+    `<span class="chip">回撤 预测 ${m.mdd_pred_pct}% / 实际 ${m.mdd_actual_pct}%</span>`,
+    (act.length < pred.length
+      ? `<span class="chip">实际只走到 ${act[act.length-1] ? act[act.length-1].step : 0} 期（后面还没发生），误差只算重叠部分</span>`
+      : ''),
+    `<span class="chip">${r.in_train ? '该点早于训练切点（样本外）' : '该点在训练切点之后（参数见过，误差偏乐观）'}</span>`
+  ];
+  box.innerHTML = svg + `<div class="rpstat">${chips.join('')}</div>`;
+}
+
+async function loadReplay() {
+  const box = document.getElementById('rpchart');
+  const sel = document.getElementById('rpback');
+  if (!box || !sel || !CUR) return;
+  const H = (REND && REND.horizon) || 26;
+  box.innerHTML = '<div class="idle">正在回放…</div>';
+  try {
+    const r = await fetch(`/api/trend/replay?period=${PERIOD}&code=${CUR.code}&back=${sel.value}&horizon=${H}`);
+    const j = await r.json();
+    if (j.error) { box.innerHTML = `<div class="idle">回放不可用：${j.error}</div>`; return; }
+    drawReplay(box, j);
+  } catch (e) {
+    box.innerHTML = `<div class="idle">回放失败：${e.message}</div>`;
+  }
+}
+
+// ---------- 预测误差追踪 ----------
+async function loadTrack() {
+  const box = document.getElementById('trackstat');
+  if (!box) return;
+  try {
+    const j = await (await fetch(`/api/trend/track?period=${PERIOD}`)).json();
+    if (j.error || !j.n) {
+      box.innerHTML = `<span class="chip">${j.error || j.note || '还没有记录'}</span>`;
+      return;
+    }
+    const a = j.all || {}, r = j.recent || {};
+    const chips = [
+      `<span class="chip">已结算 <b>${j.matured}</b> / 记录 ${j.n} 条</span>`,
+      a.dir_hit != null ? `<span class="chip ${a.dir_hit >= 55 ? 'good' : (a.dir_hit <= 45 ? 'bad' : '')}">方向命中 ${a.dir_hit}%（抛硬币 50%）</span>` : '',
+      a.mae_med != null ? `<span class="chip">路径误差中位 ${a.mae_med}pt</span>` : '',
+      (j.roll && j.roll.all && j.roll.all.mae_new != null)
+        ? `<span class="chip ${(1 - j.roll.all.mae_final / j.roll.all.mae_new) > 0 ? 'good' : 'bad'}">继承${(1 - j.roll.all.mae_final / j.roll.all.mae_new) > 0 ? '更好' : '更差'} ${Math.abs((1 - j.roll.all.mae_final / j.roll.all.mae_new) * 100).toFixed(1)}%</span>`
+        : '',
+      ...[...(j.health || []), ...((j.roll && j.roll.health) || [])]
+        .filter(x => x.level !== 'info')
+        .map(x => `<span class="chip ${x.level === 'bad' ? 'bad' : 'warn'}">${x.level === 'bad' ? '⚠ ' : '! '}${x.msg}</span>`)
+    ].filter(Boolean);
+    box.innerHTML = chips.join('');
+  } catch (e) {
+    box.innerHTML = `<span class="chip">统计失败：${e.message}</span>`;
+  }
+}
+
+// ---------- 风险与统计（EWMA + 个股自身历史 + 相似案例展示） ----------
+const V2W = {w: [4, 13, 26, 52], d: [5, 20, 60, 120], m: [1, 3, 6, 12]};
+const v2f = (x, n = 1) => (x == null || isNaN(x)) ? '—' : (x > 0 ? '+' : '') + Number(x).toFixed(n);
+const v2p = (x, n = 1) => (x == null || isNaN(x)) ? '—' : Number(x).toFixed(n);   // 波动/幅度等无符号量
+let LASTV2 = null;
+async function loadV2() {
+  const side = $('#v2side'), cs = $('#v2cases'), dt = $('#v2detail');
+  if (!side || !OV || !CUR) return;
+  const W = $('#v2w') ? $('#v2w').value : '';
+  side.innerHTML = '<div class="idle">正在算风险估计…</div>';
+  cs.innerHTML = ''; dt.innerHTML = '<div class="idle">加载中…</div>';
+  try {
+    const i0 = OV.offset + SEL.i0, i1 = OV.offset + SEL.i1;
+    const r = await fetch(`/api/v2/report?period=${PERIOD}&code=${CUR.code}&W=${W}&i0=${i0}&i1=${i1}`);
+    const j = await r.json();
+    if (j.error) throw new Error(j.error);
+    LASTV2 = j;
+    side.innerHTML = v2side(j);
+    side.querySelectorAll('.kpi .v').forEach(countUp);
+    cs.innerHTML = v2cases(j);
+    dt.innerHTML = v2detail(j);
+  } catch (e) {
+    side.innerHTML = `<div class="err">风险估计失败：${e.message}</div>`;
+  }
+}
+function v2spark(path, split) {
+  const W = 240, HH = 62, pad = 4;
+  const lo = Math.min(...path), hi = Math.max(...path), rng = (hi - lo) || 1;
+  const X = i => pad + i / (path.length - 1) * (W - 2 * pad);
+  const Y = v2 => HH - pad - (v2 - lo) / rng * (HH - 2 * pad);
+  let dd = '';
+  path.forEach((v2, i) => { dd += (i ? 'L' : 'M') + X(i).toFixed(1) + ',' + Y(v2).toFixed(1); });
+  const sp = split != null ? X(split - 1) : null;
+  return `<svg viewBox="0 0 ${W} ${HH}" preserveAspectRatio="none" style="width:100%;height:62px;display:block">
+    ${sp != null ? `<line x1="${sp}" y1="0" x2="${sp}" y2="${HH}" stroke="#a9a294" stroke-opacity=".55" stroke-dasharray="3 3"/>` : ''}
+    <line x1="0" y1="${Y(0)}" x2="${W}" y2="${Y(0)}" stroke="#e2ddcf"/>
+    <path d="${dd}" fill="none" stroke="#2f5d8a" stroke-width="1.4"/></svg>`;
+}
+function v2side(d) {
+  const B = d.base || {};
+  const kpi = (k, v, s2, cls) => `<div class="kpi"><div class="v ${cls||''}">${v}</div>
+      <div class="k">${k}</div>${s2?`<div class="s">${s2}</div>`:''}</div>`;
+  return `
+    ${kpi('近期波动', v2p(B.vol)+'%', '越大＝晃得越厉害；它平时约 '+v2p(B.vol_p50)+'%')}
+    ${kpi('最坏能跌多深', v2f(B.mdd2_p50)+'%', '从阶段高点到低点，多半在 '
+          +v2f(B.mdd2_p10)+'% ~ '+v2f(B.mdd2_p90)+'%', 'neg')}
+    ${kpi('从今天算起的回撤', v2f(B.mdd1_p50)+'%', '现在买入，之后最可能先跌这么多', 'neg')}`;
+}
+function v2cases(d) {
+  const sd = x => x > 0 ? 'pos' : (x < 0 ? 'neg' : '');
+  if (!(d.cases||[]).length) return '';
+  return `<p class="lead">历史上跟它像的片段（只看当时之后真的发生了什么，不当预测用）
+      　发生在 ${(d.trust&&d.trust.span)?d.trust.span[0]+' → '+d.trust.span[1]:'—'}
+      　后来涨跌幅大多落在 ${v2f(d.range.p10)}% ~ ${v2f(d.range.p90)}%</p>
+    <div class="case-grid">
+      ${d.cases.map(c=>`<div class="case">
+        <div class="ct"><span>${c.name}</span>
+          <span class="cr ${sd(c.ret)}">之后 ${v2f(c.ret)}%</span></div>
+        <div class="cd">${c.start} ~ ${c.end}</div>
+        ${v2spark(c.path, c.path.length - d.horizon)}</div>`).join('')}
+    </div>`;
+}
+function v2detail(d) {
+  const B = d.base || {}, T = d.trust || {}, F = d.freq || {};
+  const tp = (REND && REND.trendpath) || null;
+  const V = (tp && tp.validation) || {};
+  const span = F.span ? F.span[0]+' ~ '+F.span[1] : (B.own_span ? B.own_span[0]+' ~ '+B.own_span[1] : '—');
+  const row = (k, v) => `<tr><td>${k}</td><td>${v}</td></tr>`;
+  const MK = (tp && tp.market) || null;
+  const MKT = MK
+    ? (MK.enabled ? '试算过并且通过了检验，已加进紫线'
+       : '<span class="v2note">试过四种办法预测大盘，都没通过检验，所以一律按“不涨不跌”处理，没有人为加上涨趋势</span>')
+    : '—';
+  const CAL = (tp && tp.calibration) || null;
+  const tpCal = CAL
+    ? `修正过：模型本来过度自信，给出的概率按历史频率往回拽了 ${((+CAL.lam || 0) * 100).toFixed(0)}%（0%＝完全信模型，100%＝完全用历史比例）`
+    : '—';
+  const BS = (tp && tp.band_status) || null;
+  const tpBand = (BS && BS.enabled)
+    ? '画了：这一档的波动范围通过检验（实际走势大部分落在里面）'
+    : '<span class="v2note">没画：这一档的波动范围没通过检验，画出来会误导（只有日线 60 天那档通过）</span>';
+  const tpRow = V.ic_mean != null
+    ? `<b>排序准不准（谁比谁强）：</b>${V.ic_mean.toFixed(2)}　`
+      + `<span class="v2note">0＝瞎猜，1＝完全正确；三次独立检验都是正的，越高越可信</span>`
+      + `<br><b>涨还是跌：</b>准度和抛硬币差不多`
+      + `<span class="v2note">（${V.n_folds} 次独立检验的综合得分 ${(V.cls?.macro_f1||[]).map(x=>x.toFixed(2)).join(' / ') || '—'}；`
+      + `“永远猜横盘”约 0.21，只比它好一点点）</span>`
+      + `<br><b>价格高度：</b>不准<span class="v2note">（平均误差和“假设不涨不跌”差不多，${V.skill_min}% ~ +${V.skill_max}%）</span>`
+      + `<br><span class="v2note">模型训练于 ${tp.trained_at}</span>`
+    : (tp ? `已经算出来了，<span class="v2note">但这一档还没做过检验</span>` : '未加载');
+  return `
+  <p class="lead">都是用没参与训练的历史数据算出来的；不同项目之间不要直接比大小。</p>
+  <div class="rep-2col">
+    <div>
+      <table class="v2tab">
+        <tr><th style="width:172px">项目</th><th>结果与意思</th></tr>
+        ${row('找到几段真正不同的历史', `${T.effN ?? d.raw.effN} 段（一开始匹配到 ${d.raw.n} 段，去掉时间重叠的）`)}
+        ${row('这些片段后来差多少', T.disp_iqr != null ? `中间一半的差距 ${v2f(T.disp_iqr)} 个百分点（从 ${v2f(T.disp_min)}% 到 ${v2f(T.disp_max)}%）` : '—')}
+        ${row('现在算波动大还是小', (T.vol_z != null ? `${v2f(T.vol_z,2)}（0＝和平时差不多，越大＝越剧烈）` : '—')
+            + (T.mae_same_vol != null ? `　同样波动时的历史误差 ${v2f(T.mae_same_vol)} 个百分点（${T.n_same_vol} 条）` : ''))}
+        ${row('这只股票自己的历史', `用了 ${B.n_windows||0} 段（${span}）；平时波动 ${v2p(B.vol_p50)}%，现在 ${v2p(B.vol)}%`)}
+        ${row('未来走势模型（紫线）', tpRow)}
+        ${row('大盘整体会涨会跌？', MKT)}
+        ${row('涨跌概率修正过吗', tpCal)}
+        ${row('图上的浅色区间', tpBand)}
+        ${row('这个页面不提供', '不给“能涨到多少”的价位；不给“上涨概率”；相似案例不参与风险计算')}
+      </table>
+    </div>
+    <div>
+      <table class="v2tab">
+        <tr><th style="width:104px">参考了什么</th><th style="width:150px">具体数值</th><th>怎么理解</th><th style="width:56px">可信度</th></tr>
+        ${d.basis.map(b=>`<tr><td>${b.name}</td><td>${b.value}</td>
+          <td class="v2note">${b.note}</td><td class="gr">${b.grade}</td></tr>`).join('')}
+      </table>
+      <ul class="v2notes">${d.notes.map(n=>`<li>${n}</li>`).join('')}</ul>
+    </div>
+  </div>`;
+}
+// ---------- 绘图 ----------
+function scale(vb, dom, rng) { const [a,b]=dom,[c,e]=rng; return c + (vb-a)/(b-a)*(e-c); }
+// 停牌空洞：用虚线把断开的两端连起来，并在够宽处标注
+function gapMarks(bars, X, Y, unit) {
+  let out = '';
+  let prev = -1;
+  for (let i = 0; i < bars.length; i++) {
+    if (!bars[i]) continue;
+    if (prev >= 0 && i - prev > 1) {
+      const n = i - prev - 1;
+      const x1 = X(prev), x2 = X(i);
+      out += `<line x1="${x1.toFixed(1)}" y1="${Y(bars[prev][3]).toFixed(1)}" x2="${x2.toFixed(1)}" y2="${Y(bars[i][0]).toFixed(1)}"
+        stroke="#cfc7b6" stroke-width="1" stroke-dasharray="3 3"/>`;
+      out += `<rect x="${x1.toFixed(1)}" y="${(Y(bars[prev][3])-0).toFixed(1)}" width="0" height="0"/>`;
+      if (x2 - x1 > 42) {
+        out += `<text x="${((x1+x2)/2).toFixed(1)}" y="${(Y((bars[prev][3]+bars[i][0])/2)-4).toFixed(1)}"
+          font-size="10.5" fill="#a9a294" text-anchor="middle">停牌 ${n}${unit}</text>`;
+      }
+    }
+    prev = i;
+  }
+  return out;
+}
+
+function candles(bars, X, Y, bw) {  let s = '';
+  bars.forEach((b, i) => {
+    if (!b) return;
+    const [o,h,l,c] = b, x = X(i), up = c >= o, col = up ? '#b02a1f' : '#1c6b4a';
+    s += `<line x1="${x}" x2="${x}" y1="${Y(h).toFixed(1)}" y2="${Y(l).toFixed(1)}" stroke="${col}" stroke-width="1"/>`;
+    const yt = Y(Math.max(o,c)), yb = Y(Math.min(o,c));
+    s += `<rect x="${(x-bw/2).toFixed(1)}" y="${yt.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(1,yb-yt).toFixed(1)}" fill="${col}"/>`;
+  });
+  return s;
+}
+function drawMain(el, d) {
+  const L = d.target.L, H = d.horizon, bars = d.target.ohlc || [], fc = d.forecast || {};
+  const W = 1280, HH = 470, pad = {l: 62, r: 56, t: 16, b: 34};
+  const xmin = -(L - 1), xmax = H;
+  let ys = [];
+  bars.forEach(b => { if (b) ys.push(b[1], b[2]); });
+  const tp = (d.trendpath && d.trendpath.path && d.trendpath.path.length) ? d.trendpath.path : null;
+  const SIM = (d.trendpath && d.trendpath.sim) ? d.trendpath.sim : null;
+  if (tp && !SIM) {
+    tp.forEach(q => ys.push(q.price));
+    if (d.trendpath.band) d.trendpath.band.forEach(q => ys.push(q.lo, q.hi));
+  }
+  if (SIM) {
+    (SIM.medoid || []).forEach(q => ys.push(q.price));
+    (SIM.scenarios || []).forEach(sc => sc.forEach(q => ys.push(q.price)));
+  }
+  if (fc['10'] && d.showAnalog) ys.push(...fc['10'], ...fc['90']);
+  (d.target.real || []).forEach(b => { if (b) ys.push(b[1], b[2]); });
+  ys = ys.filter(v => isFinite(v));
+  if (!ys.length) { el.innerHTML = '<div class="idle">无数据</div>'; return; }
+  const y0 = Math.min(...ys), y1 = Math.max(...ys), pd = (y1-y0)*.08 || 1;
+  const ylo = Math.max(0, y0 - pd), yhi = y1 + pd;
+  const X = i => scale(i, [xmin, xmax], [pad.l, W-pad.r]);
+  const Y = v => scale(v, [ylo, yhi], [HH-pad.b, pad.t]);
+  const step = (W-pad.l-pad.r)/(xmax-xmin);
+  let s = `<svg viewBox="0 0 ${W} ${HH}">`;
+  s += `<defs><clipPath id="cm"><rect x="${pad.l}" y="${pad.t}" width="${W-pad.l-pad.r}" height="${HH-pad.t-pad.b}"/></clipPath>`
+    + `<pattern id="futureHatch" width="12" height="12" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">`
+    + `<rect width="12" height="12" fill="#f9f6ee"/><line x1="0" y1="0" x2="0" y2="12" stroke="#ece5d4" stroke-width="1.2"/></pattern></defs>`;
+  for (let t = 0; t <= 5; t++) {
+    const v = ylo + (yhi - ylo) * t / 5;
+    const pct = d.target.price ? ((v/d.target.price-1)*100) : 0;
+    s += `<line x1="${pad.l}" x2="${W-pad.r}" y1="${Y(v)}" y2="${Y(v)}" stroke="#ece7db"/>
+      <text x="${pad.l-6}" y="${Y(v)+3.5}" font-size="11" fill="#a9a294" text-anchor="end">${v.toFixed(v<20?2:1)}</text>
+      <text x="${W-pad.r+5}" y="${Y(v)+3.5}" font-size="10.5" fill="#b3ab9b">${pct>0?'+':''}${pct.toFixed(0)}%</text>`;
+  }
+  s += `<g clip-path="url(#cm)"><rect x="${X(0)}" y="${pad.t}" width="${W-pad.r-X(0)}" height="${HH-pad.t-pad.b}" fill="url(#futureHatch)"/>`;
+  if (fc['10'] && d.showAnalog) {
+    const n = fc['10'].length;
+    const band = (a,b,col,op) => {
+      let dd = `M ${X(0)} ${Y(a[0])}`;
+      for (let i=1;i<n;i++) dd += ` L ${X(i)} ${Y(a[i])}`;
+      for (let i=n-1;i>=0;i--) dd += ` L ${X(i)} ${Y(b[i])}`;
+      return `<path d="${dd} Z" fill="${col}" opacity="${op}"/>`;
+    };
+    s += band(fc['10'], fc['90'], '#b02a1f', .12);
+    s += band(fc['25'], fc['75'], '#b02a1f', .19);
+    // 相似片段的平均后续路径（仅在没接趋势模型时用）
+    const pline = (d.predpath && d.predpath.length)
+      ? d.predpath.map(v => d.target.price * Math.exp(v))
+      : (fc['mean'] || null);
+    if (pline && !tp) {
+      let dp = `M ${X(0)} ${Y(pline[0])}`;
+      for (let i = 1; i < pline.length; i++) dp += ` L ${X(i)} ${Y(pline[i])}`;
+      s += `<path d="${dp}" fill="none" stroke="#6b3fa0" stroke-width="2.6" opacity=".95"/>`;
+    }
+  }
+  s += candles(bars, i => X(xmin+i), Y, Math.max(1.5, step*.66));
+  if (tp && !SIM && d.trendpath.cond_scenarios) {
+    const COL = { '市场偏强': '#b02a1f', '市场中性': '#8a8377', '市场偏弱': '#1c6b4a' };
+    d.trendpath.cond_scenarios.filter(sc => sc.name !== '市场中性').forEach(sc => {
+      const pp = sc.path || [];
+      if (pp.length < 2) return;
+      let dp3 = `M ${X(pp[0].step)} ${Y(pp[0].price)}`;
+      for (let i = 1; i < pp.length; i++) dp3 += ` L ${X(pp[i].step)} ${Y(pp[i].price)}`;
+      s += `<path d="${dp3}" fill="none" stroke="${COL[sc.name] || '#8a8377'}" stroke-width="1.3"
+        stroke-dasharray="5 4" opacity=".7"><title>${sc.name}（条件情景，非概率）</title></path>`;
+    });
+  }
+  if (tp && !SIM && d.trendpath.scenarios) {
+    d.trendpath.scenarios.forEach(sc => {
+      if (!sc || sc.length < 2) return;
+      const xs2 = sc.map(q => q.step), ys3 = sc.map(q => q.price);
+      let dp2 = `M ${X(xs2[0])} ${Y(ys3[0])}`;
+      for (let i = 1; i < sc.length; i++) dp2 += ` L ${X(xs2[i])} ${Y(ys3[i])}`;
+      s += `<path d="${dp2}" fill="none" stroke="#ab8fc7" stroke-width="1" opacity=".55"/>`;
+    });
+  }
+  if (tp && d.trendpath.band && !SIM) {
+    const bd = d.trendpath.band, n = bd.length;
+    const X0 = i => X(i);
+    let dd = `M ${X0(0)} ${Y(bd[0].hi)}`;
+    for (let i = 1; i < n; i++) dd += ` L ${X0(bd[i].step)} ${Y(bd[i].hi)}`;
+    for (let i = n - 1; i >= 0; i--) dd += ` L ${X0(bd[i].step)} ${Y(bd[i].lo)}`;
+    s += `<path d="${dd} Z" fill="#6b3fa0" opacity=".13"/>`;
+  }
+  if (tp && !SIM) {
+    // 节点之间用单调三次（Fritsch–Carlson）平滑连接：只是画法，中间点不是独立预测
+    const H = d.horizon, nodes = tp;
+    const xs = nodes.map(q => q.step), ys2 = nodes.map(q => q.price);
+    const px = [];
+    const n = xs.length;
+    const dl = [];
+    for (let i = 0; i < n - 1; i++) dl.push((ys2[i+1] - ys2[i]) / (xs[i+1] - xs[i]));
+    const m = new Array(n).fill(0);
+    for (let i = 1; i < n - 1; i++) {
+      if (dl[i-1] * dl[i] <= 0) m[i] = 0;
+      else {
+        const h0 = xs[i] - xs[i-1], h1 = xs[i+1] - xs[i];
+        m[i] = (dl[i-1] + dl[i]) / 2;   // 简化：加权平均后再做单调限幅
+        const lim = 3 * Math.min(Math.abs(dl[i-1]), Math.abs(dl[i]));
+        if (Math.abs(m[i]) > lim) m[i] = Math.sign(m[i]) * lim;
+      }
+    }
+    m[0] = dl[0]; m[n-1] = dl[n-2];
+    let seg = 0;
+    for (let i = 0; i <= H; i++) {
+      while (seg < n - 2 && xs[seg+1] < i) seg++;
+      const h = xs[seg+1] - xs[seg], t = Math.max(0, Math.min(1, (i - xs[seg]) / h));
+      const t2 = t*t, t3 = t2*t;
+      const v = (2*t3 - 3*t2 + 1) * ys2[seg] + (t3 - 2*t2 + t) * h * m[seg]
+              + (-2*t3 + 3*t2) * ys2[seg+1] + (t3 - t2) * h * m[seg+1];
+      px.push(v);
+    }
+    let dp = `M ${X(0)} ${Y(px[0])}`;
+    for (let i = 1; i < px.length; i++) dp += ` L ${X(i)} ${Y(px[i])}`;
+    s += `<path id="tpline" d="${dp}" fill="none" stroke="#6b3fa0" stroke-width="2.8" opacity=".95"/>`;
+    const stepLab = Math.max(1, Math.round(nodes.length / 4));
+    const lastNx = X(nodes[nodes.length - 1].step);
+    let lblX = -1e9, ord = 0;
+    let hiNode = nodes[0];
+    nodes.forEach(q => { if (q.price > hiNode.price) hiNode = q; });
+    s += `<circle cx="${X(hiNode.step)}" cy="${Y(hiNode.price)}" r="3.6" fill="#6b3fa0"
+      stroke="#fff" stroke-width="1.6"><title>这条路径最高 ${hiNode.price}（第 ${hiNode.step} ${d.unit}）</title></circle>`;
+    s += `<text x="${X(hiNode.step)}" y="${Y(hiNode.price) - 13}" font-size="10.5" fill="#4f2c74"
+      text-anchor="middle" font-variant-numeric="tabular-nums">最高 ${hiNode.price.toFixed(2)}</text>`;
+    nodes.forEach((q, i) => {
+      const cx = X(q.step), cy = Y(q.price);
+      const tip = `${q.date || ''}  第 ${q.step} ${d.unit}  价 ${q.price}  ${q.ret > 0 ? '+' : ''}${q.ret}%`;
+      const isEnd = i === nodes.length - 1;
+      s += `<circle cx="${cx}" cy="${cy}" r="${isEnd ? 3.4 : 2.6}" fill="#6b3fa0"${isEnd ? ' class="pulseNode"' : ''}>`
+         + `<title>${tip}</title></circle>`;
+      const isLast = i === nodes.length - 1;
+      if (isLast || (i > 0 && i % stepLab === 0)) {
+        if (!isLast && Math.abs(cx - lastNx) < 58) return;   // 别贴着末点
+        if (Math.abs(cx - lblX) < 48) return;               // 别和上一个标注叠在一起
+        lblX = cx;
+        const lbl = `${q.ret > 0 ? '+' : ''}${q.ret.toFixed(1)}%`;
+        const above = (ord++ % 2 === 0);
+        const anch = isLast ? 'end' : 'middle';
+        const dx = isLast ? -5 : 0;
+        s += `<text x="${cx + dx}" y="${above ? cy - 9 : cy + 14}" font-size="10.5" fill="#6b3fa0"
+          text-anchor="${anch}" font-variant-numeric="tabular-nums">${lbl}</text>`;
+        if (isLast && q.date) {
+          s += `<text x="${cx + dx}" y="${above ? cy - 20 : cy + 25}" font-size="10" fill="#a9a294"
+            text-anchor="${anch}">${String(q.date)}</text>`;
+        }
+      }
+    });
+  }
+  s += gapMarks(bars, i => X(xmin + i), Y, d.unit);
+  const ROLL = (d.trendpath && d.trendpath.roll) || null;
+  if (SIM) {
+    const base0 = (ROLL && ROLL.final && ROLL.final.length) ? ROLL.final : SIM.medoid;
+    const nm0 = (ROLL && ROLL.has_prev) ? '融合路径（继承+重预测）' : '最有可能的样子';
+    const paths = [{ name: nm0, arr: base0 }]
+      .concat((SIM.scenarios || []).slice(0, 3).map((sc, i) => ({ name: '可能 ' + (i + 1), arr: sc })));
+    // 继承（昨天滚动过来）与今天重预测：各画一条细参考线
+    if (ROLL && ROLL.has_prev) {
+      const rl = (arr, col, op, dash) => {
+        if (!arr || arr.length < 2) return '';
+        let dd2 = `M ${X(arr[0].step)} ${Y(arr[0].price)}`;
+        for (let i = 1; i < arr.length; i++) dd2 += ` L ${X(arr[i].step)} ${Y(arr[i].price)}`;
+        return `<path d="${dd2}" fill="none" stroke="${col}" stroke-width="1.3" opacity="${op}"
+          ${dash ? `stroke-dasharray="${dash}"` : ''}/>`;
+      };
+      s += rl(ROLL.inherited, '#a9a294', .8, '5 4');
+      s += rl(ROLL.fresh, '#ab8fc7', .75, '2 3');
+    }
+    const sel = Math.max(0, Math.min(paths.length - 1, d.scenIdx | 0));
+    const line = (arr, col, w, op, idx) => {
+      if (!arr || arr.length < 2) return '';
+      let dd = `M ${X(arr[0].step)} ${Y(arr[0].price)}`;
+      for (let i = 1; i < arr.length; i++) dd += ` L ${X(arr[i].step)} ${Y(arr[i].price)}`;
+      return `<path data-scen="${idx}" d="${dd}" fill="none" stroke="${col}" stroke-width="${w}"
+        opacity="${op}" style="cursor:pointer"/>`;
+    };
+    paths.forEach((p, i) => { if (i !== sel) s += line(p.arr, '#c2b0d8', 1, .32, i); });
+    const cur = paths[sel].arr;
+    // 主路径先垫一层极淡的粗线，让它从网格里浮起来
+    if (cur && cur.length > 1) {
+      let dg = `M ${X(cur[0].step)} ${Y(cur[0].price)}`;
+      for (let i = 1; i < cur.length; i++) dg += ` L ${X(cur[i].step)} ${Y(cur[i].price)}`;
+      s += `<path d="${dg}" fill="none" stroke="#6b3fa0" stroke-width="9" opacity=".07"/>`;
+    }
+    s += line(cur, '#6b3fa0', 2.6, .97, sel);
+    // 悬停说明：把当前趋势阶段与结构原因带进每个节点
+    const ST = (d.trendpath && d.trendpath.stage) || null;
+    const why = ST ? `当时判断：${ST.label}｜高点${ST.hh ? '抬高' : (ST.lh ? '降低' : '—')}·`
+      + `低点${ST.hl ? '抬高' : (ST.ll ? '降低' : '—')}｜回调 ${ST.pullback_pct}%｜`
+      + `ATR 历史 ${ST.atr_rank} 分位${ST.false_break ? '｜疑似假突破' : ''}` : '';
+    const first = cur[0], last = cur[cur.length - 1];
+    const lastIdx = cur.length - 1, lastX = X(cur[lastIdx].step);
+    const everyM = Math.max(1, Math.round((cur.length - 1) / 5));
+    let lblX = -1e9, ord = 0;
+    cur.forEach((q, idx) => {
+      const isLast = idx === lastIdx;
+      if (!isLast && !(idx > 0 && idx % everyM === 0)) return;
+      const cx = X(q.step);
+      if (!isLast && Math.abs(cx - lastX) < 58) return;   // 别贴着末点
+      if (Math.abs(cx - lblX) < 48) return;               // 别和上一个标注叠在一起
+      lblX = cx;
+      const pct = (q.price / first.price - 1) * 100;
+      const above = (ord++ % 2 === 0);
+      s += `<text x="${cx + (isLast ? -6 : 0)}" y="${above ? Y(q.price) - 8 : Y(q.price) + 14}"
+        font-size="10.5" fill="#6b3fa0" text-anchor="${isLast ? 'end' : 'middle'}"
+        font-variant-numeric="tabular-nums">${pct > 0 ? '+' : ''}${pct.toFixed(1)}%`
+        + `<title>第 ${q.step} ${d.unit}后 · 价 ${q.price}（${pct > 0 ? '+' : ''}${pct.toFixed(1)}%）`
+        + `${why ? '\n' + why : ''}</title></text>`;
+    });
+    // 最高点：加一个点并标出手数
+    let hi = cur[0];
+    cur.forEach(q => { if (q.price > hi.price) hi = q; });
+    s += `<circle cx="${X(hi.step)}" cy="${Y(hi.price)}" r="3.6" fill="#6b3fa0" stroke="#fff" stroke-width="1.6">
+      <title>这条路径最高 ${hi.price}（${((hi.price / first.price - 1) * 100).toFixed(1)}%，第 ${hi.step} ${d.unit}）</title></circle>`;
+    s += `<text x="${X(hi.step)}" y="${Y(hi.price) - 13}" font-size="10.5" fill="#4f2c74"
+      text-anchor="middle" font-variant-numeric="tabular-nums">最高 ${hi.price.toFixed(2)}</text>`;
+    const RW = (d.trendpath && d.trendpath.roll) || null;
+    const rtxt = (RW && RW.has_prev)
+      ? `　融合 w=${(RW.w * 100).toFixed(0)}%（昨天偏差 ${RW.dev_pct != null ? RW.dev_pct + '%/' + RW.bucket : '—'}）` : '';
+    s += `<circle cx="${X(last.step)}" cy="${Y(last.price)}" r="3.2" fill="#6b3fa0" class="pulseNode">
+      <title>${paths[sel].name} 终点 ${last.price}（${((last.price / first.price - 1) * 100).toFixed(1)}%）${rtxt}${why ? '\n' + why : ''}</title></circle>`;
+  }
+  // 真实后续
+  const realBars = (d.target.real || []);
+  const realOk = d.target.later && realBars.some(b => b);
+  if (realOk) {
+    let dd = `M ${X(-0.5)} ${Y(bars[bars.length-1][3])}`;
+    let started = false;
+    realBars.forEach((b,i) => { if (b) { dd += ` L ${X(i+1)} ${Y(b[3])}`; started = true; } });
+    if (started) s += `<path d="${dd}" fill="none" stroke="#555" stroke-width="1.8" stroke-dasharray="4 3"/>`;
+  }
+  s += `</g>`;
+  s += `<line x1="${X(0)}" x2="${X(0)}" y1="${pad.t}" y2="${HH-pad.b}" stroke="#555" stroke-dasharray="4 3"/>`;
+  s += `<text x="${X(0)+4}" y="${pad.t+11}" font-size="11.5" fill="#555">此时 →</text>`;
+  s += `<text x="${X(xmin)}" y="${HH-5}" font-size="11.5" fill="#a9a294">${d.target.start}</text>`;
+  s += `</svg>`;
+  el.innerHTML = s;
+  // 紫线描线动画（只在支持 getTotalLength 时做，失败不影响显示）
+  try {
+    const pl = el.querySelector('#tpline');
+    if (pl && pl.getTotalLength) {
+      const L = pl.getTotalLength();
+      pl.style.strokeDasharray = L;
+      pl.style.strokeDashoffset = L;
+      pl.getBoundingClientRect();
+      pl.style.transition = 'stroke-dashoffset .95s cubic-bezier(.22,.61,.36,1)';
+      pl.style.strokeDashoffset = 0;
+    }
+  } catch (e) {}
+}
+
