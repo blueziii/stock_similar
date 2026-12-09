@@ -78,7 +78,7 @@ SIM_MAX_BIN = 64
 # v3.4：**中心化改为按 as_of 现算**——v3.3 存的是"对全部 OOF 残差求的均值"再落盘，
 #       历史 as_of 的模拟会用上它之后那些折的偏差（未来信息），而成熟度筛选发生在中心化之后，
 #       等于筛不掉。现在落盘 `eps_raw`（未去偏），`simulate()` 先筛成熟行、再对这一批求偏差、再去偏。
-SIM_VERSION = "sim-v3.4-2026-12"
+SIM_VERSION = "sim-v3.6-2026-12"
 # 折数 N_BLOCKS 定义在 path_predict（分类器折要用同一份），这里从那里导入
 # 筛选后残差池的最小行数；不足就明确"当时没有足够成熟样本"
 MIN_POOL = 500
@@ -100,6 +100,25 @@ def sim_predict(m, X):
 
 def sim_path(period, H):
     return os.path.join(OUT, f"path_sim_{period}_H{H}.pkl")
+
+
+def _per_seg_cap(max_pool_rows):
+    """每折残差池的行数上限。
+
+    **只依赖 `max_pool_rows`（固定参数）**，不再除以折数 nb —— nb 会随数据增长变化，
+    一变化历史残差池的取样规则就变，历史预测也就不再可复现。
+    """
+    return max(2000, int(max_pool_rows) // 4)
+
+
+def _stride_pow2(n, cap):
+    """最小的 2 的幂步长，使 ceil(n/step) <= cap。步长取 2 的幂 → 池子长大不到一倍时取样不变。"""
+    if n <= cap:
+        return 1
+    step = 1
+    while n // step > cap or (n + step - 1) // step > cap:
+        step *= 2
+    return int(step)
 
 
 def build_params(period, H, stride, n_blocks, seed, max_train_rows, max_pool_rows,
@@ -324,7 +343,19 @@ def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True,
     segs = []
     for b in range(1, nb + 1):
         lo = int(cuts[b][0])
-        hi = int(cuts[b + 1][0]) if b < nb else d.T
+        # 最后一折的右端：**fixed 锚点下按 uidx 的"位置 + L"算**，不能用 d.T ——
+        # 用 d.T 的话"最后一段"会随数据长度变长/变短（截断历史就变短），
+        # 于是这一段的行数、池子取样步长、残差池内容全都跟着变，
+        # 历史 as_of 的紫线也就不再可复现（scripts/check_causal_rebuild.py 抓到的正是这个）。
+        # 注意单位：`FIXED_FOLD_LEN` 是**唯一时点个数**，而 lo/hi 是 K 线下标，
+        # 两者之间差一个 stride，所以必须经 uidx 换算（直接 `lo + L` 会把折切成 1/3 长）。
+        if b < nb:
+            hi = int(cuts[b + 1][0])
+        elif _anchor == "fixed":
+            _pos = int(np.searchsorted(uidx, lo))
+            hi = int(uidx[min(_pos + int(FIXED_FOLD_LEN.get(period, 40)), len(uidx) - 1)])
+        else:
+            hi = d.T
         segs.append(dict(idx=b, start=lo, end=hi,
                          first_date=str(d.dates[min(lo, d.T - 1)]),
                          last_date=str(d.dates[min(hi - 1, d.T - 1)]),
@@ -353,9 +384,13 @@ def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True,
             if verbose:
                 print(f"  折 {sg['idx']}：样本外行数只有 {pool_idx.size}，跳过", flush=True)
             continue
-        if pool_idx.size > max_pool_rows // nb:
-            pool_idx = rng.choice(pool_idx, size=max_pool_rows // nb, replace=False)
-            pool_idx.sort()
+        if pool_idx.size > _per_seg_cap(max_pool_rows):
+            # **不能随机抽**：`rng.choice` 抽掉哪些行，取决于"池子有多大"，
+            # 而池子大小 = 未来数据的多少 → 历史 as_of 的残差池不再是历史数据的函数
+            # （`scripts/check_causal_rebuild.py` 实测：截掉未来后同一时点的成熟残差
+            #  从 11,980 变成 27,614，紫线跟着变）。
+            # 改成**按 2 的幂等距**取子集：只要池子没长大到需要更大步长，取到的行完全不变。
+            pool_idx = pool_idx[::_stride_pow2(pool_idx.size, _per_seg_cap(max_pool_rows))]
         reg, booster = _train_nodes(X, Y, tr_m, H, seed, n_jobs, verbose,
                                     tag=f"折{sg['idx']} ")
         if not reg:
@@ -757,7 +792,12 @@ def simulate(td, code, as_of_index=None, H=26, n_paths=500, n_show=6, verbose=Fa
     except Exception:
         pool_idx, nsel = np.arange(n), n
 
-    seed = int(hashlib.md5(f"{code}|{d.dates[i]}|{td.period}|{Hh}|{b.get('sig','')}|sim"
+    # 随机种子只由"这次预测的身份"决定：股票 + 时点 + 周期 + 档位 + 算法版本。
+    # **绝不能掺进缓存签名**（原来掺了 `b['sig']`）：签名里含行情指纹，数据一更新签名就变，
+    # 同一个历史时点的 500 条抽样就整批换掉 —— 于是"截掉未来行情、重建缓存"后，
+    # 残差池明明一模一样（实测 3,955 行、偏差 4.221% 全同），紫线却完全变了。
+    # 那是纯粹的不可复现，不是新信息（新数据的残差在 as_of 处根本没成熟、进不了池）。
+    seed = int(hashlib.md5(f"{code}|{d.dates[i]}|{td.period}|{Hh}|{SIM_VERSION}|{b.get('block')}|sim"
                            .encode()).hexdigest()[:8], 16)
     rng = np.random.default_rng(seed)
     paths, rets = [], []
