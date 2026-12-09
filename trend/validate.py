@@ -49,7 +49,37 @@ def acc_at_cov(p, y, covs=(0.05, 0.1, 0.2, 0.3, 0.5, 0.7, 1.0)):
     out = {}
     y = np.asarray(y)
     p = np.asarray(p, dtype=float)
-    if p.ndim != 2 or p.shape[1] < 3 or len(y) < 200:
+    if p.ndim != 2 or p.shape[1] < 2 or len(y) < 200:
+        return out
+    # --- 二分类（如"最强 30% vs 最弱 30%"）：只有方向口径，没有"震荡" ---
+    if p.shape[1] == 2:
+        conf = p.max(axis=1)
+        pred = p.argmax(axis=1)
+        ok = np.isfinite(conf) & (y >= 0)
+        idx_all = np.where(ok)[0]
+        if len(idx_all) < 200:
+            return out
+        order = idx_all[np.argsort(-conf[idx_all])]
+        nn = len(idx_all)
+        dirs = {}
+        for c in covs:
+            k = max(1, int(round(nn * c)))
+            idx = order[:k]
+            dirs[f"{int(round(c*100))}%"] = round(float(np.mean(pred[idx] == y[idx])) * 100, 1)
+        out["dir"] = dirs
+        out["dir_all"] = dirs.get("100%")
+        out["dir_n"] = int(nn)
+        for c in (1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.15, 0.1, 0.05):
+            k = max(1, int(round(nn * c)))
+            idx = order[:k]
+            hit = float(np.mean(pred[idx] == y[idx])) * 100
+            if hit >= 70.0:
+                out["dir_reach70"] = dict(coverage_pct=round(c * 100, 1), acc_pct=round(hit, 1))
+                break
+        else:
+            out["dir_reach70"] = None
+        return out
+    if p.shape[1] < 3:
         return out
     # --- 三分类 ---
     conf = p.max(axis=1)

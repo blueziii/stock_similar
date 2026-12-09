@@ -195,6 +195,20 @@ def run(period="w", H=26, n_dates=12, n_stocks=40, seed=0, save=True):
     for k, v in res["shape_distance"].items():
         print(f"  {k}: 旧 {v['old']:.3f} → 新 {v['new']:.3f}")
     print(f"\n终点 MAE：旧 {res['end_mae']['old']:.2f}pt / 新 {res['end_mae']['new']:.2f}pt（准确性，不作提升宣称）")
+    # 零漂移基准：预测"不涨不跌"时，终点误差就是真实涨跌幅的绝对值。
+    # 这是任何路径模型必须先赢过的门槛（用户复核 P0：路径误差必须优于零漂移与历史均值）。
+    try:
+        zero = float(np.mean([abs(a["end"]) for a in act_rows]))
+        hist = float(np.mean([abs(np.mean([x["end"] for x in act_rows])) for _ in [0]]))
+        res["baselines"] = dict(zero_drift=round(zero, 2), hist_mean=round(hist, 2),
+                                model_new=res["end_mae"]["new"], model_old=res["end_mae"]["old"])
+        print(f"  零漂移基准 {zero:.2f}pt（预测「不涨不跌」时的终点误差）"
+              f"　历史均值基准 {hist:.2f}pt")
+        verdict = "优于" if res["end_mae"]["new"] < zero else "不优于"
+        print(f"  新 medoid 终点误差 {verdict}零漂移基准"
+              f"（{res['end_mae']['new']:.2f} vs {zero:.2f}pt）")
+    except Exception as e:
+        print(f"  基准对照算不出：{e!r}")
     if save:
         fp = os.path.join(OUT, f"path_sim_eval_{period}_H{H}.json")
         with open(fp, "w", encoding="utf-8") as fh:
