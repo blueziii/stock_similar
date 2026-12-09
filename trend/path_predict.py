@@ -870,7 +870,21 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
                 prev_new=[{"step": int(q["step"]), "price": float(q["price"])} for q in roll["fresh"]],
                 inherited=[{"step": int(q["step"]), "price": float(q["price"])} for q in roll["inherited"]],
                 final=[{"step": int(q["step"]), "price": float(q["price"])} for q in roll["final"]],
-                n_final=len(roll["final"]), model_trained=str(b.get("sig") or ""),
+                n_final=len(roll["final"]),
+                # 版本溯源：复盘时要知道这条紫线是哪一版 path_sim / 特征 / 残差池 / 折长 / 种子
+                # 生成的（原来只存 path_cache 的 sig，与画紫线的模型不是一回事）。
+                prov=dict(sim_sig=str(sim.get("sig") or ""),
+                          sim_version=str(sim.get("sim_version") or ""),
+                          model_used=str(sim.get("model_used") or ""),
+                          bias_scope=str(sim.get("bias_scope") or ""),
+                          pool_matured=int(sim.get("pool_matured") or 0),
+                          pool_total=int(sim.get("pool_total") or 0),
+                          pool_span=list(sim.get("pool_span") or []),
+                          block=int(sim.get("block") or 0),
+                          seed=int(sim.get("seed") or 0),
+                          feat_version=str(sim.get("feat_version") or ""),
+                          data_cutoff=str(sim.get("data_cutoff") or ""),
+                          return_basis=str(sim.get("return_basis") or "")), model_trained=str(b.get("sig") or ""),
                 ts=time.strftime("%Y-%m-%d %H:%M")))
         except Exception:
             roll = None
@@ -891,7 +905,24 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
                 # medoid 的终点还含随机残差，符号近随机，不能当模型方向。
                 skel=[round(float(q["price"]), 2) for q in (sim.get("trend_path") or [])],
                 stage=(stage or {}).get("label") if isinstance(stage, dict) else None,
-                block=sim.get("block"), pool_cond=bool(sim.get("pool_cond"))))
+                block=sim.get("block"), pool_cond=bool(sim.get("pool_cond")),
+                # ---- 版本溯源（P1：原来只存了 path_cache 的 sig，与画紫线的 path_sim 不是一回事）----
+                prov=dict(
+                    sim_sig=str(sim.get("sig") or ""),          # 画这条紫线的 path_sim 缓存
+                    sim_version=str(sim.get("sim_version") or
+                                    (sim.get("bias_scope") and "sim-v3.4-2026-12") or ""),
+                    model_used=str(sim.get("model_used") or ""),  # 折模型 / 最终模型
+                    bias_scope=str(sim.get("bias_scope") or ""),  # per_asof = 去偏只用当时成熟残差
+                    pool_matured=int(sim.get("pool_matured") or 0),
+                    pool_total=int(sim.get("pool_total") or 0),
+                    pool_span=list(sim.get("pool_span") or []),
+                    block=int(sim.get("block") or 0),
+                    seed=int(sim.get("seed") or 0),
+                    feat_version=str(sim.get("feat_version") or FEATURE_VERSION),
+                    data_cutoff=str(sim.get("data_cutoff") or ""),  # 建缓存时的最后一根 K 线
+                    return_basis="excess_over_market",             # 标签是超额，不是绝对涨跌
+                    cls_sig=str(b.get("sig") or ""),               # 概率/分类那套模型
+                )))
     except Exception:
         pass
     # 「市场偏强/偏弱」条件情景已删除（V3.5）：它只是假设，不是预测，见 cond_scenarios 的说明

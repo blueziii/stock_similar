@@ -49,6 +49,7 @@
 import os
 import sys
 import time
+import json
 import hashlib
 import argparse
 import threading
@@ -60,7 +61,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
-from trend.data import TrendData, FEATURE_ORDER  # noqa: E402
+from trend.data import TrendData, FEATURE_ORDER, FEATURE_VERSION  # noqa: E402
 from trend.path_model import make_regressor  # noqa: E402
 from trend.path_predict import (load_or_build_panel, data_sig, events_sig,  # noqa: E402
                                 PANEL_H, N_BLOCKS)
@@ -74,7 +75,10 @@ SIM_MAX_BIN = 64
 # v3.1：训练目标补回"同日全市场截面去均值"（v3.0 漏掉，骨架会带上市场漂移）
 # v3.2：产物里增加 params（stride/采样上限/折数…），签名改为覆盖全部输入
 # v3.3：残差池中心化（去掉模型样本外偏差造成的 +2.6%~3.2% 假漂移，见 eps_bias 字段）
-SIM_VERSION = "sim-v3.3-2026-12"
+# v3.4：**中心化改为按 as_of 现算**——v3.3 存的是"对全部 OOF 残差求的均值"再落盘，
+#       历史 as_of 的模拟会用上它之后那些折的偏差（未来信息），而成熟度筛选发生在中心化之后，
+#       等于筛不掉。现在落盘 `eps_raw`（未去偏），`simulate()` 先筛成熟行、再对这一批求偏差、再去偏。
+SIM_VERSION = "sim-v3.4-2026-12"
 # 折数 N_BLOCKS 定义在 path_predict（分类器折要用同一份），这里从那里导入
 # 筛选后残差池的最小行数；不足就明确"当时没有足够成熟样本"
 MIN_POOL = 500
@@ -83,6 +87,8 @@ MIN_CELL = 3000
 MIN_CELL_BY_MOM = 5000
 # 建面板时要求的最少历史根数：**按周期给常数**（不要依赖 H，否则同一周期会生成多份 170MB 面板）
 PANEL_MIN_HIST = {"d": 40, "w": 40, "m": 24}
+# SIM_FOLD_ANCHOR=fixed 时每折的**固定期数**（绝对锚点，不随数据总量变化）
+FIXED_FOLD_LEN = {"d": 120, "w": 40, "m": 12}
 
 
 def sim_predict(m, X):
@@ -133,6 +139,9 @@ def cache_payload(td, params):
         "seed=%s" % g("seed"),
         "max_train=%s" % g("max_train_rows"),   # 采样上限（原来漏了）
         "max_pool=%s" % g("max_pool_rows"),     # 采样上限（原来漏了）
+        # 折锚点方式也要进签名：否则从 frac 切到 fixed 之后旧缓存仍被判有效，
+        # 看到的还是"边界随数据漂移"的那一版。
+        "anchor=%s" % os.environ.get("SIM_FOLD_ANCHOR", "frac").lower(),
     ])
 
 
@@ -300,16 +309,16 @@ def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True,
         y[ok] = d.Lg[didx[ok] + t, jidx[ok]] - d.Lg[didx[ok], jidx[ok]]
         Y[t] = y - M_all[pos_of, t - 1]                      # 截面超额（与残差同口径）
 
-    # ---- walk-forward 切分：第 0 段只做初始训练，第 1..nb 段出样本外残差 ----
     # 折边界默认按"当前样本等分"（`np.array_split`）：这意味着新数据一到，所有边界整体右移，
     # 同一个历史 as_of 可能落进**另一折**、用另一套折模型与残差池 → 页面上的紫线会变。
-    # 想让它以后不再变，把 SIM_FOLD_ANCHOR=fixed：改为"从样本起点按固定折长切"，
-    # 于是历史时点所属的折永远不变（代价：随着数据增长折数会变多，缓存仍要重建）。
+    # `SIM_FOLD_ANCHOR=fixed` 改成"从样本起点按**固定期数**切"（锚点用绝对下标，不看总量），
+    # 于是历史时点所属的折永远不变；代价是折数会随数据增长（缓存仍要重建，但结论可复现）。
     _anchor = os.environ.get("SIM_FOLD_ANCHOR", "frac").lower()
     if _anchor == "fixed":
-        _L = max(1, len(uidx) // (nb + 1))
+        _L = int(FIXED_FOLD_LEN.get(period, 40))
+        nb = max(1, int(len(uidx) // _L) - 1)
         cuts = [uidx[i * _L:min((i + 1) * _L, len(uidx))] for i in range(nb + 1)]
-        cuts = [c if c.size else np.array([uidx[-1]]) for c in cuts]
+        cuts = [c if c.size else np.array([uidx[-1]], dtype=uidx.dtype) for c in cuts]
     else:
         cuts = np.array_split(uidx, nb + 1)
     segs = []
@@ -394,19 +403,18 @@ def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True,
         off += n_b
     eps = act - mu
     keep = np.isfinite(eps).all(axis=1)
-    eps = eps[keep].astype(np.float32)
-    # **残差必须中心化再重抽样**：eps 是"实际单期超额 − 该折模型预测"，
-    # 而模型在样本外系统性偏低（实测 mean(eps) 单期 +0.12%~+0.20%，t 值 21~28），
-    # 于是 mean(eps) = −mean(模型偏差)。不中心化就等于把这段偏差当成"随机起伏"
-    # 原样加回每一条路径：26 期累积 +2.6%~+3.2% 的假漂移，
-    # 表现为"最有可能的样子"（medoid）系统性高于同一份输出里的骨架（trend_path），
-    # 且 H 越大越明显。见 docs/audit-2026-12-09.md P2。
-    eps_bias = eps.mean(axis=0)
-    eps = (eps - eps_bias).astype(np.float32)
+    eps_raw = eps[keep].astype(np.float32)
+    # **残差必须在抽样前中心化，但偏差只能按 as_of 现算**。
+    # v3.3 的做法是：在这里对**全部** OOF 残差求一次均值、减掉、再落盘。问题是
+    # `simulate()` 的成熟度筛选（`pool_didx + H <= as_of`）发生在**落盘之后**，
+    # 于是历史 as_of 的模拟用到的偏差里，混进了它之后那些折的残差 —— 未来信息。
+    # 现在只落盘原始残差 `eps_raw`，偏差在 `simulate()` 里用"已成熟的那一批"现算。
+    # （这里的 eps_bias 只用于诊断/对照，不参与任何抽样。）
+    eps_bias_global = eps_raw.mean(axis=0)
     pool_didx = i_all[keep].astype(np.int32)
     pool_rows = pool_idx_all[keep]
-    if eps.shape[0] < MIN_POOL:
-        raise RuntimeError(f"残差池完整样本太少（{eps.shape[0]} 行，要求 ≥{MIN_POOL}）")
+    if eps_raw.shape[0] < MIN_POOL:
+        raise RuntimeError(f"残差池完整样本太少（{eps_raw.shape[0]} 行，要求 ≥{MIN_POOL}）")
     vol_col = FEATURE_ORDER.index("vol_state")
     vol = X[pool_rows][:, vol_col].astype(np.float32)
     vol = np.where(np.isfinite(vol) & (vol > 0), vol, np.nanmedian(vol))
@@ -431,7 +439,8 @@ def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True,
     reg_causal_from = int(_didx_tr.max() + H) if _didx_tr.size else 0
     reg_causal_at = str(d.dates[min(reg_causal_from, d.T - 1)]) if reg_causal_from else ""
 
-    choice = _choose_block(eps, BLOCKS, seed=seed)
+    # 块长选择只看残差的自相关结构（去均值不改变 AC），用原始残差即可
+    choice = _choose_block(eps_raw, BLOCKS, seed=seed)
     if verbose:
         print(f"  块长选择：{choice['best']}（各块长的 AC 偏差见 JSON）", flush=True)
 
@@ -446,8 +455,15 @@ def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True,
                reg_causal_from=reg_causal_from,   # as_of >= 它才允许用最终模型
                reg_causal_at=reg_causal_at,
                blocks=block_models,           # 历史 as_of 用：当时可用的模型
-               eps=eps, pool_didx=pool_didx, vol=vol, pmom=pmom,
-               eps_bias=[float(v) for v in eps_bias],   # 中心化时减掉的逐期均值（诊断用）
+               # 折边界本身也留档：复盘时要知道某个历史 as_of 落在哪一折、边界是哪几期
+               fold_anchor=str(os.environ.get("SIM_FOLD_ANCHOR", "frac").lower()),
+               fold_cuts=[str(d.dates[min(int(c[0]), d.T - 1)]) for c in cuts],
+               # `eps_raw` = **未去偏**的 walk-forward 样本外残差。去偏在 `simulate()` 里
+               # 用"as_of 时已成熟的那一批"现算（v3.4 起），不再落盘一个全局偏差。
+               # `eps` 键保留成同一份原始残差（旧含义是"已去偏"，见 SIM_VERSION v3.4 说明）。
+               eps=eps_raw, eps_raw=eps_raw, pool_didx=pool_didx, vol=vol, pmom=pmom,
+               bias_scope="per_asof",
+               eps_bias_global=[float(v) for v in eps_bias_global],   # 只作诊断，不参与抽样
                block=choice["best"], block_evidence=choice["evidence"],
                pool_span=[str(d.dates[int(pool_didx.min())]),
                           str(d.dates[int(pool_didx.max())])],
@@ -605,6 +621,40 @@ def _load_cache(td, H):
 _BUILD_LOCK = threading.Lock()          # 请求内 lazy build 必须串行（固定 .tmp + 分钟级）
 
 
+def market_leg_state(td, H):
+    """市场腿能不能加回来：只有 `path_market` 的独立样本外**验收通过**才允许。
+
+    模型学的是超额（个股 − 全市场），紫线因此等价于"假设大盘不涨不跌"。
+    正确做法是 `个股绝对收益 = 市场腿 + 超额腿`，但市场腿必须先过独立样本外检验。
+    现状（2026-12 验收产物）：d_H60 / m_H12 / w_H26 全部 `enabled=false`
+    （`rejected` 或 `insufficient`）→ 一律按 0 处理，并且把原因写进接口，
+    让人看得见"这条线缺了哪一半"，而不是以为它预测的是绝对涨跌。
+    """
+    out = dict(enabled=False, add_pct=0.0, ref="", reason="")
+    try:
+        fp = os.path.join(OUT, f"path_market_{td.period}_H{int(H)}.json")
+        if not os.path.exists(fp):
+            out["reason"] = "没有该档位的市场模型验收产物 → 市场腿按 0（紫线为超额路径）"
+            return out
+        with open(fp, encoding="utf-8") as fh:
+            d = json.load(fh)
+        v = d.get("verdict") or {}
+        out["ref"] = os.path.basename(fp)
+        if v.get("enabled"):
+            # 真通过验收时才会有这一步：这里没有实现具体的市场预测函数，
+            # 因为到现在为止没有任何档位通过；宁可显式说明，也不要伪造一条市场线。
+            out["reason"] = ("市场模型在验收里标记为通过，但本版本还没有把它的输出接进重建；"
+                             "紫线仍按超额口径")
+        else:
+            out["reason"] = ("市场模型未通过独立样本外验收（%s：%s）→ 紫线是超额路径，"
+                             "等价于假设大盘不涨不跌"
+                             % (v.get("status") or "未判定",
+                                "；".join(v.get("reasons") or [])[:120]))
+    except Exception as e:
+        out["reason"] = f"读取市场模型验收产物失败（{e!r}）→ 市场腿按 0"
+    return out
+
+
 def simulate(td, code, as_of_index=None, H=26, n_paths=500, n_show=6, verbose=False,
              lazy_build=None, resid_scale=1.0):
     """代表性情景路径。
@@ -663,6 +713,14 @@ def simulate(td, code, as_of_index=None, H=26, n_paths=500, n_show=6, verbose=Fa
     n_matured = int(matured.sum())
     if n_matured < MIN_POOL:
         return None                      # 当时没有足够的成熟残差，宁可不出图
+    # --- 去偏：**只用已成熟的那一批**现算 ---
+    # 这一步必须在成熟度筛选之后。v3.3 及以前是把"全部 OOF 残差的均值"落盘、
+    # 在抽样前统一减掉 —— 历史 as_of 的模拟因此用上了它之后那些折的偏差（未来信息）。
+    # 残差中心化本身是必要的（模型样本外系统性偏低，不去偏会让 medoid 带上
+    # +2.6%~+3.2% 的假漂移），但偏差的估计必须只用当时能看到的数据。
+    eps_bias = np.nanmean(eps, axis=0)
+    eps_bias = np.where(np.isfinite(eps_bias), eps_bias, 0.0)
+    eps = eps - eps_bias.astype(eps.dtype)
 
     # 当前波动（只用 as_of 之前）
     sig_now = float(xrow[FEATURE_ORDER.index("vol_state")])
@@ -743,6 +801,25 @@ def simulate(td, code, as_of_index=None, H=26, n_paths=500, n_show=6, verbose=Fa
     return dict(
         H=Hh, block=Lb, p0=round(p0, 2), n_paths=n_paths, pool_used=int(nsel),
         pool_cond=bool(nsel < n), pool_matured=int(n_matured), pool_total=int(len(pool_didx)),
+    # 诊断：这一次用的偏差是不是"只用当时已成熟残差"算出来的，以及它有多大。
+    # `bias_scope="per_asof"` 是 V3.7 的修法；旧缓存里会是 None/全局值 → 提示重建。
+    bias_scope="per_asof",
+    bias_sum_pct=round(float(np.sum(eps_bias)) * 100, 3),
+    bias_first_pct=round(float(eps_bias[0]) * 100, 3),
+    bias_global_sum_pct=(round(float(np.sum(b.get("eps_bias_global") or [0.0])) * 100, 3)
+                         if b.get("eps_bias_global") else None),
+    # 溯源：复盘某一天的紫线时，光有 path_cache 的 sig 不够（那是概率/分类那套模型），
+    # 必须能确定**画这条线的** path_sim 缓存、特征版本、残差池范围、折长与种子。
+    sig=str(b.get("sig") or ""), sim_version=str(b.get("version") or ""),
+    seed=int(b.get("seed") or 0), block_len=int(b.get("block") or 0),
+    pool_span=list(b.get("pool_span") or []),
+    feat_version=str(FEATURE_VERSION),
+    data_cutoff=str(d.dates[-1]),
+    return_basis="excess_over_market",
+    market_leg=market_leg_state(td, H),
+    return_basis_note=("标签是 ln(C_{t+k}/C_t) − 同期全市场累计收益，所以紫线是**超额路径**："
+                       "等价于假设大盘不涨不跌。市场腿模型未通过独立样本外验收，暂不加回"
+                       "（见 market_leg 字段里的验收状态）。"),
         as_of=str(d.dates[i]), as_of_index=int(i),
         model_used=model_used, causal=True,
         trend=[round(float(v) * 100, 3) for v in mu],
@@ -754,9 +831,19 @@ def simulate(td, code, as_of_index=None, H=26, n_paths=500, n_show=6, verbose=Fa
                      medoid_mdd=round(float(mdd[med]) * 100, 2),
                      pool_median_end=round(float(np.expm1(np.median(term))) * 100, 2),
                      pool_vol_median=round(float(np.median(rv)) * 100, 2)),
-        note=("代表性走势情景（medoid）：不是点预测、不是数学期望；趋势骨架来自当时可用的模型，"
-              "起伏来自 as_of 之前已成熟的样本外残差"),
-        block_evidence=b.get("block_evidence"), pool_span=b.get("pool_span"))
+        note=("代表性走势情景（medoid）：不是点预测、不是数学期望、也不是概率最高的那条；"
+              "趋势骨架来自当时可用的模型，起伏来自 as_of 之前已成熟的样本外残差"),
+        # medoid 只有一个"代表"，用户还需要知道**这批模拟路径的整体分布**怎么长。
+        # 注意这是"情景分布"，不是经过频率校准的概率区间（校准证据见 path_band / calibrate）。
+        dist=dict(n_paths=int(len(paths)),
+                  end_p10=round(float(np.expm1(np.percentile(term, 10))) * 100, 2),
+                  end_p25=round(float(np.expm1(np.percentile(term, 25))) * 100, 2),
+                  end_p50=round(float(np.expm1(np.percentile(term, 50))) * 100, 2),
+                  end_p75=round(float(np.expm1(np.percentile(term, 75))) * 100, 2),
+                  end_p90=round(float(np.expm1(np.percentile(term, 90))) * 100, 2),
+                  up_share=round(float(np.mean(term > 0)) * 100, 1),
+                  label="500 条模拟路径的终点分布（情景分布，非校准概率）"),
+        block_evidence=b.get("block_evidence"))
 
 
 def _mdd(p):

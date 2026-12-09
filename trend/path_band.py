@@ -445,6 +445,36 @@ def ensure_z(period, H, td=None, stride=None):
     return calibrate_z(period, H, stride, verbose=False)
 
 
+def _verify_cov(td, H):
+    """从验收产物里读该档位的**样本外**实测覆盖率（三折均值），读不到返回 (None, None)。
+
+    标称 80% 只是名义值：审计实测 67%~74%。页面上必须能看见真实覆盖率，
+    不能把"80% 区间"当成"80% 可靠"。这里只读 `path_band_*.json` 的 verdict，不重跑验收。
+    """
+    try:
+        fp = os.path.join(OUT, f"path_band_{td.period}_H{int(H)}.json")
+        if not os.path.exists(fp):
+            return None, None
+        with open(fp, encoding="utf-8") as fh:
+            d = json.load(fh)
+        v = d.get("verdict") or {}
+        cov = v.get("mean_cov_C")
+        if cov is None:
+            return None, None
+        cov = float(cov)
+        # 闸门**本地重算**：老产物里没有 coverage_ok 字段，不能靠 `v.get(...)` 猜（None 会被当成 False）
+        cov_ok = 68.0 <= cov <= 92.0
+        beat = bool(v.get("c_beats_const_all_folds")) and bool(v.get("c_beats_ewma_all_folds"))
+        note = (f"三折样本外实测覆盖率 {cov:.1f}%（名义 80%，"
+                + ("在 68%~92% 内" if cov_ok else "**超出 68%~92%**")
+                + ("；尺度模型每折都优于基线" if beat
+                   else "；但尺度模型并非每折都优于基线 → 只作参考带，未获验收")
+                + "）")
+        return cov, note
+    except Exception:
+        return None, None
+
+
 def ewma_band(td, code, H=60, as_of_index=None):
     """给一只股票、一个时点，算出"零漂移中心 + EWMA 波动带"的价格路径。
 
@@ -484,14 +514,19 @@ def ewma_band(td, code, H=60, as_of_index=None):
                         hi=round(float(p0 * np.exp(hi_z * s)), 2)))
     return dict(symbol=code, name=d.names[j], as_of=str(d.dates[i]), as_of_index=int(i),
                 price=round(p0, 2),
-                horizon=int(H), sigma_pct=round(sigma * 100, 2), lam=LAM, alpha=ALPHA,
+                horizon=int(H), sigma_pct=round(sigma * 100, 2), lam=lam, alpha=ALPHA,
                 z_version_date=zv.get("as_of_date"),      # 这次用的是哪一版标定
                 z_version_max=int(zv.get("as_of_max")),
                 z_version_rows=zv.get("n"),
+                # 标称 80% ≠ 实际可靠程度：把该档位的**实测**覆盖率一起吐出来
+                nominal_cov=80,
+                measured_cov_pct=_verify_cov(td, H)[0],
+                coverage_note=_verify_cov(td, H)[1],
                 calibrated_at=time.strftime("%Y-%m-%d %H:%M"),
                 basis="path_band:EwmaBand", points=pts,
                 note=("中心是零漂移（不预测涨跌）；上下界是该股自身 EWMA 波动放大到 k 期的 "
-                      "80% 分位，分位数只用 as_of 当时已成熟的样本标定"))
+                      "80% 分位，分位数只用 as_of 当时已成熟的样本标定。"
+                      "标称 80% 不等于实测覆盖率，以 measured_cov_pct 为准"))
 
 
 if __name__ == "__main__":

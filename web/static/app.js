@@ -527,8 +527,8 @@ function legendHTML(t) {
   const baseNm = (() => {
     try {
       const sp = scenPaths(REND && REND.trendpath);
-      return (sp && sp[0] && sp[0].name) || '最有可能的样子';
-    } catch (e) { return '最有可能的样子'; }
+      return (sp && sp[0] && sp[0].name) || '代表性情景';
+    } catch (e) { return '代表性情景'; }
   })();
   const tp0 = (REND && REND.trendpath) || null;
   const SIM0 = (tp0 && tp0.sim) ? tp0.sim : null;
@@ -616,7 +616,7 @@ function refreshLegend() {
   bindLegend();
 }
 
-// 情景切换：0 = 最有可能的样子（融合/medoid），1..3 = 另外 3 种可能
+// 情景切换：0 = 代表性情景（融合/medoid），1..3 = 另外 3 种可能
 let SCENIDX = 0;
 
 // 图、图例、说明文字共用这一份路径清单（以前图只画 3 条、标签却按 6 条循环）
@@ -626,7 +626,7 @@ function scenPaths(tp) {
   // 昨天的路径已从图上移除（只留在接口里供评估），所以这里只有主路径 + 备选情景。
   const med = Array.isArray(tp.sim.medoid) ? tp.sim.medoid : [];
   if (med.length < 2) return [];          // 没有主路径就别返回半成品，否则下游取 [0].price 会抛错
-  return [{ name: '最有可能的样子', arr: med }]
+  return [{ name: '代表性情景', arr: med }]
     .concat((tp.sim.scenarios || []).slice(0, 3)
       .filter(sc => Array.isArray(sc) && sc.length > 1)
       .map((sc, i) => ({ name: '可能 ' + (i + 1), arr: sc })));
@@ -638,9 +638,14 @@ function paintSimCaption() {
   if (BANDMODE && REND && REND.band) {
     const b = REND.band, last = b.points[b.points.length - 1];
     cap.innerHTML = `正在看：<b>零漂移中心</b>（假设不涨不跌，${b.price}）＋<b>波动范围</b>`
-      + `（80%，σ=${b.sigma_pct}%，${b.horizon} 期后约 `
+      + `（标称 80%，σ=${b.sigma_pct}%，${b.horizon} 期后约 `
       + `${((last.lo / b.price - 1) * 100).toFixed(0)}% ~ +${((last.hi / b.price - 1) * 100).toFixed(0)}%）`
       + `　<span style="color:#b03a3a">这不是方向预测，只回答"能晃多宽"</span>`;
+    // 标称 80% ≠ 实测可靠程度：把该档位的样本外真实覆盖率摆出来
+    if (b.measured_cov_pct != null) {
+      cap.innerHTML += `<div style="margin-top:3px;font-size:11.5px;color:#5b574d">`
+        + `该档位实测：${b.coverage_note || ('样本外覆盖率 ' + b.measured_cov_pct + '%')}</div>`;
+    }
     return;
   }
   const tp = (REND && REND.trendpath) || null;
@@ -656,7 +661,27 @@ function paintSimCaption() {
   // 「昨天的路径」已从图上移除（2026-12），这里不再为它写说明文字。
   // roll 数据仍在 /api/trend/path 里，供评估脚本读取。
   cap.innerHTML = `正在看：<b>${paths[i].name}</b>（终点 ${a1.toFixed(2)}，${chg > 0 ? '+' : ''}${chg.toFixed(1)}%）`
-    + `　<span style="color:#b03a3a">是“可能的样子”，不是预测</span>`;
+    + `　<span style="color:#b03a3a">是"可能的样子"，不是预测</span>`;
+  // 把 500 条模拟路径的**分布**摆出来：medoid 只是最中间的那条代表性路径，
+  // 不是"概率最高的走势"。这里给终点分位与上涨占比，并明确标注不是校准概率。
+  const dist = tp.sim && tp.sim.dist;
+  if (dist) {
+    cap.innerHTML += `<div style="margin-top:3px;font-size:11.5px;color:#5b574d">`
+      + `${dist.n_paths} 条模拟路径的终点分布：`
+      + `P10 ${dist.end_p10 > 0 ? '+' : ''}${dist.end_p10}%　`
+      + `P50 ${dist.end_p50 > 0 ? '+' : ''}${dist.end_p50}%　`
+      + `P90 ${dist.end_p90 > 0 ? '+' : ''}${dist.end_p90}%　`
+      + `其中 ${dist.up_share}% 的路径终点高于起点`
+      + `　<span style="color:#b03a3a">情景分布，未做频率校准</span></div>`;
+  }
+  // 紫线是**超额**路径（模型学的是个股相对全市场），必须写清楚，否则会被当成目标价
+  if (tp.sim && tp.sim.return_basis === 'excess_over_market') {
+    const ml = tp.sim.market_leg || {};
+    cap.innerHTML += `<div style="margin-top:2px;font-size:11.5px;color:#5b574d">`
+      + `口径：相对大盘的超额收益（等价于假设大盘不涨不跌）。`
+      + (ml.reason ? `市场整体那条腿：${ml.reason}` : '市场整体那条腿没有通过独立样本外验收，暂不加回。')
+      + `</div>`;
+  }
   // 图例里的名字与日期依赖 trendpath（模板里先渲染过一次时还没有），这里补一次
   refreshLegend();
 }
