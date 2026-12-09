@@ -78,7 +78,11 @@ SIM_MAX_BIN = 64
 # v3.4：**中心化改为按 as_of 现算**——v3.3 存的是"对全部 OOF 残差求的均值"再落盘，
 #       历史 as_of 的模拟会用上它之后那些折的偏差（未来信息），而成熟度筛选发生在中心化之后，
 #       等于筛不掉。现在落盘 `eps_raw`（未去偏），`simulate()` 先筛成熟行、再对这一批求偏差、再去偏。
-SIM_VERSION = "sim-v3.6-2026-12"
+# v3.5：残差池子抽样从"随机抽"改成"2 的幂等距"（随机抽会让池子内容取决于未来数据的长短）
+# v3.6：模拟随机种子不再掺缓存签名（数据一更新，同一历史时点的 500 条抽样会整批换掉）
+# v3.7：折锚点默认改成 fixed（见 SIM_FOLD_ANCHOR），并且 `cache_ok` 强制校验
+#       `bias_scope == "per_asof"` —— 光靠版本号，忘 bump 一次就会让旧口径的缓存混进来。
+SIM_VERSION = "sim-v3.7-2026-12"
 # 折数 N_BLOCKS 定义在 path_predict（分类器折要用同一份），这里从那里导入
 # 筛选后残差池的最小行数；不足就明确"当时没有足够成熟样本"
 MIN_POOL = 500
@@ -87,8 +91,21 @@ MIN_CELL = 3000
 MIN_CELL_BY_MOM = 5000
 # 建面板时要求的最少历史根数：**按周期给常数**（不要依赖 H，否则同一周期会生成多份 170MB 面板）
 PANEL_MIN_HIST = {"d": 40, "w": 40, "m": 24}
-# SIM_FOLD_ANCHOR=fixed 时每折的**固定期数**（绝对锚点，不随数据总量变化）
-FIXED_FOLD_LEN = {"d": 120, "w": 40, "m": 12}
+# fixed 锚点时每折的**固定期数**（单位：唯一观测时点个数，绝对锚点，不随数据总量变化）。
+# 取值必须让每个周期都切得出 ≥2 个样本外折（否则 build 会报"没有可用的样本外折"）：
+#   日线 stride=10 → 约 192 个时点，64 → 2 折；周线 stride=3 → 约 135 个，40 → 2 折；
+#   月线 stride=1 → 96 个，24 → 3 折。
+FIXED_FOLD_LEN = {"d": 64, "w": 40, "m": 24}
+
+
+def _anchor_mode():
+    """折锚点方式：默认 **fixed**。
+
+    `frac`（按总样本长度等分）会让新数据一到就整体右移：同一个历史 as_of 被分到另一折、
+    换一套折模型与残差池，紫线随之改变（`scripts/check_causal_rebuild.py` 里那三条
+    "历史预测不可复现"就是这么暴露出来的）。`fixed` 用绝对期数锚定，历史时点的折永不变。
+    """
+    return os.environ.get("SIM_FOLD_ANCHOR", "fixed").lower()
 
 
 def sim_predict(m, X):
@@ -160,7 +177,7 @@ def cache_payload(td, params):
         "max_pool=%s" % g("max_pool_rows"),     # 采样上限（原来漏了）
         # 折锚点方式也要进签名：否则从 frac 切到 fixed 之后旧缓存仍被判有效，
         # 看到的还是"边界随数据漂移"的那一版。
-        "anchor=%s" % os.environ.get("SIM_FOLD_ANCHOR", "frac").lower(),
+        "anchor=%s" % _anchor_mode(),
     ])
 
 
@@ -192,6 +209,10 @@ def cache_ok(b, td, H=None):
             return False, "缺少字段 %s" % k
     if list(b.get("features") or []) != list(FEATURE_ORDER):
         return False, "特征清单变了"
+    # 去偏口径必须是"按 as_of 现算"。签名里已经含 SIM_VERSION，但版本号忘 bump 时
+    # 旧缓存（全局去偏）会一路通过 —— 这里加一道**独立于版本号**的保险。
+    if b.get("bias_scope") != "per_asof":
+        return False, "残差去偏口径过旧（bias_scope=%r），需要重建" % (b.get("bias_scope"),)
     return True, ""
 
 
@@ -328,11 +349,11 @@ def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True,
         y[ok] = d.Lg[didx[ok] + t, jidx[ok]] - d.Lg[didx[ok], jidx[ok]]
         Y[t] = y - M_all[pos_of, t - 1]                      # 截面超额（与残差同口径）
 
-    # 折边界默认按"当前样本等分"（`np.array_split`）：这意味着新数据一到，所有边界整体右移，
-    # 同一个历史 as_of 可能落进**另一折**、用另一套折模型与残差池 → 页面上的紫线会变。
-    # `SIM_FOLD_ANCHOR=fixed` 改成"从样本起点按**固定期数**切"（锚点用绝对下标，不看总量），
-    # 于是历史时点所属的折永远不变；代价是折数会随数据增长（缓存仍要重建，但结论可复现）。
-    _anchor = os.environ.get("SIM_FOLD_ANCHOR", "frac").lower()
+    # 折边界默认 **fixed**（见 `_anchor_mode`）：新数据一到，`frac` 会让所有边界整体右移，
+    # 同一个历史 as_of 可能落进另一折、用另一套折模型与残差池 → 页面上的紫线会变。
+    # `fixed` 用绝对期数锚定（`FIXED_FOLD_LEN`），历史时点所属的折永远不变。
+    # 想退回旧行为可以设 `SIM_FOLD_ANCHOR=frac`（会改变缓存签名，需要重建）。
+    _anchor = _anchor_mode()
     if _anchor == "fixed":
         _L = int(FIXED_FOLD_LEN.get(period, 40))
         nb = max(1, int(len(uidx) // _L) - 1)
@@ -491,7 +512,7 @@ def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True,
                reg_causal_at=reg_causal_at,
                blocks=block_models,           # 历史 as_of 用：当时可用的模型
                # 折边界本身也留档：复盘时要知道某个历史 as_of 落在哪一折、边界是哪几期
-               fold_anchor=str(os.environ.get("SIM_FOLD_ANCHOR", "frac").lower()),
+               fold_anchor=str(_anchor_mode()),
                fold_cuts=[str(d.dates[min(int(c[0]), d.T - 1)]) for c in cuts],
                # `eps_raw` = **未去偏**的 walk-forward 样本外残差。去偏在 `simulate()` 里
                # 用"as_of 时已成熟的那一批"现算（v3.4 起），不再落盘一个全局偏差。

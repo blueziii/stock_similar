@@ -729,6 +729,19 @@ def get_cache(td, H=13, max_age_days=7, verbose=False, dense=True, neutral=None)
     return build_cache(td, H=H, verbose=verbose, dense=dense, neutral=neutral)
 
 
+def _sim_version_of(sim):
+    """紫线的算法版本号：**统一从 path_sim 取**，不要在别处硬编码字符串。
+
+    以前这里写死了 `"sim-v3.4-2026-12"` —— 之后 SIM_VERSION 一路升到 v3.7，
+    这个回退值却没跟着改，写进日志的"模型版本"就可能是错的（复盘时无法确定是哪一版画的线）。
+    """
+    try:
+        from trend.path_sim import SIM_VERSION
+        return SIM_VERSION
+    except Exception:
+        return str((sim or {}).get("sim_version") or "")
+
+
 def snap_index(d, j, as_of_index=None):
     """把请求的 `as_of_index` 吸附到"≤ 它"的最后一根**有价格的** K 线。
 
@@ -909,8 +922,7 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
                 # ---- 版本溯源（P1：原来只存了 path_cache 的 sig，与画紫线的 path_sim 不是一回事）----
                 prov=dict(
                     sim_sig=str(sim.get("sig") or ""),          # 画这条紫线的 path_sim 缓存
-                    sim_version=str(sim.get("sim_version") or
-                                    (sim.get("bias_scope") and "sim-v3.4-2026-12") or ""),
+                    sim_version=str(sim.get("sim_version") or _sim_version_of(sim)),
                     model_used=str(sim.get("model_used") or ""),  # 折模型 / 最终模型
                     bias_scope=str(sim.get("bias_scope") or ""),  # per_asof = 去偏只用当时成熟残差
                     pool_matured=int(sim.get("pool_matured") or 0),

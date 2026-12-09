@@ -30,6 +30,12 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "web"))
 
+# 正式重建一律使用**固定折锚点**：折边界只由绝对期数决定，新数据进来不会把
+# 历史时点挪到别的折里（否则同一个 as_of 的模型/残差池/紫线都会变，
+# `scripts/check_causal_rebuild.py` 就是用来守这条不变式的）。
+# 显式设置而不是依赖默认值：默认值以后可能再变，而"正式产物用哪种锚点"必须是写死的决定。
+os.environ["SIM_FOLD_ANCHOR"] = "fixed"
+
 for _f in (sys.stdout, sys.stderr):
     try:
         _f.reconfigure(encoding="utf-8", errors="replace")
