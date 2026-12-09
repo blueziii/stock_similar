@@ -56,6 +56,30 @@ LAM = 0.94          # EWMA 衰减，与项目其他模块一致
 
 
 # ---------------------------------------------------------------- 标签与基线
+def _winkler_one_sided(y, q, alpha):
+    """单边区间的 Winkler 分数（越小越好）：`q` 是"不超过 q"的上界，`alpha=1−名义覆盖率`。
+
+        score = q + (2/alpha) · max(0, y − q)
+
+    第一项惩罚"区间太宽"，第二项重罚"被突破"。用它才能公平比较
+    "窄而覆盖不足"与"宽而覆盖达标"两种区间——只报覆盖率会被"越宽越准"骗过去。
+    """
+    y = np.asarray(y, dtype=float)
+    q = np.asarray(q, dtype=float)
+    return float(np.mean(q + (2.0 / alpha) * np.maximum(0.0, y - q)))
+
+
+def _vol_groups(sig_cal, sig_te, n_grp=3):
+    """按 EWMA 波动把**标定段**分 n 组（分位点只用标定段算，充分因果），返回两段组号。"""
+    ok = np.isfinite(sig_cal)
+    if ok.sum() < 500:
+        return None, None, None
+    qs = np.quantile(sig_cal[ok], np.linspace(0, 1, n_grp + 1)[1:-1])
+    g_cal = np.digitize(np.where(np.isfinite(sig_cal), sig_cal, np.nanmedian(sig_cal[ok])), qs)
+    g_te = np.digitize(np.where(np.isfinite(sig_te), sig_te, np.nanmedian(sig_cal[ok])), qs)
+    return g_cal, g_te, qs
+
+
 def build_label(td, didx, jidx, H):
     """返回 (dd, valid)：dd = −MDD ∈ [0, +∞)，DD 含当前收盘价 C_t 作为初始峰值。"""
     d = td.d
@@ -162,14 +186,62 @@ def run(period="w", H=20, models=("zero", "hist", "vol", "xgb", "cat", "q50", "q
             except Exception as e:
                 print(f"  折{fd['idx']} {name} 失败：{e!r}")
                 continue
-            # 分位数模型：**conformal 校准**。原始分位数区间系统性偏窄
-            # （名义 80% 实测只有 72~77%），用标定段的残差分位数平移一次即可，
-            # 且完全因果（标定段在测试段之前、且不参与训练）。
+            # 分位数模型：**conformal 校准**（原始分位数区间系统性偏窄：名义 80% 实测仅 72~77%）
+            # 三个变体，全部只用标定段、完全因果：
+            #   `…c` 全局：全部标定行的残差分位数平移
+            #   `…r` 分体制：按 EWMA 波动分 3 组，各组自己的残差分位数（低波动/高波动风险结构不同）
+            #   `…p` 部分池化：分体制与全局按样本量收缩（小组样本少 → 向全局靠）
             if name.startswith("q") and cal.sum() > 3000:
                 q = float(name[1:]) / 100.0
                 pc = fit_predict(name, Xr[tr], dd[tr], Xr[cal], sig[tr], sig[cal], H, seed)
-                shift = float(np.quantile(dd[cal] - pc, q))
+                res_c = dd[cal] - pc
+                shift = float(np.quantile(res_c, q))
                 preds[name + "c"] = np.clip(preds[name] + shift, 0, None)
+                # `…n` **自适应 conformal**：残差先按每行的预测尺度标准化再取分位，
+                # 专门对付"高波动时残差离散度大"的异方差（高波动组原始覆盖率只有 68.9%）。
+                scale_c = np.maximum(pc, np.where(np.isfinite(sig[cal]) * H, sig[cal] * np.sqrt(H), 0.0))
+                scale_t = np.maximum(base0 := preds[name],
+                                     np.where(np.isfinite(sig[te]) * H, sig[te] * np.sqrt(H), 0.0))
+                scale_c = np.maximum(scale_c, 1e-3)
+                scale_t = np.maximum(scale_t, 1e-3)
+                qn = float(np.quantile((dd[cal] - pc) / scale_c, q))
+                preds[name + "n"] = np.clip(scale_t * (base0 / scale_t + qn), 0, None)
+                g_cal, g_te, _ = _vol_groups(sig[cal], sig[te])
+                if g_cal is not None:
+                    n_all = len(res_c)
+                    base = preds[name]
+                    adj_r = base.copy()
+                    adj_p = base.copy()
+                    for g in np.unique(g_te):
+                        m_cal = g_cal == g
+                        m_te = g_te == g
+                        if m_te.sum() == 0:
+                            continue
+                        if m_cal.sum() >= 300:
+                            sg = float(np.quantile(res_c[m_cal], q))
+                        else:
+                            sg = shift
+                        # 部分池化：n_g 越大越信自己的分位数
+                        sp = ((m_cal.sum() * sg + n_all * shift)
+                              / max(1.0, (m_cal.sum() + n_all)))
+                        adj_r[m_te] = base[m_te] + sg
+                        adj_p[m_te] = base[m_te] + sp
+                    preds[name + "r"] = np.clip(adj_r, 0, None)
+                    preds[name + "p"] = np.clip(adj_p, 0, None)
+                    # `…m` 分组 + 归一化：每组对**标准化残差**取分位（Mondrian + adaptive）
+                    adj_m = base.copy()
+                    rn_c = (dd[cal] - pc) / scale_c
+                    for g in np.unique(g_te):
+                        m_cal = g_cal == g
+                        m_te = g_te == g
+                        if m_te.sum() == 0:
+                            continue
+                        if m_cal.sum() >= 300:
+                            qg = float(np.quantile(rn_c[m_cal], q))
+                        else:
+                            qg = qn
+                        adj_m[m_te] = scale_t[m_te] * (base[m_te] / scale_t[m_te] + qg)
+                    preds[name + "m"] = np.clip(adj_m, 0, None)
         yte = dd[te]
         didx_te = didx[te]
         for name, pr in preds.items():
@@ -212,14 +284,38 @@ def run(period="w", H=20, models=("zero", "hist", "vol", "xgb", "cat", "q50", "q
                         r[f"vs_{nm}_lo"] = round(lo, 2)
                         r[f"vs_{nm}_hi"] = round(hi, 2)
                         break
-        # 分位数覆盖率（P80/P90 名义 0.8/0.9）
-        for q in ("q80", "q90", "q80c", "q90c"):
-            if q in preds:
-                cov = float(np.mean(yte <= preds[q])) * 100
-                for r in rows:
-                    if r["model"] == q and r["fold"] == fd["idx"]:
-                        r["coverage"] = round(cov, 1)
-                        break
+        # 分位数区间评测：覆盖率 + 平均宽度 + 单边 Winkler（越小越好）
+        for nm, pr in preds.items():
+            if not nm.startswith("q"):
+                continue
+            try:
+                qq = float(nm[1:].rstrip("crpnm")) / 100.0
+            except ValueError:
+                continue
+            alpha = 1.0 - qq
+            cov = float(np.mean(yte <= pr)) * 100
+            wid = float(np.mean(pr)) * 100
+            wink = _winkler_one_sided(yte, pr, alpha) * 100
+            for r in rows:
+                if r["model"] == nm and r["fold"] == fd["idx"]:
+                    r["coverage"] = round(cov, 1)
+                    r["width"] = round(wid, 2)
+                    r["winkler"] = round(wink, 2)
+                    # 按波动分组的覆盖率（3 档，边界只用标定段算）
+                    try:
+                        g_c, g_t, _ = _vol_groups(sig[cal], sig[te])
+                        if g_t is not None:
+                            r["cov_by_grp"] = {
+                                int(k): round(float(np.mean(yte[g_t == k] <= pr[g_t == k])) * 100, 1)
+                                for k in np.unique(g_t)
+                                if (g_t == k).sum() >= 500}
+                    except Exception:
+                        pass
+                    # 分组覆盖率（看"低波动档"缺口有没有补上）
+                    g_te2 = None
+                    if "g_te" in dir():
+                        g_te2 = g_te
+                    break
         if "vol" in preds:
             r_vol = [r for r in rows if r["model"] == "vol" and r["fold"] == fd["idx"]]
             r_xgb = [r for r in rows if r["model"] == "xgb" and r["fold"] == fd["idx"]]
@@ -251,10 +347,38 @@ def run(period="w", H=20, models=("zero", "hist", "vol", "xgb", "cat", "q50", "q
                  pred_mean=g(rs, "pred_mean"), act_mean=g(rs, "act_mean"),
                  vs_vol=g(rs, "vs_vol"), vs_vol_lo=g(rs, "vs_vol_lo"),
                  vs_vol_hi=g(rs, "vs_vol_hi"), vs_zero=g(rs, "vs_zero"),
-                 coverage=g(rs, "coverage"), folds=rs)
+                 coverage=g(rs, "coverage"), width=g(rs, "width"),
+                 winkler=g(rs, "winkler"), folds=rs)
         summ[name] = s
         print(f"  {name:<7}{s['mdd_mae']:>8.2f}pp{str(s['corr']):>8}{s['pred_mean']:>8.2f}%"
               f"{s['act_mean']:>8.2f}%{str(s['vs_vol']):>10}{ci:>18}{str(s['coverage']):>8}")
+
+    # ---- 校准对照专表：覆盖率 / 宽度 / Winkler ----
+    qnames = [n for n in summ if n.startswith("q")]
+    if qnames:
+        print("\n  === 区间校准对照（覆盖率应接近名义值；Winkler 越小越好）===")
+        print(f"  {'区间':<7}{'名义':>7}{'实测覆盖':>9}{'平均上界':>9}{'Winkler':>9}  说明")
+        notes = {"c": "全局 conformal", "r": "分体制 conformal（3 档波动）",
+                 "p": "部分池化（分体制向全局收缩）", "n": "自适应 conformal（按预测尺度归一）", "m": "分组+归一化（Mondrian+adaptive）"}
+        for nm in sorted(qnames, key=lambda x: (x[1], x[-1] if x[-1] in "crpnm" else "")):
+            ss = summ[nm]
+            if ss.get("coverage") is None:
+                continue
+            base_nm = nm[1:].rstrip("crpnm")
+            nom = float(base_nm) / 1.0
+            tag = notes.get(nm[-1], "原始（未校准）") if nm[-1] in "crpnm" else "原始（未校准）"
+            gap = ss["coverage"] - nom
+            flag = "✅" if abs(gap) <= 2.0 else ("⚠️ 偏窄" if gap < 0 else "⚠️ 偏宽")
+            grp = {}
+            for r in ss["folds"]:
+                for k, v2 in (r.get("cov_by_grp") or {}).items():
+                    grp.setdefault(int(k), []).append(v2)
+            gtxt = "  ".join(f"低波动{np.mean(grp[0]):.1f}%" if k == 0 else
+                             (f"中波动{np.mean(grp[1]):.1f}%" if k == 1 else
+                              f"高波动{np.mean(grp[2]):.1f}%")
+                             for k in sorted(grp)) if grp else ""
+            print(f"  {nm:<7}{nom:>6.0f}%{ss['coverage']:>8.1f}%{ss['width']:>8.2f}%"
+                  f"{ss['winkler']:>9.2f}  {tag} {flag}　{gtxt}")
 
     print("\n  === 分市场环境 MDD MAE（百分点）===")
     keys = ["牛", "震荡", "熊", "高波动", "低波动"]
