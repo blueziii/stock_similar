@@ -190,6 +190,25 @@ def run(period="w", H=13, stride=2, folds=3, model="lgbm", tau_c=0.5,
         line.append(f"    基准（只用训练集类别先验）macroF1={trivial['macro_f1']:.3f} "
                     f"MCC={trivial['mcc']:.3f} Brier={trivial['brier']:.3f}")
         line.append(f"    ABC − A 的 Macro-F1 增量 {gm:+.4f}  95%CI [{lo:+.4f}, {hi:+.4f}]")
+        # 方向命中：把三分类的"上涨/下跌"当二分类看（震荡不计入）。
+        # 必须在这里算 —— 下面的 pop 会把预测数组从 fold 里删掉（JSON 不存大数组）。
+        # 注意 `_test_p` 是**概率矩阵 (n,3)**（0=下跌 1=震荡 2=上涨），要先取 argmax 成类别。
+        try:
+            yt = np.asarray(y[te_mask])
+            pp = np.asarray(fold["_test_p"], dtype=float)
+            if pp.ndim == 2 and pp.shape[1] >= 3:
+                cls = pp.argmax(axis=1)
+                m = np.isfinite(yt) & (yt != 1)
+                if m.sum() > 100:
+                    hit = float(np.mean((cls[m] == 2) == (yt[m] == 2)))
+                    base = max(float(np.mean(yt[m] == 2)), float(np.mean(yt[m] == 0)))
+                    fold["dir_hit"] = round(hit * 100, 1)
+                    fold["dir_base"] = round(base * 100, 1)
+                    fold["dir_n"] = int(m.sum())
+                    line.append(f"    方向命中（不含震荡，n={m.sum()}）{hit*100:.1f}%"
+                                f"　永远猜多数方向 {base*100:.1f}%")
+        except Exception as e:
+            line.append(f"    方向命中算不出：{e!r}")
         fold.pop("_test_p", None); fold.pop("_pA", None); fold.pop("_pABCD", None)
         res["folds"].append(fold)
         print("\n".join(line), flush=True)
@@ -203,8 +222,14 @@ def run(period="w", H=13, stride=2, folds=3, model="lgbm", tau_c=0.5,
               + f"　均值 {np.mean(f1s):.3f}")
         print("ABC−A 增量：" + "  ".join(f"{g['mean']:+.4f}[{g['lo']:+.4f},{g['hi']:+.4f}]"
                                         for g in gains))
+    # 方向命中：逐折"预测涨跌 vs 实际涨跌"（三分类里 2=上涨、0=下跌，1=震荡不计入）
+    hits = [fd["dir_hit"] for fd in res["folds"] if "dir_hit" in fd]
+    bases = [fd["dir_base"] for fd in res["folds"] if "dir_base" in fd]
+    if hits:
+        print("方向命中（不含震荡）各折：" + "  ".join(f"{x:.1f}%" for x in hits)
+              + (f"　永远猜多数方向 " + "  ".join(f"{x:.1f}%" for x in bases) if bases else ""))
     res["summary"] = dict(macro_f1_mean=float(np.mean(f1s)) if f1s else None,
-                          gains=gains)
+                          dir_hit=hits, dir_base=bases, gains=gains)
     if save:
         os.makedirs(OUT, exist_ok=True)
         fp = os.path.join(OUT, f"validate_{period}_H{H}_{model}.json")
@@ -219,6 +244,10 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--period", default="w")
     ap.add_argument("--H", type=int, default=13)
+    # 多周期对照：一次跑多个预测档位，最后并排给 Macro-F1 / 方向命中 / ABC−A 增量。
+    # 用户复核要求"评估收益、方向和**不同预测周期**"——单独跑 --H 只能看到一个档位。
+    ap.add_argument("--horizons", default="",
+                    help="逗号分隔的多个档位，例如 13,26,52（给了它就用不到 --H）")
     ap.add_argument("--stride", type=int, default=2)
     ap.add_argument("--folds", type=int, default=3)
     ap.add_argument("--model", default="lgbm")
@@ -228,6 +257,31 @@ if __name__ == "__main__":
     a = ap.parse_args()
     if a.smoke:
         run(period="w", H=13, stride=6, folds=2, model="logit", min_train_dates=6, save=False)
+    elif a.horizons.strip():
+        Hs = [int(x) for x in a.horizons.split(",") if x.strip()]
+        rows = []
+        for H in Hs:
+            print(f"\n{'='*16} H={H} {'='*16}", flush=True)
+            r = run(period=a.period, H=H, stride=a.stride, folds=a.folds,
+                    model=a.model, tau_c=a.tau_c, min_hist=a.min_hist)
+            s = (r or {}).get("summary") or {}
+            gains = s.get("gains") or []
+            rows.append(dict(
+                H=H, f1=s.get("macro_f1_mean"),
+                dir=s.get("dir_hit") or [], base=s.get("dir_base") or [],
+                gain_minus=([round(g["lo"], 4) for g in gains] if gains else []),
+                gain_pos=([bool(g["lo"] > 0) for g in gains] if gains else [])))
+        print(f"\n{'='*16} 多档位对照（{a.period}） {'='*16}")
+        print(f"  {'H':>4}{'Macro-F1均值':>14}{'方向命中各折':>22}{'猜多数各折':>18}"
+              f"{'ABC−A 增量全部为正':>20}")
+        for r in rows:
+            d = "/".join(f"{x:.1f}%" for x in r["dir"]) or "—"
+            b = "/".join(f"{x:.1f}%" for x in r["base"]) or "—"
+            allpos = ("是" if all(r["gain_pos"]) else "否") if r["gain_pos"] else "—"
+            f1 = f"{r['f1']:.3f}" if r["f1"] is not None else "—"
+            print(f"  {r['H']:>4}{f1:>14}{d:>22}{b:>18}{allpos:>20}")
+        print("  注：方向命中 = 三分类里「上涨/下跌」的二分类正确率（震荡不计入）；"
+              "统计量未处理重叠窗口，跨档位比较只看相对高低")
     else:
         run(period=a.period, H=a.H, stride=a.stride, folds=a.folds, model=a.model,
             tau_c=a.tau_c, min_hist=a.min_hist)

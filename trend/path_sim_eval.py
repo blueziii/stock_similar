@@ -80,6 +80,7 @@ def run(period="w", H=26, n_dates=12, n_stocks=40, seed=0, save=True):
     vol_col = FEATURE_ORDER.index("vol_state")
 
     old_rows, new_rows, act_rows, volreg = [], [], [], []
+    mkt_rows, end_new, end_old, end_act = [], [], [], []
     print(f"[eval] {period} H={H}：{len(pick_dates)} 个时点 × {n_stocks} 只股票")
     for dt in pick_dates:
         sel = np.where(dates == dt)[0]
@@ -119,6 +120,16 @@ def run(period="w", H=26, n_dates=12, n_stocks=40, seed=0, save=True):
             if not (s_old and s_new and s_act):
                 continue
             old_rows.append(s_old); new_rows.append(s_new); act_rows.append(s_act)
+            # 口径对照用：这段窗口里**市场本身**涨了多少（紫线是超额口径，绝对涨跌要另算）
+            try:
+                ml = td.p2.mkt_lg
+                mk = float(ml[i + H] - ml[i]) if np.isfinite(ml[i + H]) and np.isfinite(ml[i]) else np.nan
+            except Exception:
+                mk = np.nan
+            mkt_rows.append(mk)
+            end_new.append(s_new["end"] - s_act["end"])       # 超额口径下的终点误差（%）
+            end_old.append(s_old["end"] - s_act["end"])
+            end_act.append(s_act["end"])
             v = float(X[ridx, vol_col]) if np.isfinite(X[ridx, vol_col]) else np.nan
             volreg.append(v)
     if not old_rows:
@@ -145,6 +156,37 @@ def run(period="w", H=26, n_dates=12, n_stocks=40, seed=0, save=True):
     res["shape_distance"] = {k: dist(k) for k in ("vol", "mdd", "ac1", "acr")}
     res["end_mae"] = dict(old=round(float(np.mean([abs(r["end"] - a["end"]) for r, a in zip(old_rows, act_rows)])), 2),
                           new=round(float(np.mean([abs(r["end"] - a["end"]) for r, a in zip(new_rows, act_rows)])), 2))
+
+    # ---- 口径对照：紫线是**超额**，绝对涨跌还要加上市场那一段 ----
+    # 这里把两种口径的终点误差分开报，避免"紫线看起来错了 5%"这种误读：
+    #   超额口径误差 = |模型超额 − 实际超额|        ← 模型真正学的东西
+    #   绝对口径误差 = |模型超额 − 实际绝对收益|     ← 页面把紫线当价格线看时看到的差
+    mk = np.array(mkt_rows, dtype=float)
+    en = np.array(end_new, dtype=float)      # 已经是百分点（_stats 里 ×100）
+    eo = np.array(end_old, dtype=float)
+    mk_pct = np.expm1(mk) * 100.0            # 市场累计对数收益 → 百分点
+    mfin = np.isfinite(mk_pct)
+    res["basis"] = dict(
+        note=("紫线 = 模型预测的**超额**收益（等价于假设大盘不涨不跌）。"
+              "超额口径误差才是模型的误差；绝对口径误差里混着市场本身那段涨跌。"),
+        n=int(np.isfinite(en).sum()),
+        mkt_mean_pct=round(float(np.nanmean(mk_pct)), 2) if mfin.any() else None,
+        mkt_abs_mean_pct=round(float(np.nanmean(np.abs(mk_pct))), 2) if mfin.any() else None,
+        # 超额口径：预测超额 vs 实际超额
+        excess_mae_new=round(float(np.nanmean(np.abs(en[mfin] - mk_pct[mfin]))), 2) if mfin.any() else None,
+        excess_mae_old=round(float(np.nanmean(np.abs(eo[mfin] - mk_pct[mfin]))), 2) if mfin.any() else None,
+        # 绝对口径：预测超额（当价格用） vs 实际绝对收益
+        abs_mae_new=round(float(np.nanmean(np.abs(en))), 2),
+        abs_mae_old=round(float(np.nanmean(np.abs(eo))), 2),
+    )
+    print("\n=== 口径对照（终点，%） ===")
+    b = res["basis"]
+    print(f"  市场这段平均 {b['mkt_mean_pct']}%（绝对幅度均值 {b['mkt_abs_mean_pct']}%）")
+    print(f"  超额口径误差  新 medoid {b['excess_mae_new']}%   旧中位+插值 {b['excess_mae_old']}%"
+          f"   ← 模型真正学的东西")
+    print(f"  绝对口径误差  新 medoid {b['abs_mae_new']}%   旧中位+插值 {b['abs_mae_old']}%"
+          f"   ← 把紫线当价格线看时的差")
+    print("  注：绝对口径 = 超额误差 + 市场那段；紫线本身不含市场腿（未通过验收）")
     print("\n=== 形态（mean） ===")
     print(f"  {'指标':<6}{'旧中位+插值':>14}{'新medoid':>12}{'真实走势':>12}")
     for k in ("end", "vol", "mdd", "ac1", "acr"):
