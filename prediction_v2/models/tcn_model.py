@@ -193,3 +193,96 @@ class TCNWrap:
         logit = _fwd(rows_te, self.batch * 4)
         z = np.exp(logit - logit.max(axis=1, keepdims=True))
         return net, z / z.sum(axis=1, keepdims=True)
+
+class _TCNRegNet(nn.Module):
+    """多任务回归头：一次输出 H 个节点的累计收益（共享同一个时序编码器）。"""
+
+    def __init__(self, nin, H, ch=64, drop=0.15):
+        super().__init__()
+        self.inp = nn.Conv1d(nin, ch, 1)
+        self.b1 = _CausalBlock(ch, ch, 3, 1, drop)
+        self.b2 = _CausalBlock(ch, ch, 3, 2, drop)
+        self.b3 = _CausalBlock(ch, ch, 3, 4, drop)
+        self.head = nn.Sequential(nn.Linear(ch * 2, 128), nn.ReLU(), nn.Dropout(drop),
+                                  nn.Linear(128, H))
+
+    def forward(self, x):
+        h = x.transpose(1, 2)
+        h = self.inp(h)
+        h = self.b3(self.b2(self.b1(h)))
+        return self.head(torch.cat([h[:, :, -1], h.mean(dim=2)], dim=1))
+
+
+class TCNRegWrap:
+    """路径回归版 TCN：输入过去 L 个观测的特征序列，输出 H 个节点的累计绝对收益。
+
+    目标量级很小（对数收益 ~0.01~0.2），直接 MSE 会被数值淹没，所以训练时**乘以 100**
+    per-行标准化，预测完再除回去。损失用 Huber（对极端值比 MSE 稳）。
+    """
+
+    name = "tcn_reg"
+
+    def __init__(self, seed=0, H=20, L=12, epochs=14, ch=64, lr=2e-3, batch=2048,
+                 drop=0.15, device=None):
+        self.seed, self.H, self.L = int(seed), int(H), int(L)
+        self.epochs, self.ch, self.lr, self.batch = int(epochs), int(ch), float(lr), int(batch)
+        self.drop = float(drop)
+        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self._seq_all = None
+        self._net = None
+        self._Xc = None
+
+    def set_index(self, didx, jidx):
+        self._seq_all = build_seq_index(didx, jidx, self.L)
+        return self
+
+    def fit_rows(self, Xfull, Yfull, rows_tr, pred_idx=(), rows_cal=()):
+        torch.manual_seed(self.seed)
+        np.random.seed(self.seed)
+        if self._seq_all is None:
+            raise RuntimeError("先调用 set_index(didx, jidx)")
+        # 序列模型不能吃 NaN：截面分位特征用中位数 0.5 填，并夹到 [0,1]
+        Xfull = np.clip(np.nan_to_num(np.asarray(Xfull, dtype=np.float32), nan=0.5,
+                                      posinf=1.0, neginf=0.0), 0.0, 1.0)
+        self._Xc = Xfull
+        S = self._seq_all
+        rows_tr = np.asarray(rows_tr, dtype=np.int64)
+        pred_idx = np.asarray(pred_idx, dtype=np.int64)
+        keep = np.isfinite(Yfull[rows_tr]).all(axis=1)
+        rows_tr = rows_tr[keep]
+        Ytr = (np.asarray(Yfull, dtype=np.float32)[rows_tr] * 100.0)
+        net = _TCNRegNet(Xfull.shape[1], self.H, self.ch, self.drop).to(self.device)
+        opt = torch.optim.AdamW(net.parameters(), lr=self.lr, weight_decay=1e-4)
+        lossf = nn.HuberLoss(delta=1.0)
+
+        def _fwd(rows, bs):
+            out = []
+            with torch.no_grad():
+                for b0 in range(0, len(rows), bs):
+                    sel = rows[b0:b0 + bs]
+                    xb = torch.from_numpy(np.ascontiguousarray(Xfull[S[sel]])).float().to(self.device)
+                    out.append(net(xb).cpu().numpy())
+            return np.concatenate(out) if out else np.zeros((0, self.H))
+
+        ymean = Ytr.mean(axis=0, keepdims=True)
+        ystd = Ytr.std(axis=0, keepdims=True) + 1e-6
+        for ep in range(self.epochs):
+            net.train()
+            perm = np.random.permutation(len(rows_tr))
+            tot, cnt = 0.0, 0
+            for b0 in range(0, len(perm), self.batch):
+                sel = rows_tr[perm[b0:b0 + self.batch]]
+                xb = torch.from_numpy(np.ascontiguousarray(Xfull[S[sel]])).float().to(self.device)
+                yb = torch.from_numpy((Ytr[perm[b0:b0 + self.batch]] - ymean) / ystd).float().to(self.device)
+                opt.zero_grad()
+                loss = lossf(net(xb), yb)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+                opt.step()
+                tot += float(loss.detach()) * len(sel)
+                cnt += len(sel)
+            if ep % 4 == 0 or ep == self.epochs - 1:
+                print(f"    ep{ep+1} loss {tot/max(1,cnt):.4f}", flush=True)
+        net.eval()
+        self._net = net
+        return (_fwd(pred_idx, self.batch * 4) * ystd + ymean) / 100.0
