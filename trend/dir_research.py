@@ -257,6 +257,67 @@ def make_folds(td, H, folds=3, stride=4, min_hist=80):
                  end=int(cuts[b + 1][0]) if b < folds else int(td.T)) for b in range(1, folds + 1)]
 
 
+# ---------------------------------------------------------------- 统计检验
+def _date_blocks(didx, block_dates):
+    """把日期轴切成"移动块"的下标：每个块包含 block_dates 个**连续观测日**。
+
+    为什么不能用"单日整块"：周线 H=13、stride=4 时，相邻预测日的未来窗口重叠约
+    (H-1)/stride ≈ 3 个观测步，只按单日分块会把这种时间相关性当成独立信息，
+    CI 会明显偏窄（历史上重叠窗口的 t 值高估过约 2.9 倍）。块长取 ceil(H/stride)+1。
+    """
+    uniq = np.unique(didx)
+    pos = {int(u): np.flatnonzero(didx == u) for u in uniq}
+    n = len(uniq)
+    B = max(2, int(block_dates))
+    blocks = []
+    for st in range(n):
+        rows = []
+        for k in range(B):
+            rows.append(pos[int(uniq[(st + k) % n])])
+        blocks.append(np.concatenate(rows))
+    return blocks
+
+
+def _boot_edges(stats, blocks, n_boot=400, seed=7):
+    """对一组变体做**联合**移动块 bootstrap，返回每个变体的 (edge 分布, CI95, 单侧 p)。
+
+    `stats`: {variant: [(n_u, c_u) 两个逐日数组的列表（每个折一组）]}
+    同一次重抽样同时用于所有变体 → 保留变体之间的相关性（Max-T 类检验的前提）。
+    单侧 p = P(edge* <= 0)，即"净增为正"这个结论被数据支持的程度。
+    """
+    rng = np.random.default_rng(seed)
+    nb = len(blocks)
+    out = {}
+    draws = {k: np.empty(n_boot) for k in stats}
+    for b in range(n_boot):
+        pick = rng.integers(0, nb, nb)          # 有放回抽块（块内保留时间结构）
+        for k, folds in stats.items():
+            num = den = 0.0
+            for (n_u, c_u) in folds:
+                idx = np.concatenate([blocks[int(i)] for i in pick])
+                num += float(c_u[idx].sum())
+                den += float(n_u[idx].sum())
+            draws[k][b] = (num / max(1e-9, den)) * 100.0
+    for k, d in draws.items():
+        out[k] = dict(mean=float(np.mean(d)),
+                      lo=float(np.percentile(d, 2.5)),
+                      hi=float(np.percentile(d, 97.5)),
+                      p_one_sided=float(np.mean(d <= 0.0)))
+    return out
+
+
+def _holm(pvals):
+    """Holm–Bonferroni 校正：控制"至少一个假阳性"的概率（FWER）。"""
+    items = sorted(pvals.items(), key=lambda kv: kv[1])
+    m = len(items)
+    adj, prev = {}, 0.0
+    for i, (k, pv) in enumerate(items):
+        val = min(1.0, max(prev, (m - i) * pv))
+        adj[k] = val
+        prev = val
+    return adj
+
+
 def run(period="w", H=13, folds=2, stride=4, only=None, seed=0, save=True, verbose=True):
     t0 = time.time()
     from sklearn.metrics import f1_score
@@ -288,6 +349,7 @@ def run(period="w", H=13, folds=2, stride=4, only=None, seed=0, save=True, verbo
         combos = [c for c in combos if f"{c[0]}+{c[1]}" in want]
     if verbose:
         print(f"       变体数 {len(combos)}（这是本轮的多重比较次数，全部要报）")
+    boot_stats = {}
     print(f"\n{'变体':<22}{'折':>3}{'命中':>8}{'基线':>8}{'MacroF1':>10}{'n':>8}")
     for lname, fname in combos:
         y = labs[lname]
@@ -316,29 +378,89 @@ def run(period="w", H=13, folds=2, stride=4, only=None, seed=0, save=True, verbo
             m = (yt >= 0) if lname == "L_q2" else (yt != 1)
             if m.sum() < 500:
                 continue
-            hit = float(np.mean((pred[m] == up) == (yt[m] == up))) * 100
+            ok_mask = (pred[m] == up) == (yt[m] == up)
+            hit = float(np.mean(ok_mask)) * 100
             base = max(float(np.mean(yt[m] == up)), float(np.mean(yt[m] == 0))) * 100
             f1 = float(f1_score(yt, pred, average="macro"))
+            # 逐日聚合（bootstrap 用）：每个观测日的样本数与命中数
+            dv = didx[te][m]
+            n_u = np.array([int((dv == u).sum()) for u in np.unique(dv)], dtype=float)
+            c_u = np.array([int(ok_mask[dv == u].sum()) for u in np.unique(dv)], dtype=float)
             per_fold.append(dict(fold=fd["idx"], hit=round(hit, 1), base=round(base, 1),
                                  f1=round(f1, 3), n=int(m.sum()),
-                                 acc_at_cov=acc_at_cov(p_eval, yt)))
+                                 acc_at_cov=acc_at_cov(p_eval, yt),
+                                 _stats=(n_u, c_u)))
             print(f"{key:<22}{fd['idx']:>3}{hit:>7.1f}%{base:>7.1f}%{f1:>10.3f}{int(m.sum()):>8}")
         if not per_fold:
             continue
         passed = (all(f["hit"] > f["base"] for f in per_fold)
                   and all(f["hit"] - f["base"] > 1.0 for f in per_fold))
+        boot_stats[key] = [f["_stats"] for f in per_fold]
+        for f in per_fold:
+            f.pop("_stats", None)
         results[key] = dict(label=lname, features=fname, folds=per_fold,
                             passed=bool(passed),
                             mean_hit=round(float(np.mean([f["hit"] for f in per_fold])), 1),
                             mean_base=round(float(np.mean([f["base"] for f in per_fold])), 1),
                             mean_edge=round(float(np.mean([f["hit"] - f["base"] for f in per_fold])), 1))
+    # ---- 联合移动块 bootstrap（块长覆盖预测窗口重叠）+ Holm 多重比较校正 ----
+    # 块长：周线 H=13 / stride=4 时，相邻预测日的未来窗口重叠约 (H-1)/stride ≈ 3 个观测步，
+    # 所以块至少要 4 个连续观测日，否则 CI 会偏窄（重叠窗口的 t 值历史上高估过约 2.9 倍）。
+    blk_dates = max(2, int(np.ceil(H / max(1, stride))) + 1)
+    ci = {}
+    if results:
+        # 每折各建一套"连续 blk_dates 个观测日"的环形块（各折日期区间不同，不跨折取块）
+        cache = {}
+        for k, folds_stats in boot_stats.items():
+            for fi, (n_u, c_u) in enumerate(folds_stats):
+                key = (fi, len(n_u))
+                if key not in cache:
+                    m0 = len(n_u)
+                    cache[key] = [np.array([(st + j) % m0 for j in range(blk_dates)])
+                                  for st in range(m0)]
+        rng = np.random.default_rng(7)
+        draws = {k: np.empty(400) for k in boot_stats}
+        for b in range(400):
+            for k, folds_stats in boot_stats.items():
+                num = den = 0.0
+                for fi, (n_u, c_u) in enumerate(folds_stats):
+                    blocks = cache[(fi, len(n_u))]
+                    pick = rng.integers(0, len(blocks), len(blocks))
+                    idx = np.concatenate([blocks[int(i)] for i in pick])
+                    num += float(c_u[idx].sum())
+                    den += float(n_u[idx].sum())
+                draws[k][b] = (num / max(1e-9, den)) * 100.0
+        pvals = {}
+        for k, d in draws.items():
+            base = results[k]["mean_base"]
+            edge_d = d - base
+            ci[k] = dict(lo=round(float(np.percentile(edge_d, 2.5)), 2),
+                         hi=round(float(np.percentile(edge_d, 97.5)), 2),
+                         p=float(np.mean(edge_d <= 0.0)))
+            pvals[k] = ci[k]["p"]
+        adj = _holm(pvals)
+        for k in results:
+            results[k]["boot_lo"] = ci[k]["lo"]
+            results[k]["boot_hi"] = ci[k]["hi"]
+            results[k]["p_raw"] = round(ci[k]["p"], 4)
+            results[k]["p_holm"] = round(adj[k], 4)
+            # 判定升级：每折都过基线 **且** bootstrap 95%CI 下界 > 0 **且** Holm 校正后 p<0.05
+            results[k]["passed"] = bool(
+                results[k]["passed"]
+                and results[k]["boot_lo"] > 0.0
+                and adj[k] < 0.05)
+
     if verbose:
-        print("\n=== 判定（协议：每一折命中都要高于该折基线，且至少高 1pp）===")
+        print(f"\n=== 判定（协议 + 块 bootstrap（块长 {blk_dates} 个观测日）+ Holm 校正）===")
+        print(f"  {'变体':<22}{'命中':>7}{'基线':>7}{'净增':>8}{'95%CI':>16}{'p':>7}{'Holm':>7}  判定")
         passed = [k for k, v in results.items() if v["passed"]]
         for k, v in sorted(results.items(), key=lambda kv: -kv[1]["mean_edge"]):
-            print(f"  {k:<22} 平均命中 {v['mean_hit']:>5.1f}%  基线 {v['mean_base']:>5.1f}%"
-                  f"  净增 {v['mean_edge']:>+5.1f}pp  → {'通过' if v['passed'] else '未过'}")
+            cis = f"[{v.get('boot_lo', float('nan')):+.1f},{v.get('boot_hi', float('nan')):+.1f}]"
+            print(f"  {k:<22}{v['mean_hit']:>6.1f}%{v['mean_base']:>6.1f}%{v['mean_edge']:>+7.1f}pp"
+                  f"{cis:>16}{v.get('p_raw', 1):>7.3f}{v.get('p_holm', 1):>7.3f}"
+                  f"  {'通过' if v['passed'] else '未过'}")
         print(f"\n  通过 {len(passed)}/{len(results)}：{passed if passed else '（无）'}")
+        print(f"  多重比较：本轮 {len(results)} 个变体，Holm 校正后 p<0.05 才算通过")
     res = dict(period=period, H=H, folds=folds, stride=stride, seed=seed,
                n_variants=len(results), n_passed=sum(1 for v in results.values() if v["passed"]),
                results=results, produced_at=time.strftime("%Y-%m-%d %H:%M"))

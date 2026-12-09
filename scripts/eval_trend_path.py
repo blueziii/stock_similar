@@ -170,7 +170,8 @@ def eval_one(period="w", H=13, folds=3, stride=4, label="L_q2", feat="F42r",
                 if sel.sum() > 300:
                     cov_used = round(float(sel.sum() / max(1, ok.sum())) * 100, 1)
                     acc_used = round(float(np.mean(correct[sel])) * 100, 1)
-        lo, hi = _boot_ci(didx[te][ok], correct[ok].astype(float))
+        blk = max(2, int(np.ceil(H / max(1, stride))) + 1)   # 块长覆盖预测窗口重叠
+        lo, hi = _boot_ci(didx[te][ok], correct[ok].astype(float), L=blk)
         # 体制分组
         by_reg = {}
         for dt in np.unique(didx[te]):
