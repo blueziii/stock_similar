@@ -189,14 +189,28 @@ def run(period="w", H=26, stride=3, folds=3, seed=0, n_jobs=4, save=True):
     return res
 
 
-if __name__ == "__main__":
+def _cli():
     ap = argparse.ArgumentParser()
     ap.add_argument("--period", default="w")
     ap.add_argument("--H", type=int, default=26)
     ap.add_argument("--stride", type=int, default=3)
     ap.add_argument("--folds", type=int, default=3)
+    # --finalize：只按已落盘的 JSON 重算判定（不重训）。
+    # 原来 `finalize()` 定义在 `if __name__` 之后，也没有任何入口能调到 →
+    # 判定口径改了以后，旧 JSON 里的 verdict 会一直是上一版的结论。
+    ap.add_argument("--finalize", action="store_true",
+                    help="只重算已落盘 JSON 的判定，不重训")
     a = ap.parse_args()
+    if a.finalize:
+        fp = os.path.join(OUT, f"path_intervals_{a.period}_H{a.H}.json")
+        if not os.path.exists(fp):
+            print(f"找不到 {fp}，先跑一次不带 --finalize")
+            return 1
+        v = finalize(fp)
+        print(f"重算完成：{v}")
+        return 0
     run(a.period, a.H, a.stride, a.folds)
+    return 0
 
 
 def finalize(fp):
@@ -229,7 +243,12 @@ def finalize(fp):
     return d["verdict"]
 
 
-if __name__ == "__main__" and os.environ.get("FINALIZE"):
-    import glob
-    for fp in sorted(glob.glob(os.path.join(OUT, "path_intervals_*.json"))):
-        print(fp, finalize(fp))
+if __name__ == "__main__":
+    import sys as _sys
+    if os.environ.get("FINALIZE"):
+        # 老入口保留（FINALIZE=1 批量重算所有档位）
+        import glob
+        for _fp in sorted(glob.glob(os.path.join(OUT, "path_intervals_*.json"))):
+            print(_fp, finalize(_fp))
+        _sys.exit(0)
+    _sys.exit(_cli() or 0)

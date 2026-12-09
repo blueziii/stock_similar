@@ -8,9 +8,13 @@
 
 诚实边界（重要）：
   · 特征严格按 as_of 截断，不会偷看未来；
-  · 但模型权重是在「前 75% 时点」训练的，回放日期如果晚于这个切点，
-    模型参数"见过"那段行情（口径没错，但不是在那个时点现场训练的）。
-    返回里用 in_train 标出来，页面也会写清楚。
+  · 模型权重按 walk-forward 折给：as_of 落在哪一段就用"只用该段起点之前、标签已成熟的数据"
+    训练出来的那套模型（见 `trend/path_sim.py::_models_for`），残差池也按成熟度隔离。
+    所以这里的回放是"当时会画成什么样"，不是拿见过未来的模型事后描出来的；
+    `model_used` 会告出这次用的是哪套权重，页面照原样显示；
+  · **指标的地平线**：如果"回看 back 期"小于"看未来 H 期"，真实行情只走到第 back 期，
+    于是 `end_err_pct / dir_ok` 等指标只覆盖到第 back 期（`horizon_effective`），
+    不是 H 期。这不是 bug，但**必须照实报**，否则用户会拿"第 13 期的误差"当"第 26 期的误差"。
 
 用法：
     python -m trend.replay --period w --code sz300979 --back 13 --H 26
@@ -69,11 +73,17 @@ def replay(td, code, back=13, H=26):
     cmp = compare(pv, av, p0=p0)
     if not cmp.get("ok"):
         return {"error": "误差计算失败：%s" % cmp.get("reason")}
+    # 指标实际覆盖到第几期：back < H 时真实行情还没走满，必须照实说
+    h_eff = int(max(q["step"] for q in act))
+    h_want = int(pred["H"])
 
     return {
         "period": td.period, "code": code,
         "as_of": str(d.dates[i]), "as_of_index": int(i),
-        "price": round(p0, 2), "H": int(pred["H"]), "back": int(back),
+        "price": round(p0, 2), "H": h_want, "back": int(back),
+        # 下面两个字段是给"别把第 13 期的误差当第 26 期"用的
+        "horizon_effective": h_eff,
+        "horizon_full": bool(h_eff >= h_want),
         "model_used": pred.get("model_used"),        # 这次用的是哪套权重（当时可用的）
         "causal": True,
         "pool_matured": pred.get("pool_matured"),
@@ -111,8 +121,11 @@ if __name__ == "__main__":
         print("失败：", r["error"])
     else:
         m = r["metrics"]
-        print(f"{r['code']} 回放 {r['as_of']}（{r['back']} 期前，价 {r['price']}）→ 看未来 {r['H']} 期")
-        print(f"  终点误差 {m['end_err_pct']}%　路径 MAE {m['path_mae_pt']}pt"
+        print(f"{r['code']} 回放 {r['as_of']}（{r['back']} 期前，价 {r['price']}）→ "
+              f"看未来 {r['H']} 期，实际已走满 {r['horizon_effective']} 期"
+              + ("" if r.get("horizon_full") else "（指标只覆盖到这一期）"))
+        print(f"  终点误差 {m['end_err_pct']}%（第 {r['horizon_effective']} 期）"
+              f"　路径 MAE {m['path_mae_pt']}pt"
               f"　方向{'对' if m['dir_ok'] else '错'}（预测 {m['pred_ret_pct']}% / 实际 {m['actual_ret_pct']}%）")
         print(f"  最大回撤 预测 {m['mdd_pred_pct']}% / 实际 {m['mdd_actual_pct']}%")
         print("  ", r["note"])

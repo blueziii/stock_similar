@@ -72,8 +72,10 @@ def turn_metrics(p, a):
         ap = float(average_precision_score(act.astype(int), p) * 100)
     except Exception:
         ap = np.nan
+    # 真正的方向命中率：预测涨跌与实际涨跌同号（实际为 0 视为不中）
+    dir_hit = float(((np.sign(p) == np.sign(a)) & (np.sign(a) != 0)).mean() * 100)
     return dict(base_rate=base, precision=prec, recall=rec, pr_auc=ap,
-                pred_pos_rate=float(pred.mean() * 100))
+                pred_pos_rate=float(pred.mean() * 100), dir_hit=dir_hit)
 
 
 def run(period="w", H=26, stride=3, folds=3, seed=0, n_jobs=6, save=True):
@@ -119,7 +121,9 @@ def run(period="w", H=26, stride=3, folds=3, seed=0, n_jobs=6, save=True):
             ic, t = xsec_ic(p, a, didx[te_m])
             tm = turn_metrics(p, a)
             fold["nodes"][int(k)] = dict(ic=ic, t=t, **tm)
-            print(f"  {k:>4}{ic:>9.3f}{t:>7.2f}{100 - tm.get('pred_pos_rate', 0):>8.1f}%"
+            # 注意：这里原来打印 `100 - pred_pos_rate`（"预测为跌的比例"）却挂在"方向命中"表头下，
+            # 与命中率毫无关系（连实际值都没用到）。现在打真的方向命中率，另加一列预测分布。
+            print(f"  {k:>4}{ic:>9.3f}{t:>7.2f}{tm.get('dir_hit', np.nan):>8.1f}%"
                   f"{tm.get('precision', np.nan):>9.1f}%{tm.get('recall', np.nan):>7.1f}%"
                   f"{tm.get('pr_auc', np.nan):>8.1f}%{tm.get('base_rate', np.nan):>7.1f}%")
         res["folds"].append(fold)
@@ -136,11 +140,13 @@ def run(period="w", H=26, stride=3, folds=3, seed=0, n_jobs=6, save=True):
         prs = [_get(fd, k, "precision") for fd in res["folds"] if _get(fd, k, "precision") is not None]
         ap = [_get(fd, k, "pr_auc") for fd in res["folds"] if _get(fd, k, "pr_auc") is not None]
         base = [_get(fd, k, "base_rate") for fd in res["folds"] if _get(fd, k, "base_rate") is not None]
+        dhs = [_get(fd, k, "dir_hit") for fd in res["folds"] if _get(fd, k, "dir_hit") is not None]
         ics2 = [x for x in ics if np.isfinite(x)]
         if not ics2:
             continue
         summary[int(k)] = dict(ic_mean=float(np.mean(ics2)), ic_min=float(np.min(ics2)),
                                ic_max=float(np.max(ics2)), t_mean=float(np.nanmean(ts)),
+                               dir_hit_mean=(float(np.nanmean(dhs)) if dhs else None),
                                precision_mean=float(np.nanmean(prs)),
                                pr_auc_mean=float(np.nanmean(ap)),
                                base_mean=float(np.nanmean(base)))

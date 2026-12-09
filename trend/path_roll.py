@@ -26,6 +26,7 @@ import sys
 import json
 import time
 import argparse
+import threading
 
 import numpy as np
 
@@ -37,13 +38,22 @@ sys.path.insert(0, ROOT)
 
 OUT = os.path.join(ROOT, "data", "trend")
 SNAP_DIR = os.path.join(OUT, "snapshots")
+_SNAP_LOCK = threading.Lock()
 WGRID = np.round(np.arange(0, 1.0001, 0.1), 2)
 
 
 # ---------------- 快照 ----------------
-def snap_path(period, code):
+def snap_path(period, code, H=None):
+    """快照文件：**按周期+股票+档位分文件**。
+
+    原来只按 `period+code`，于是 H=13 与 H=52 的快照混在同一个文件、同一个 as_of 键上：
+    `record()` 会把对方档位的记录直接覆盖掉，`inherit/fuse` 又假设 prev 与今天的路径
+    在同一条 step 轴上——档位不同时继承段被静默截短，事后也没有 H 字段能清洗
+    （实测 w_sz300979.jsonl 里同时躺着 27 点与 53 点的 prev_new）。
+    """
     os.makedirs(SNAP_DIR, exist_ok=True)
-    return os.path.join(SNAP_DIR, f"{period}_{code}.jsonl")
+    suf = "" if H is None else f"_H{int(H)}"
+    return os.path.join(SNAP_DIR, f"{period}_{code}{suf}.jsonl")
 
 
 def _norm_as_of(r):
@@ -54,8 +64,55 @@ def _norm_as_of(r):
     return r
 
 
-def load_snapshots(period, code):
-    fp = snap_path(period, code)
+def _infer_H(rec):
+    """老快照没有 H 字段：从路径长度反推（`prev_new` 有 H+1 个点）。"""
+    for k in ("prev_new", "new", "path"):
+        v = rec.get(k)
+        if isinstance(v, list) and len(v) >= 2:
+            return len(v) - 1
+    return None
+
+
+def migrate_legacy(period, code, H):
+    """把改名前的 `{period}_{code}.jsonl` 迁到 `{period}_{code}_H{H}.jsonl`（一次性）。
+
+    V3.7 把快照按档位分文件（原来跨档位互相覆盖）。改完老文件就没人读了，
+    但里面的历史样本还有价值 —— 按路径长度反推档位，能归位的归位，归不了的留在原处。
+    """
+    old = os.path.join(SNAP_DIR, f"{period}_{code}.jsonl")
+    new = snap_path(period, code, H)
+    if not os.path.exists(old) or os.path.exists(new):
+        return 0
+    keep = []
+    try:
+        with open(old, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    r = _norm_as_of(json.loads(line))
+                except Exception:
+                    continue
+                h = r.get("H") or _infer_H(r)
+                if h is not None and int(h) == int(H):
+                    r["H"] = int(H)
+                    keep.append(r)
+    except Exception:
+        return 0
+    if not keep:
+        return 0
+    with _SNAP_LOCK:
+        with open(new, "w", encoding="utf-8") as fh:
+            for r in sorted(keep, key=lambda x: str(x.get("as_of"))):
+                fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+    return len(keep)
+
+
+def load_snapshots(period, code, H=None):
+    fp = snap_path(period, code, H)
+    if H is not None and not os.path.exists(fp):
+        migrate_legacy(period, code, H)
     rows = []
     if os.path.exists(fp):
         with open(fp, encoding="utf-8") as fh:
@@ -70,17 +127,21 @@ def load_snapshots(period, code):
 
 
 def record(period, code, rec):
-    """存快照：同一 (period, code, as_of) 只保留一条（后写的覆盖前面的）。"""
-    fp = snap_path(period, code)
-    rows = load_snapshots(period, code)
-    rows = [r for r in rows if str(r.get("as_of")) != str(rec.get("as_of"))]
-    rows.append(rec)
-    rows.sort(key=lambda r: str(r.get("as_of")))
-    tmp = fp + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        for r in rows[-400:]:              # 只保留最近 400 条，避免无限增长
-            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
-    os.replace(tmp, fp)
+    """存快照：同一 (period, code, 档位, as_of) 只保留一条（后写的覆盖前面的）。"""
+    # 兜底：调用方忘了带 H 时从路径长度反推，避免又写回迁移前的旧文件名
+    # （那样 load_snapshots(.., H) 永远读不到新记录，继承量会一直显示 0）。
+    H = rec.get("H") or _infer_H(rec)
+    fp = snap_path(period, code, H)
+    with _SNAP_LOCK:                      # 读-改-写必须串行：Flask 是 threaded=True
+        rows = load_snapshots(period, code, H)
+        rows = [r for r in rows if str(r.get("as_of")) != str(rec.get("as_of"))]
+        rows.append(rec)
+        rows.sort(key=lambda r: str(r.get("as_of")))
+        tmp = fp + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            for r in rows[-400:]:              # 只保留最近 400 条，避免无限增长
+                fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+        os.replace(tmp, fp)
     return True
 
 
@@ -165,11 +226,51 @@ def wfile(period, H):
     return os.path.join(OUT, f"roll_weight_{period}_H{H}.json")
 
 
-def load_weight(period, H):
+def _save_zero(period, H, why, td=None):
+    """落盘一份 w=0 的权重文件（带原因与出处），用于"拒绝验收/退化"的情形。"""
+    try:
+        res = dict(period=period, H=int(H), w=0.0, guard=why,
+                   sig=_weight_sig(td, H) if td is not None else "",
+                   source="拒绝验收：不启用继承（w=0，紫线一律是今天的重预测）",
+                   generated_at=time.strftime("%Y-%m-%d %H:%M"))
+        with open(wfile(period, H), "w", encoding="utf-8") as fh:
+            json.dump(res, fh, ensure_ascii=False, indent=1)
+    except Exception:
+        pass
+
+
+def _weight_sig(td, H):
+    """融合权重的"出处指纹"：引擎版本 + 档位 + 行情/特征签名。
+
+    权重是拿模拟路径网格搜出来的，路径又取决于模型与数据；三者任一变了，
+    旧权重就不再有意义。原来 `roll_weight_*.json` 里没有任何出处信息，
+    模型重建后旧 w 会静默继续生效（而且现网那份 w=0.5 是**没有 H 期 purge** 的切分拟合的：
+    落盘 n_fit=49，用当前代码同参数复现是 42，42+7 个 purge 样本正好 49）。
+    """
+    try:
+        from trend import ENGINE_VERSION
+        from trend.path_predict import data_sig
+        return "%s|H%s|%s" % (ENGINE_VERSION, int(H), data_sig(td))
+    except Exception:
+        return ""
+
+
+def load_weight(period, H, td=None):
     fp = wfile(period, H)
     if os.path.exists(fp):
         try:
-            return json.load(open(fp, encoding="utf-8"))
+            d = json.load(open(fp, encoding="utf-8"))
+            if td is not None:
+                sig = _weight_sig(td, H)
+                old = d.get("sig")
+                if sig and old != sig:
+                    # 没有 sig 的旧产物同样按"无法验证"处理（fail-closed）：
+                    # 现网那份 w=0.5 就是用**没有 H 期 purge** 的切分拟合出来的
+                    # （落盘 n_fit=49，用当前代码同参数复现是 42，42+7 个 purge 样本 = 49）。
+                    return {"w": 0.0,
+                            "source": ("拟合权重时的数据/模型已变或没有出处（签名不符）→ 按 w=0，"
+                                       "需要重跑 python -m trend.path_roll --fit")}
+            return d
         except Exception:
             pass
     return {"w": 0.0, "source": "未拟合（默认 0，即完全用今天的重预测）"}
@@ -257,19 +358,24 @@ def _sane(p0, act):
     return True
 
 
+def _pred_step(path, step=1):
+    """取一条路径里 step=（默认 1）的价格。不能用 path[0]：那是 step 0，就是当天的收盘价。"""
+    for q in (path or []):
+        try:
+            if int(q.get("step", -1)) == int(step):
+                return float(q["price"])
+        except Exception:
+            continue
+    return None
+
+
 def _pred_step1(path):
     """取一条路径里 step=1 的价格（=对"下一期"的预测）。
 
     注意不能用 path[0]：那是 step 0，就是当天的收盘价。用错了的话
     "昨天预测偏了多少"会退化成"昨天到今天的涨跌幅"，分档也就全错了。
     """
-    for q in (path or []):
-        try:
-            if int(q.get("step", -1)) == 1:
-                return float(q["price"])
-        except Exception:
-            continue
-    return None
+    return _pred_step(path, 1)
 
 
 def deviation_bucket(dev_pct):
@@ -375,7 +481,10 @@ def fit_weight(period="w", H=26, codes=None, n_dates=18, n_paths=120, save=True,
     if not fit_s or not test_s:
         if verbose:
             print(f"[roll] 切不出可信的拟合/检验段（唯一日期不足，或 H={H} 期 purge 后太短）"
-                  f"→ 不给出权重，保持 w=0", flush=True)
+                  f"→ 写 w=0 覆盖旧文件", flush=True)
+        # 必须**落盘 w=0**：原来直接 return None，上一轮的 w 继续被 load_weight 当有效值用，
+        # 等于把"拒绝验收"变成"沿用旧值"，正是文件头那句"拒绝验收比自欺诚实"想避免的。
+        _save_zero(period, H, "切不出可信的拟合/检验段（唯一日期不足或 purge 后太短）", td)
         return None
     grid = [(w, score(w, fit_s), score(w, test_s)) for w in WGRID]
     best = min(grid, key=lambda x: x[1] if np.isfinite(x[1]) else 9e9)
@@ -404,6 +513,7 @@ def fit_weight(period="w", H=26, codes=None, n_dates=18, n_paths=120, save=True,
     res = dict(period=period, H=H, n=len(samples), n_fit=len(fit_s), n_test=len(test_s),
                start_date=str(d.dates[start_i]), split="by_unique_date",
                w=w_best, guard=guard,
+               sig=_weight_sig(td, H) if td is not None else "",
                fit_err=round(float(best[1]), 5),
                test_err=round(float(best[2]), 5),
                err_w0=round(err_w0, 5), err_w1=round(score(1.0, test_s), 5),
@@ -429,9 +539,9 @@ def roll_forward(td, code, H, sim_now, as_of_index=None):
     i = int(as_of_index if as_of_index is not None else d.T - 1)
     as_of = str(d.dates[i])
     p0 = float(np.exp(d.Lg[i, j]))
-    wcfg = load_weight(td.period, H)
+    wcfg = load_weight(td.period, H, td=td)
     prev = None
-    rows = load_snapshots(td.period, code)
+    rows = load_snapshots(td.period, code, H)
     prevs = [r for r in rows if str(r.get("as_of")) < as_of]
     if prevs:
         prev = prevs[-1]
@@ -450,8 +560,12 @@ def roll_forward(td, code, H, sim_now, as_of_index=None):
         # 完整版（含已走完的部分）：图上画这个，否则那条线从中间开始、到 17 期就没了
         old_full = inherit_full({"p0": prev.get("p0"), "path": prev_path}, p0, elapsed=elapsed)
         try:
-            p1 = _pred_step1(prev.get("prev_new") or [])
-            dev = abs(p0 / p1 - 1) * 100 if p1 else None
+            # 偏差要按**实际间隔**取步：prev 不是"昨天"时（快照不连续、用户点哪算哪），
+            # 拿 prev 对"下一期"的预测去比今天的价，分子分母不是同一期。
+            p_el = _pred_step(prev.get("prev_new") or [], max(1, int(elapsed)))
+            if p_el is None:
+                p_el = _pred_step1(prev.get("prev_new") or [])
+            dev = abs(p0 / p_el - 1) * 100 if p_el else None
         except Exception:
             dev = None
     new = [{"step": int(q["step"]), "price": float(q["price"])} for q in (sim_now.get("medoid") or [])]
@@ -461,7 +575,7 @@ def roll_forward(td, code, H, sim_now, as_of_index=None):
     # `path_roll_shrink` 按时间顺序重做检验，分档在样本外比"只用全局 w"更差
     # （周线 H=26 检验误差 0.2042 vs 0.2011），收缩越彻底越好，最优就是不分档。
     fused, w_used = fuse(old, new, p0, w)
-    return dict(as_of=as_of, p0=round(p0, 2), w=w_used, bucket=buck,
+    return dict(as_of=as_of, H=int(H), p0=round(p0, 2), w=w_used, bucket=buck,
                 dev_pct=round(dev, 2) if dev is not None else None,
                 has_prev=bool(prev), prev_as_of=(prev or {}).get("as_of"),
                 elapsed=int(elapsed) if prev else 0,

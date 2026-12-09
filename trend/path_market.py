@@ -84,9 +84,13 @@ def boot_ci(diff, didx, L=3, n_boot=400, seed=3):
     uniq, first, counts = np.unique(i_s, return_index=True, return_counts=True)
     nb = len(uniq)
     if nb < 5:
-        return float(np.mean(diff)), np.nan, np.nan
+        # 返回 None 而不是 (nan, nan)：`bool([nan, nan])` 是 True，
+        # 后面的"缺 CI 的折"检查识别不出来，会把"证据缺失"写成"下界 +nan"。
+        return float(np.mean(diff)), None, None
     seg_idx = [np.arange(first[k], first[k] + counts[k]) for k in range(nb)]
-    L = max(1, min(int(L), nb))
+    # L 必须 < nb：等于 nb 时一次 extend 就覆盖了全部块，每个 replicate 的均值恒等于
+    # 原样本均值 → CI 宽度恰为 0，"gain>0 且 CI 下界>0"这道闸门变成恒真（月线档就满足 L=12 vs nb=6）。
+    L = max(1, min(int(L), nb - 1))
     rng = np.random.default_rng(seed)
     vals = []
     for _ in range(n_boot):

@@ -29,6 +29,9 @@ def build(period):
     didx = {d: i for i, d in enumerate(dates)}
     V = np.full((T, N), np.nan, dtype=np.float64)
     if period == "m":
+        # 月线的键必须与 build_cache_v2 完全一致：那里是 `month_key(d)` = "YYYY-MM"（"2026-12"），
+        # 而这里原来拼的是 `month_key + "-01"`。V60 把月线标签改成"该月最后一个交易日"之后，
+        # 两处彻底对不上 → 成交量矩阵**全 NaN** → 量比通道有效率 0%（而且不报错）。
         def month_key(d):
             return d[:7]
         for j, s in enumerate(codes):
@@ -36,8 +39,8 @@ def build(period):
             if not r:
                 continue
             acc = {}
-            for row in r["w"]:
-                k = month_key(row[0]) + "-01"
+            for row in r["d"]:                  # 月成交量从**日线**累加（与月线 OHLC 同源）
+                k = month_key(row[0])
                 acc[k] = acc.get(k, 0.0) + (row[5] if len(row) > 5 else 0.0)
             for k, v in acc.items():
                 i = didx.get(k)

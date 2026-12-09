@@ -125,7 +125,64 @@ def main():
                 print(f"  band z 就绪：{z['fitted_rows']:,} 行，标定到 {z['fitted_to']}",
                       flush=True)
         print(f"  本档位共 {time.time()-t0:.0f}s", flush=True)
+    prune_stale(tasks, want)
     print(f"\n全部完成，合计 {time.time()-t_all:.0f}s", flush=True)
+
+
+def prune_stale(tasks, want, keep_recent=2):
+    """删掉**签名已过期**的面板缓存。
+
+    面板一份 100~170MB，签名里带 `data_sig`（行情变了就变）与特征版本，
+    每次重建都会生成新文件名，旧文件永远没人删——实测 `data/trend/` 里躺着
+    39 份 panel（4.3GB），而真正在用的每个周期只有一份。
+    这里按"当前签名"反算该留哪些，其余删除；`keep_recent` 额外保留最近生成的几份，
+    以防刚跑完某一档位、另一档位还没重建时把还在用的文件删掉。
+    """
+    if "cache" not in want and "sim" not in want:
+        return
+    try:
+        from trend.path_predict import _panel_sig, data_sig, load_or_build_panel
+        from trend.path_sim import PANEL_H, PANEL_MIN_HIST
+        from trend.data import TrendData
+        from web.engine import Engine
+    except Exception as e:
+        print(f"  清理跳过（import 失败：{e}）", flush=True)
+        return
+    CACHE_DIR = os.path.join(ROOT, "data", "trend")
+    if not os.path.isdir(CACHE_DIR):
+        return
+    keep = set()
+    E = Engine("w")
+    for period in sorted({p for p, _ in tasks}):
+        td = TrendData(period, engine=E)
+        ds = data_sig(td)
+        stride = {"d": 10, "w": 3, "m": 1}.get(period, 3)
+        mh = PANEL_MIN_HIST.get(period, 40)
+        for H in sorted({h for p, h in tasks if p == period}):
+            sig = _panel_sig(period, PANEL_H.get(period, H), stride, mh, ds, False)
+            keep.add(f"panel_{period}_{PANEL_H.get(period, H)}_{stride}_{sig}.npz")
+    files = [f for f in os.listdir(CACHE_DIR) if f.startswith("panel_") and f.endswith(".npz")]
+    stale = [f for f in files if f not in keep]
+    # 同周期同档位保留最近生成的 keep_recent 份（避免误删正在用的）
+    by_key = {}
+    for f in stale:
+        parts = f.split("_")
+        by_key.setdefault(tuple(parts[:3]), []).append(f)
+    victims = []
+    for k, fs in by_key.items():
+        fs.sort(key=lambda x: os.path.getmtime(os.path.join(CACHE_DIR, x)), reverse=True)
+        victims += fs[keep_recent:]
+    freed = 0
+    for f in victims:
+        p = os.path.join(CACHE_DIR, f)
+        try:
+            freed += os.path.getsize(p)
+            os.remove(p)
+        except OSError:
+            pass
+    if victims:
+        print(f"\n清理过期面板 {len(victims)} 份，释放 {freed/1e9:.2f} GB"
+              f"（当前签名需要 {len(keep)} 份）", flush=True)
 
 
 if __name__ == "__main__":

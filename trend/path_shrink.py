@@ -130,7 +130,11 @@ def run(period="w", H=26, stride=3, folds=3, seed=0, n_jobs=6, save=True, dense=
             p_te = m.predict(X[te_m])
             a_cal, a_te = y[cal_m], y[te_m]
             g_cal, g_te = g_all[cal_m], g_all[te_m]
-            k_node = _fit_k(p_cal, a_cal) or 1.0
+            k_node = _fit_k(p_cal, a_cal)
+            if k_node is None:
+                k_node = 1.0
+            # 注意不能用 `or 1.0`：k=0（把预测压平）恰恰是本模块最常见的最优解，
+            # `0.0 or 1.0` 会把它变成"完全不收缩"，判定与报告都反过来。
             # 单元格 k（节点 × 波动档），样本不足回退节点 k
             k_cell = {}
             for b in range(5):

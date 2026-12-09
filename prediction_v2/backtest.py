@@ -68,7 +68,11 @@ def one_date(recs, sig, nq=NQ, salt=0, reps=1):
         draws = []
         for k in range(reps):
             vals = np.random.default_rng(1000 + salt * 97 + k).random(len(recs)) * 100
-            draws.append(_one_pass(vals, act, nq))
+            d = _one_pass(vals, act, nq)
+            if d is not None:                       # _one_pass 样本不足时返回 None
+                draws.append(d)
+        if not draws:                               # 该时点样本不足 → 这个时点没有基线，别当成 0
+            return None
         return {kk: (np.nanmean([d[kk] for d in draws]) if kk != "means"
                      else list(np.nanmean([d["means"] for d in draws], axis=0)))
                 for kk in draws[0]}

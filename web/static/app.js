@@ -96,13 +96,24 @@ if (_b2) _b2.addEventListener('click', doRebuild);
 // ---------- 股票列表 ----------
 async function loadStocks() {
   const r = await fetch('/api/stocks?period=' + PERIOD);
-  const j = await r.json();
+  const j = await r.json().catch(() => ({}));
+  // 更新数据期间 /api/* 一律 503 {"error":...}（app.py 的 _guard_updating）。
+  // 以前这里不看 r.ok / j.error，直接把 STOCKS 赋成 undefined：
+  // 首屏 STOCKS.find 与搜索框 STOCKS.filter 双双抛未捕获 TypeError，页面白屏且没有任何提示。
+  if (!r.ok || j.error || !Array.isArray(j.stocks)) {
+    $('#last').textContent = '—';
+    throw new Error(j.error || ('股票列表不可用（HTTP ' + r.status + '）'));
+  }
   STOCKS = j.stocks;
   $('#last').textContent = j.last;
 }
 loadStocks().then(() => {
   const def = STOCKS.find(s => s.code === 'sz300979') || STOCKS[0];
   if (def) { CUR = def; $('#q').value = def.name + ' ' + def.code.slice(2); loadOverview(); }
+}).catch(e => {
+  $('#result').innerHTML = `<div class="err">${e.message}<br>
+    更新数据期间接口会暂时不可用，等更新完成会自动重载。</div>`;
+  const tip = $('#updtip'); if (tip) tip.textContent = e.message;
 });
 
 $('#q').addEventListener('input', e => {
@@ -199,11 +210,16 @@ async function autoRefresh(code) {
 }
 async function loadOverview(auto = true) {
   if (!CUR) return;
+  // 记下"这次请求属于谁"：await 回来后如果用户已经切走股票/周期，就把这次响应丢掉。
+  // 以前没有这个判断，切股票时旧响应会把 OV 覆盖成上一只的，随后 analyze() 用
+  // 「旧周期的 OV.offset + 新周期的 code」拼请求，得到一段与图上完全无关的比对。
+  const myCode = CUR.code, myPeriod = PERIOD;
   $('#result').innerHTML = '<div class="idle">加载中…</div>';
   try {
-    const r = await fetch(`/api/overview?period=${PERIOD}&code=${CUR.code}`);
+    const r = await fetch(`/api/overview?period=${myPeriod}&code=${myCode}`);
     const j = await r.json();
     if (j.error) throw new Error(j.error);
+    if (!CUR || myCode !== CUR.code || myPeriod !== PERIOD) return;
     OV = j;
     $('#pname').textContent = j.name;
     $('#pcode').textContent = j.code.slice(2);
@@ -214,7 +230,12 @@ async function loadOverview(auto = true) {
     drawPicker();
     analyze().then(() => { if (auto) autoRefresh(j.code); });
   } catch (err) {
+    if (!CUR || myCode !== CUR.code || myPeriod !== PERIOD) return;   // 已切走，别用错误覆盖新报告
+    // 失败时把旧数据彻底清掉，否则图上还是上一只股票/上一周期的 K 线，选区还停在旧下标
+    OV = null; SEL = {i0: 0, i1: 0};
     $('#result').innerHTML = `<div class="err">${err.message}</div>`;
+    const pk = $('#picker'); if (pk) pk.innerHTML = '';
+    const si = $('#selinfo'); if (si) si.innerHTML = '';
   }
 }
 
@@ -229,6 +250,7 @@ function drawPicker() {
   const bars = OV.ohlc;
   let ys = [];
   bars.forEach(b => { if (b) ys.push(b[1], b[2]); });
+  if (!ys.length) { $('#picker').innerHTML = '<div class="idle">该周期没有可画的 K 线</div>'; return; }
   const y0 = Math.min(...ys), y1 = Math.max(...ys), pd = (y1 - y0) * .06 || 1;
   const ylo = Math.max(0, y0 - pd), yhi = y1 + pd;
   const Y = v => PPAD.t + (1 - (v - ylo) / (yhi - ylo)) * (PH - PPAD.t - PPAD.b);
@@ -269,7 +291,14 @@ function drawPicker() {
 function updateSelInfo() {
   const a = OV.dates[SEL.i0], b = OV.dates[SEL.i1];
   const n = SEL.i1 - SEL.i0 + 1;
-  $('#selinfo').innerHTML = `已自动选取最近 <b>${n}</b> ${OV.unit}（实测最优比对长度）：
+  // 只有"默认选区（最后一根往前 N 根）"才是自动选的实测最优长度；
+  // 用户拖过之后就必须照实说，否则他会以为这是算法推荐的区间。
+  const defN = Math.min(OV.tmplLen || DEFLEN[PERIOD], OV.T);
+  const isAuto = (SEL.i1 === OV.T - 1) && (n === defN);
+  const head = isAuto
+    ? `已自动选取最近 <b>${n}</b> ${OV.unit}（实测最优比对长度）`
+    : `你手动选了 <b>${n}</b> ${OV.unit}`;
+  $('#selinfo').innerHTML = `${head}：
     <b>${a} ~ ${b}</b>
     <span>· 想比对别的区间，在图上左右拖动即可改选</span>`;
 }
@@ -322,6 +351,9 @@ function paintSel() {
 // ---------- 分析 ----------
 async function analyze() {
   if (!OV || !CUR) return;
+  // 同 loadOverview：把"这次请求属于哪个股票/周期/选区"记下来，回来时对不上就丢弃。
+  // 以前没有这个判断，切股票后旧响应会直接 render() 覆盖新报告（报头是 A、图是 B）。
+  const myCode = CUR.code, myPeriod = PERIOD;
   $('#result').innerHTML = '<div class="idle">正在全市场比对这段形态…</div>';
   const pickBox = document.getElementById('pickerwrap');
   if (pickBox) {
@@ -332,22 +364,27 @@ async function analyze() {
   }
   try {
     const i0 = OV.offset + SEL.i0, i1 = OV.offset + SEL.i1;
-    const r = await fetch(`/api/analog?period=${PERIOD}&code=${CUR.code}&i0=${i0}&i1=${i1}&thr=${THR}&wmode=${WMODE}`);
+    const r = await fetch(`/api/analog?period=${myPeriod}&code=${myCode}&i0=${i0}&i1=${i1}&thr=${THR}&wmode=${WMODE}`);
     const j = await r.json();
     if (j.error) throw new Error(j.error);
+    if (!CUR || myCode !== CUR.code || myPeriod !== PERIOD) return;
     render(j);
     const sp = document.querySelector('#pickerwrap .chload');
     if (sp) sp.remove();
     if (pickBox) pickBox.classList.remove('loading');
   } catch (err) {
-    $('#result').innerHTML = `<div class="err">${err.message}</div>`;
     const sp = document.querySelector('#pickerwrap .chload');
     if (sp) sp.remove();
     if (pickBox) pickBox.classList.remove('loading');
+    if (!CUR || myCode !== CUR.code || myPeriod !== PERIOD) return;
+    $('#result').innerHTML = `<div class="err">${err.message}</div>`;
   }
 }
 function render(d) {
   const t = d.target, u = d.unit;
+  // 每次出新报告都要把"看图模式"复位：BANDMODE/SCENIDX 是全局的，
+  // 不复位就会出现"图例写着零漂移波动带、图上画的是情景路径"（因为新报告没有 band）。
+  BANDMODE = false; SCENIDX = 0;
   if (!d.total) {
     $('#result').innerHTML = `<div class="err">这段形态在全市场历史里找不到足够相似的片段（可能太独特，或区间太短、太长）。换一段长度不同的区间再试。</div>`;
     return;
@@ -359,7 +396,7 @@ function render(d) {
 
     <div class="rep-head">
       <b>${t.name}</b><span class="code">${t.code.slice(2)}</span>
-      <span class="meta">截至 ${t.end}　现价 <b class="px">${t.price}</b></span>
+      <span class="meta">截至 ${t.end}　区间末价 <b class="px">${t.price}</b></span>
       <span class="w">看未来 <select id="v2w">${
         (V2W[PERIOD]||[26]).map(w=>`<option value="${w}"${w===d.mainW?' selected':''}>${w} ${u}</option>`).join('')
       }</select></span>
@@ -506,6 +543,7 @@ function legendHTML(t) {
   if (!SIM0) {
     return `${modeChip}
       <span><i style="background:#6b3fa0"></i><b id="lgsimname">${baseNm}</b></span>
+      ${(tp0 && tp0.band) ? '<span><i style="background:#e6dbf0"></i>检验过的波动范围</span>' : ''}
       ${real}
       <button type="button" class="lgbtn" id="bandToggle" style="margin-left:auto">看波动带（零漂移）</button>`;
   }
@@ -517,21 +555,23 @@ function legendHTML(t) {
     <span class="lgwrap"><i style="background:#cbbfe0"></i>其他可能${
       [1, 2, 3].map(i => `<button type="button" class="scenchip${SCENIDX === i ? ' on' : ''}" data-scen="${i}">可能 ${i}</button>`).join('')
     }<button type="button" class="lgbtn" id="lgscenToggle">换一条 ↻</button></span>
-    <span id="lgband" style="display:none"><i style="background:#e6dbf0"></i>检验过的波动范围</span>${real}
+    ${real}
     <button type="button" class="lgbtn" id="bandToggle" style="margin-left:auto">看波动带（零漂移）</button>`;
 }
 
 async function toggleBand() {
   const btn = document.getElementById('bandToggle');
   const want = !BANDMODE;
+  const myCode = CUR && CUR.code, myPeriod = PERIOD, myRend = REND;
   if (want && !(REND && REND.band)) {
     if (btn) btn.textContent = '正在算…';
     try {
       const i1 = OV.offset + SEL.i1;
-      const r = await fetch(`/api/trend/band?period=${PERIOD}&code=${CUR.code}` +
+      const r = await fetch(`/api/trend/band?period=${myPeriod}&code=${myCode}` +
                             `&horizon=${REND.horizon}&as_of_index=${i1}`);
       const j = await r.json();
       if (j.error) throw new Error(j.error);
+      if (REND !== myRend || myPeriod !== PERIOD) return;   // 已经换股/换周期，丢弃
       REND.band = j;
     } catch (e) {
       if (btn) btn.textContent = '看波动带（零漂移）';
@@ -584,8 +624,12 @@ function scenPaths(tp) {
   if (!tp || !tp.sim) return [];
   // 主路径**一律**是今天的重预测（sim.medoid）。
   // 昨天的路径已从图上移除（只留在接口里供评估），所以这里只有主路径 + 备选情景。
-  return [{ name: '最有可能的样子', arr: tp.sim.medoid }]
-    .concat((tp.sim.scenarios || []).slice(0, 3).map((sc, i) => ({ name: '可能 ' + (i + 1), arr: sc })));
+  const med = Array.isArray(tp.sim.medoid) ? tp.sim.medoid : [];
+  if (med.length < 2) return [];          // 没有主路径就别返回半成品，否则下游取 [0].price 会抛错
+  return [{ name: '最有可能的样子', arr: med }]
+    .concat((tp.sim.scenarios || []).slice(0, 3)
+      .filter(sc => Array.isArray(sc) && sc.length > 1)
+      .map((sc, i) => ({ name: '可能 ' + (i + 1), arr: sc })));
 }
 
 function paintSimCaption() {
@@ -640,27 +684,44 @@ async function loadTrendPath() {
   if (!REND || !OV || !CUR) return;
   const H = REND.horizon;
   const i1 = OV.offset + SEL.i1;
+  // 请求序号：日线一次要 20~60 秒，期间用户很可能已经切了股票/周期。
+  // 以前 await 回来直接写全局 REND.trendpath，于是 A 股的紫线被画到 B 股的 K 线上
+  // （纵轴被 A 的价格撑开，B 的 K 线压成一条线）。
+  const myCode = CUR.code, myPeriod = PERIOD, myRend = REND;
   const cap = document.getElementById('tpcap');
   const badge = document.getElementById('tpbadge');
   if (cap) cap.innerHTML = '正在计算趋势模型路径…';
   const est = REND.unit === '天' ? '约 20~60 秒' : (REND.unit === '月' ? '约 10 秒' : '约 10~35 秒');
   showChartLoad(`趋势模型计算中…<br><b>进入该档位会现算一次（${est}），算完就缓存，切换档位/换股秒开</b>`);
   try {
-    const r = await fetch(`/api/trend/path?period=${PERIOD}&code=${CUR.code}&horizon=${H}&as_of_index=${i1}`);
+    const r = await fetch(`/api/trend/path?period=${myPeriod}&code=${myCode}&horizon=${H}&as_of_index=${i1}`);
     const j = await r.json();
     if (j.error) throw new Error(j.error);
+    if (!CUR || myCode !== CUR.code || myPeriod !== PERIOD || REND !== myRend) {
+      hideChartLoad(); return;                  // 已经切走了，丢弃这次响应
+    }
     REND.trendpath = j;
     hideChartLoad();
     drawMain($('#chart1'), REND);
     if (badge) {
       const s = j.state_proba || {};
       const Vs = (j.validation || {});
-      const hcls = (Vs.ic_mean != null && Vs.ic_mean > 0.08) ? 'sig-mid' : 'sig-strong';
-      badge.innerHTML = `模型倾向 <b>${j.trend_state}</b>（上涨 ${((s['上涨']||0)*100).toFixed(0)}% · `
-        + `横着走 ${((s['震荡']||0)*100).toFixed(0)}% · 下跌 ${((s['下跌']||0)*100).toFixed(0)}%）`
-        + (Vs.ic_mean != null ? `　<span class="sig ${hcls}">排序准确度 ${Vs.ic_mean.toFixed(2)}</span>` : '');
+      // ic_mean 越高越好 → 用 strong（绿）；以前条件与配色写反了
+      const hcls = (Vs.ic_mean != null && Vs.ic_mean > 0.08) ? 'sig-strong' : 'sig-mid';
+      if (j.trend_state && j.state_proba) {
+        badge.innerHTML = `模型倾向 <b>${j.trend_state}</b>（上涨 ${((s['上涨']||0)*100).toFixed(0)}% · `
+          + `横着走 ${((s['震荡']||0)*100).toFixed(0)}% · 下跌 ${((s['下跌']||0)*100).toFixed(0)}%）`
+          + (Vs.ic_mean != null ? `　<span class="sig ${hcls}">排序准确度 ${Vs.ic_mean.toFixed(2)}</span>` : '');
+      } else {
+        // 后端在"该时点没有可用的因果分类器"时明确返回 null（不编造）。
+        // 以前 `||0` 会把"没有"渲染成"上涨 0% / 横着走 0% / 下跌 0%"。
+        badge.innerHTML = `<span class="sig sig-mid">趋势状态：该时点算不出来</span>`
+          + `<span class="v2note">（早于第一个样本外折，或该股历史太短；不编造概率）</span>`
+          + (Vs.ic_mean != null ? `　<span class="sig ${hcls}">排序准确度 ${Vs.ic_mean.toFixed(2)}</span>` : '');
+      }
     }
-    if (j.band) { const lb = document.getElementById('lgband'); if (lb) lb.style.display = ''; }
+    // 图例里的"检验过的波动范围"由 legendHTML 自己按"画不画得出"决定（见那里的注释），
+    // 以前在这里把 #lgband 打开、紧接着 refreshLegend 又把 display:none 盖回去，等于永远不显示。
     if (LASTV2) { const dt2 = document.getElementById('v2detail'); if (dt2) dt2.innerHTML = v2detail(LASTV2); }
     const ol = document.getElementById('oneline');
     if (ol) {
@@ -710,8 +771,12 @@ async function loadTrendPath() {
     loadTrack();
   } catch (e) {
     hideChartLoad();
-    if (cap) cap.innerHTML = `左：你选的 ${REND.target.L} ${REND.unit}真实K线　右：<b>紫色线=相似片段平均后续路径</b>`
-      + `（趋势模型路径不可用：${e.message}）`;
+    if (!CUR || myCode !== CUR.code || myPeriod !== PERIOD) return;
+    if (cap) cap.innerHTML = `左：你选的 ${REND.target.L} ${REND.unit}真实K线　右：趋势模型路径不可用`
+      + `（${e.message}）`;
+    // 失败时也要把下面两个折叠区推进到"有结果"的状态，否则它们永远停在"正在回放…"
+    loadReplay();
+    loadTrack();
   }
 }
 
@@ -726,7 +791,9 @@ function drawReplay(box, r) {
   const Y = v => scale(v, [y0 - pd2, y1 + pd2], [HH - pad.b, pad.t]);
   let svg = `<svg viewBox="0 0 ${W} ${HH}">`;
   for (let t = 0; t <= 4; t++) {
-    const v = (y0 - pd2) + (y1 + pd2 - y0 + 2 * pd2) * t / 4;
+    // Y 的值域是 [y0-pd2, y1+pd2]，跨度 = (y1-y0)+2*pd2。这里原来写成 +2*pd2 再加一次，
+    // 等于按 (y1-y0)+3*pd2 等分：t=4 时 v = y1+2*pd2，落在值域之外，顶线连同刻度被画到框外。
+    const v = (y0 - pd2) + (y1 + pd2 - (y0 - pd2)) * t / 4;
     svg += `<line x1="${pad.l}" x2="${W - pad.r}" y1="${Y(v)}" y2="${Y(v)}"
       stroke="#f0ebdf"/><text x="${pad.l - 8}" y="${Y(v) + 3.5}" font-size="10" fill="#a9a294"
       text-anchor="end">${v.toFixed(1)}</text>`;
@@ -752,18 +819,22 @@ function drawReplay(box, r) {
     const q = arr[arr.length - 1];
     if (q) svg += `<circle cx="${X(q.step)}" cy="${Y(q.price)}" r="3" fill="${col}"><title>${q.price}</title></circle>`;
   });
-  svg += `<text x="${pad.l}" y="${HH - 8}" font-size="10.5" fill="#a9a294">回放日 ${r.as_of}（价 ${r.price}） → 往后 ${r.H} 期</text>`;
+  const hEff = (r.horizon_effective != null) ? r.horizon_effective : r.H;
+  svg += `<text x="${pad.l}" y="${HH - 8}" font-size="10.5" fill="#a9a294">回放日 ${r.as_of}（价 ${r.price}） → 往后 ${r.H} 期`
+    + (hEff < r.H ? `，实际只走到第 ${hEff} 期` : '') + `</text>`;
   svg += `<text x="${W - pad.r}" y="${HH - 8}" font-size="10.5" fill="#6b3fa0" text-anchor="end">紫线＝当时的预测</text>`;
   svg += `<text x="${W - pad.r}" y="${HH - 20}" font-size="10.5" fill="#3c3931" text-anchor="end">黑线＝后来实际</text>`;
   svg += `</svg>`;
   const m = r.metrics || {};
+  const hEff2 = (r.horizon_effective != null) ? r.horizon_effective : r.H;
+  const partial = hEff2 < (r.H || 0);
   const chips = [
     `<span class="chip ${m.dir_ok ? 'good' : 'bad'}">方向${m.dir_ok ? '对' : '错'}（预测 ${m.pred_ret_pct}% / 实际 ${m.actual_ret_pct}%）</span>`,
-    `<span class="chip">终点误差 ${m.end_err_pct}%</span>`,
-    `<span class="chip">路径平均误差 ${m.path_mae_pt}pt</span>`,
+    `<span class="chip">第 ${hEff2} 期终点误差 ${m.end_err_pct}%</span>`,
+    `<span class="chip">路径平均误差 ${m.path_mae_pt}%</span>`,
     `<span class="chip">回撤 预测 ${m.mdd_pred_pct}% / 实际 ${m.mdd_actual_pct}%</span>`,
-    (act.length < pred.length
-      ? `<span class="chip">实际只走到 ${act[act.length-1] ? act[act.length-1].step : 0} 期（后面还没发生），误差只算重叠部分</span>`
+    (partial && act.length < pred.length
+      ? `<span class="chip warn">「看未来 ${r.H} 期」但只过去了 ${hEff2} 期：上面几个数都只到第 ${hEff2} 期</span>`
       : ''),
     `<span class="chip">严格因果：${r.model_used || '当时可用的模型'}</span>`,
     (m.zd_path_mae_pt != null
@@ -777,15 +848,17 @@ async function loadReplay() {
   const box = document.getElementById('rpchart');
   const sel = document.getElementById('rpback');
   if (!box || !sel || !CUR) return;
+  const myCode = CUR.code, myPeriod = PERIOD;
   const H = (REND && REND.horizon) || 26;
   box.innerHTML = '<div class="idle">正在回放…</div>';
   try {
-    const r = await fetch(`/api/trend/replay?period=${PERIOD}&code=${CUR.code}&back=${sel.value}&horizon=${H}`);
+    const r = await fetch(`/api/trend/replay?period=${myPeriod}&code=${myCode}&back=${sel.value}&horizon=${H}`);
     const j = await r.json();
+    if (!box.isConnected) return;                  // 报告已被重绘，别往游离节点里写
     if (j.error) { box.innerHTML = `<div class="idle">回放不可用：${j.error}</div>`; return; }
     drawReplay(box, j);
   } catch (e) {
-    box.innerHTML = `<div class="idle">回放失败：${e.message}</div>`;
+    if (box.isConnected) box.innerHTML = `<div class="idle">回放失败：${e.message}</div>`;
   }
 }
 
@@ -793,8 +866,13 @@ async function loadReplay() {
 async function loadTrack() {
   const box = document.getElementById('trackstat');
   if (!box) return;
+  const myPeriod = PERIOD;
+  // 带上正在看的档位：不同 horizon 的难度差极大，混在一起算命中率没有意义
+  const myH = (REND && REND.horizon) ? REND.horizon : '';
   try {
-    const j = await (await fetch(`/api/trend/track?period=${PERIOD}`)).json();
+    const j = await (await fetch(`/api/trend/track?period=${myPeriod}` +
+                                 (myH ? `&horizon=${myH}` : ''))).json();
+    if (!box.isConnected) return;
     if (j.error || !j.n) {
       box.innerHTML = `<span class="chip">${j.error || j.note || '还没有记录'}</span>`;
       return;
@@ -803,8 +881,8 @@ async function loadTrack() {
     const chips = [
       `<span class="chip">已结算 <b>${j.matured}</b> / 记录 ${j.n} 条</span>`,
       a.dir_hit != null ? `<span class="chip ${a.dir_hit >= 55 ? 'good' : (a.dir_hit <= 45 ? 'bad' : '')}">方向命中 ${a.dir_hit}%（抛硬币 50%）</span>` : '',
-      a.mae_med != null ? `<span class="chip">路径误差中位 ${a.mae_med}pt</span>` : '',
-      (j.roll && j.roll.all && j.roll.all.mae_new != null)
+      a.mae_med != null ? `<span class="chip">路径误差中位 ${a.mae_med}%（占区间末价）</span>` : '',
+      (j.roll && j.roll.all && j.roll.all.mae_new != null && j.roll.all.mae_final != null)
         ? `<span class="chip ${(1 - j.roll.all.mae_final / j.roll.all.mae_new) > 0 ? 'good' : 'bad'}">继承（仅评估）${(1 - j.roll.all.mae_final / j.roll.all.mae_new) > 0 ? '更好' : '更差'} ${Math.abs((1 - j.roll.all.mae_final / j.roll.all.mae_new) * 100).toFixed(1)}%</span>`
         : '',
       ...[...(j.health || []), ...((j.roll && j.roll.health) || [])]
@@ -813,7 +891,7 @@ async function loadTrack() {
     ].filter(Boolean);
     box.innerHTML = chips.join('');
   } catch (e) {
-    box.innerHTML = `<span class="chip">统计失败：${e.message}</span>`;
+    if (box.isConnected) box.innerHTML = `<span class="chip">统计失败：${e.message}</span>`;
   }
 }
 
@@ -825,21 +903,27 @@ let LASTV2 = null;
 async function loadV2() {
   const side = $('#v2side'), cs = $('#v2cases'), dt = $('#v2detail');
   if (!side || !OV || !CUR) return;
+  const myCode = CUR.code, myPeriod = PERIOD;
   const W = $('#v2w') ? $('#v2w').value : '';
   side.innerHTML = '<div class="idle">正在算风险估计…</div>';
-  cs.innerHTML = ''; dt.innerHTML = '<div class="idle">加载中…</div>';
+  if (cs) cs.innerHTML = ''; if (dt) dt.innerHTML = '<div class="idle">加载中…</div>';
   try {
     const i0 = OV.offset + SEL.i0, i1 = OV.offset + SEL.i1;
-    const r = await fetch(`/api/v2/report?period=${PERIOD}&code=${CUR.code}&W=${W}&i0=${i0}&i1=${i1}`);
+    const r = await fetch(`/api/v2/report?period=${myPeriod}&code=${myCode}&W=${W}&i0=${i0}&i1=${i1}`);
     const j = await r.json();
     if (j.error) throw new Error(j.error);
+    if (!CUR || myCode !== CUR.code || myPeriod !== PERIOD) return;   // 已切走
     LASTV2 = j;
     side.innerHTML = v2side(j);
     side.querySelectorAll('.kpi .v').forEach(countUp);
     cs.innerHTML = v2cases(j);
     dt.innerHTML = v2detail(j);
   } catch (e) {
+    LASTV2 = null;                     // 失败时清掉，别让 loadTrendPath 把上一只股票的明细填进来
+    if (!CUR || myCode !== CUR.code || myPeriod !== PERIOD) return;
     side.innerHTML = `<div class="err">风险估计失败：${e.message}</div>`;
+    if (dt) dt.innerHTML = `<div class="err">风险估计失败：${e.message}</div>`;
+    if (cs) cs.innerHTML = '';
   }
 }
 function v2spark(path, split) {
@@ -864,10 +948,17 @@ function v2side(d) {
     : (x > 0 ? '+' : '') + Number(x).toFixed(n) + '%';
   const rg = (a, b) => (a == null || b == null || isNaN(a) || isNaN(b)) ? '样本不足'
     : `${v2f(a)}% ~ ${v2f(b)}%`;
+  // 拖到历史区间时，"今天"其实是选区末根——文案跟着改，否则用户会以为这是当下的数字
+  const kLast = !OV || !SEL || SEL.i1 >= (OV.T - 1);
   return `
-    ${kpi('近期波动', pc(B.vol, 1).replace('+', ''), '越大＝晃得越厉害；它平时约 ' + pc(B.vol_p50) + '')}
+    ${kpi('近期波动', pc(B.vol, 1).replace('+', ''), '越大＝晃得越厉害；它平时约 ' + pc(B.vol_p50).replace('+', '') + '')}
     ${kpi('最坏能跌多深', pc(B.mdd2_p50), '从阶段高点到低点，多半在 ' + rg(B.mdd2_p10, B.mdd2_p90), 'neg')}
-    ${kpi('从今天算起的回撤', pc(B.mdd1_p50), '现在买入，之后最可能先跌这么多', 'neg')}`;
+    ${kpi(kLast ? '从今天算起的回撤' : '从区间末算起的回撤', pc(B.mdd1_p50),
+          (kLast ? '现在买入' : '在那天买入') + '，之后最可能先跌这么多', 'neg')}
+    ${(B.enough === false)
+      ? `<p class="v2note" style="margin:2px 0 0">这只股票的历史只有 ${B.n_windows || 0} 段可用窗口
+         （要求 ≥${B.min_windows || 5}），所以上面几个分位数**算不出来**，标「—」。
+         不是"没有风险"，是"样本不够，不给数字"。</p>` : ''}`;
 }
 function v2cases(d) {
   const sd = x => x > 0 ? 'pos' : (x < 0 ? 'neg' : '');
@@ -908,7 +999,9 @@ function v2detail(d) {
       + `<br><b>涨还是跌：</b>准度和抛硬币差不多`
       + `<span class="v2note">（${V.n_folds} 次独立检验的综合得分 ${(V.cls?.macro_f1||[]).map(x=>x.toFixed(2)).join(' / ') || '—'}；`
       + `“永远猜横盘”约 0.21，只比它好一点点）</span>`
-      + `<br><b>价格高度：</b>不准<span class="v2note">（平均误差和“假设不涨不跌”差不多，${V.skill_min}% ~ +${V.skill_max}%）</span>`
+      + `<br><b>价格高度：</b>不准<span class="v2note">（平均误差和“假设不涨不跌”差不多，`
+      + `${V.skill_min != null ? (V.skill_min > 0 ? '+' : '') + V.skill_min : '—'}% ~ `
+      + `${V.skill_max != null ? (V.skill_max > 0 ? '+' : '') + V.skill_max : '—'}%）</span>`
       + `<br><span class="v2note">模型训练于 ${tp.trained_at}</span>`
     : (tp ? `已经算出来了，<span class="v2note">但这一档还没做过检验</span>` : '未加载');
   return `
@@ -920,7 +1013,9 @@ function v2detail(d) {
         ${row('找到几段真正不同的历史', `${T.effN ?? d.raw.effN} 段（一开始匹配到 ${d.raw.n} 段，去掉时间重叠的）`)}
         ${row('这些片段后来差多少', T.disp_iqr != null ? `中间一半的差距 ${v2f(T.disp_iqr)} 个百分点（从 ${v2f(T.disp_min)}% 到 ${v2f(T.disp_max)}%）` : '—')}
         ${row('现在算波动大还是小', (T.vol_z != null ? `${v2f(T.vol_z,2)}（0＝和平时差不多，越大＝越剧烈）` : '—')
-            + (T.mae_same_vol != null ? `　同样波动时的历史误差 ${v2f(T.mae_same_vol)} 个百分点（${T.n_same_vol} 条）` : ''))}
+            + (T.mae_same_vol != null
+               ? `　<span class="v2note">同波动状态下的历史「收益点预测」误差 ${v2f(T.mae_same_vol)} 个百分点（${T.n_same_vol} 条）——注意这是**涨跌幅预测**的误差，不是上面「波动/回撤」那三个数字的误差</span>`
+               : ''))}
         ${row('这只股票自己的历史', `用了 ${B.n_windows||0} 段（${span}）；平时波动 ${v2p(B.vol_p50)}%，现在 ${v2p(B.vol)}%`)}
         ${row('未来走势模型（紫线）', tpRow)}
         ${row('大盘整体会涨会跌？', MKT)}
@@ -992,7 +1087,10 @@ function drawMain(el, d) {
     (SIM.scenarios || []).forEach(sc => sc.forEach(q => ys.push(q.price)));
   }
   (d.target.real || []).forEach(b => { if (b) ys.push(b[1], b[2]); });
-  ys = ys.filter(v => isFinite(v));
+  // 注意用 Number.isFinite：后端把 NaN/Inf 统一换成 null（app.py 的 _json_safe），
+  // 而 JS 里 isFinite(null) === true、Number(null) === 0，会把纵轴下限拉到 0，
+  // 整张 K 线被压成顶部一条线。
+  ys = ys.filter(v => Number.isFinite(v));
   if (!ys.length) { el.innerHTML = '<div class="idle">无数据</div>'; return; }
   const y0 = Math.min(...ys), y1 = Math.max(...ys), pd = (y1-y0)*.08 || 1;
   const ylo = Math.max(0, y0 - pd), yhi = y1 + pd;
@@ -1086,7 +1184,10 @@ function drawMain(el, d) {
       text-anchor="middle" font-variant-numeric="tabular-nums">最高 ${hiNode.price.toFixed(2)}</text>`;
     nodes.forEach((q, i) => {
       const cx = X(q.step), cy = Y(q.price);
-      const tip = `${q.date || ''}  第 ${q.step} ${d.unit}  价 ${q.price}  ${q.ret > 0 ? '+' : ''}${q.ret}%`;
+      // 注意：节点的 ret 是**相对全市场的超额**（模型学的是截面超额，水平按随机游走=不涨不跌），
+      // 不是"这只票会涨 x%"。tooltip 必须写清楚，否则会被当成目标价。
+      const tip = `${q.date || ''}  第 ${q.step} ${d.unit}  价 ${q.price}`
+        + `  相对大盘 ${q.ret > 0 ? '+' : ''}${q.ret}%（大盘按不涨不跌假设）`;
       const isEnd = i === nodes.length - 1;
       s += `<circle cx="${cx}" cy="${cy}" r="${isEnd ? 3.4 : 2.6}" fill="#6b3fa0"${isEnd ? ' class="pulseNode"' : ''}>`
          + `<title>${tip}</title></circle>`;
@@ -1124,7 +1225,9 @@ function drawMain(el, d) {
         opacity="${op}" style="cursor:pointer"/>`;
     };
     paths.forEach((p, i) => { if (i !== sel) s += line(p.arr, '#cbbfe0', 1, .26, i); });
-    const cur = paths[sel].arr;
+    const cur = (paths[sel] || {}).arr || [];
+    // sim.medoid 缺失/降级时不要把整张图带崩（下面有一段用 cur[0].price 的绘制）
+    if (cur.length > 1) {
     // 主路径先垫一层极淡的粗线，让它从网格里浮起来
     if (cur && cur.length > 1) {
       let dg = `M ${X(cur[0].step)} ${Y(cur[0].price)}`;
@@ -1165,12 +1268,15 @@ function drawMain(el, d) {
       text-anchor="middle" font-variant-numeric="tabular-nums">最高 ${hi.price.toFixed(2)}</text>`;
     s += `<circle cx="${X(last.step)}" cy="${Y(last.price)}" r="3.2" fill="#6b3fa0" class="pulseNode">
       <title>${paths[sel].name} 终点 ${last.price}（${((last.price / first.price - 1) * 100).toFixed(1)}%）${why ? '\n' + why : ''}</title></circle>`;
+    }
   }
   // 真实后续
   const realBars = (d.target.real || []);
-  const realOk = d.target.later && realBars.some(b => b);
+  const lastBar = bars.length ? bars[bars.length - 1] : null;
+  // 末根 K 线可能是 null（停牌/退市整理，engine.bars() 会置空），直接取 [3] 会抛 TypeError
+  const realOk = d.target.later && lastBar && lastBar[3] != null && realBars.some(b => b);
   if (realOk) {
-    let dd = `M ${X(-0.5)} ${Y(bars[bars.length-1][3])}`;
+    let dd = `M ${X(-0.5)} ${Y(lastBar[3])}`;
     let started = false;
     realBars.forEach((b,i) => { if (b) { dd += ` L ${X(i+1)} ${Y(b[3])}`; started = true; } });
     if (started) s += `<path d="${dd}" fill="none" stroke="#555" stroke-width="1.8" stroke-dasharray="4 3"/>`;

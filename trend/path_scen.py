@@ -1,5 +1,11 @@
 # -*- coding: utf-8 -*-
-"""V2.7 P4：情景路径（残差的连续时间块重抽样）。
+"""V2.7 P4：情景路径（残差的连续时间块重抽样）——**已废弃，2026-12**。
+
+没有任何生产代码消费 `path_scen_*.json`：`path_predict.scenarios()` 已改成永远返回
+`(None, None)`，情景线统一由 `trend/path_sim.py` 产出（那套按 as_of 隔离残差）。
+留在这里只因 docs/experiments.md 引用过它的产物；要复活请留意 V3.6 修掉的两处：
+  · `dense_nodes(H)` 从节点 2 开始，原来无条件 `row[0] = 0.0` 清掉的是**节点 2** 的残差；
+  · `deviations` 原来写 `out[:, 1:]`，与 `nodes`/`quantiles` 差一格。
 
 注意定位：**这是条件情景，不是概率区间**。做法是拿样本外残差（实际 − 预测），
 按连续时点块重抽样，把残差叠到中位路径上，得到"如果这次偏差像历史上某一段"的样子。
@@ -8,7 +14,7 @@
   块长 L=2 个相邻时点，抽样分块保留波动聚集
 
 输出 data/trend/path_scen_{period}_H{H}.json：
-  deviations: M 条残差路径（单位 log，长度 = 节点数-1，节点 0 恒为 0）
+  deviations: M 条残差路径（单位 log，长度 = len(nodes)，与 quantiles 一一对应）
   meta: 用的哪一折、样本量、块长
 """
 import os
@@ -72,7 +78,10 @@ def run(period="w", H=26, stride=3, n_scen=300, block=2, seed=0, n_jobs=6, save=
             if idxs.size:
                 j = int(rng.integers(0, idxs.size))
                 row = devs[idxs[j]].copy()
-                row[0] = 0.0
+                if nodes and int(nodes[0]) == 0:
+                    row[0] = 0.0        # 只有真的存在"节点 0（价格锚点）"时才清零；
+                                        # dense_nodes(26) 给的是 [2,4,…,26]，原来无条件清 row[0]
+                                        # 等于把**节点 2** 的残差清掉，还把可用的 2 期信息丢了
                 out.append(row.tolist())
             if len(out) >= n_scen:
                 break
@@ -80,7 +89,10 @@ def run(period="w", H=26, stride=3, n_scen=300, block=2, seed=0, n_jobs=6, save=
     # 记录分位，供页面画"情景带"（不是概率区间）
     q = {p: np.percentile(out, p, axis=0).tolist() for p in (10, 50, 90)}
     res = dict(period=period, H=H, nodes=nodes, n_scen=len(out), block=block,
-               span=[te_dates[0], te_dates[-1]], quantiles=q, deviations=out[:, 1:].tolist())
+               span=[te_dates[0], te_dates[-1]], quantiles=q,
+               # 列必须与 `nodes`/`quantiles` 一一对应：原来写 `out[:, 1:]`，
+               # 13 个节点只给 12 列，按同一索引还原"中位路径+残差"时整体错位两期。
+               deviations=out.tolist())
     print(f"  生成 {len(out)} 条情景路径；残差 10/50/90 分位（末节点）"
           f" {q[10][-1]*100:+.1f}% / {q[50][-1]*100:+.1f}% / {q[90][-1]*100:+.1f}%")
     if save:

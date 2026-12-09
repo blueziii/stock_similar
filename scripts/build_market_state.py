@@ -67,7 +67,10 @@ def build(period):
 
     # 4 均线上方占比
     above = np.full(T, np.nan)
-    win = 60
+    # 均线窗口**按周期换算**：日线 60 天 ≈ 3 个月、周线 26 周 ≈ 半年、月线 12 个月 ≈ 1 年。
+    # 原来写死 60：月线就是 60 个月（5 年），T=96 时前 60 个月全是 NaN，
+    # 而 engine 的 mkt_dist 只要有一维 NaN 就把整条 mkt 通道（heavy 里权重 0.30）置 NaN。
+    win = {"d": 60, "w": 26, "m": 12}.get(period, 60)
     for t in range(win, T):
         seg = Lg[t - win:t + 1]
         ma = np.nanmean(seg, axis=0)

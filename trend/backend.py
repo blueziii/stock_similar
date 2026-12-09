@@ -81,25 +81,67 @@ def regressor(quantile=True, alpha=0.5, n_estimators=140, learning_rate=0.11,
     return lgb.LGBMRegressor(**params)
 
 
+class BalancedClassifier:
+    """在 `fit` 里按类别频率补 `sample_weight`，让"平衡"这件事对两个后端都成立。
+
+    背景：`model.py` 的文档承诺"三类标签天然不平衡，统一用 balanced 权重"，
+    但 XGBoost 的 sklearn 封装**没有** `class_weight`，原先只有 LightGBM 分支有；
+    本机 `gpu_available()` 为 True，于是线上跑的一直是不平衡版本，
+    `state_proba` 天然偏「震荡」，而页面把它当"模型倾向"的百分比展示。
+    权重公式与 LightGBM 的 `class_weight="balanced"` 一致：n / (k · n_c)。
+    """
+
+    def __init__(self, model, balanced=True):
+        self.model = model
+        self.balanced = bool(balanced)
+
+    def fit(self, X, y, sample_weight=None, **kw):
+        if self.balanced and sample_weight is None:
+            yy = np.asarray(y).astype(int)
+            k = int(yy.max()) + 1 if yy.size else 1
+            cnt = np.bincount(yy, minlength=k).astype(float)
+            w = cnt.sum() / (k * np.maximum(cnt, 1.0))
+            sample_weight = w[yy]
+        self.model.fit(X, y, sample_weight=sample_weight, **kw)
+        return self
+
+    def predict_proba(self, X):
+        return self.model.predict_proba(X)
+
+    def predict(self, X):
+        return self.model.predict(X)
+
+    @property
+    def classes_(self):
+        return getattr(self.model, "classes_", None)
+
+    @property
+    def n_features_in_(self):
+        return getattr(self.model, "n_features_in_", None)
+
+
 def classifier(n_estimators=250, learning_rate=0.08, n_jobs=4, seed=0,
                balanced=True, max_bin=128, **kw):
-    """三分类器：优先 GPU（XGBoost softprob），失败回退 LightGBM。"""
+    """三分类器：优先 GPU（XGBoost softprob），失败回退 LightGBM。
+
+    两者都被 `BalancedClassifier` 包一层，保证"平衡"这件事不会因为换了后端而悄悄失效。
+    """
     if gpu_available():
         import xgboost as xgb
-        return xgb.XGBClassifier(
+        return BalancedClassifier(xgb.XGBClassifier(
             objective="multi:softprob", num_class=3, tree_method="hist", device="cuda",
             n_estimators=n_estimators, learning_rate=learning_rate, max_depth=7,
             min_child_weight=40, subsample=0.8, colsample_bytree=0.8, reg_lambda=1.0,
             max_bin=int(max_bin), random_state=seed, verbosity=0, n_jobs=n_jobs,
-        )
+        ), balanced=balanced)
     import lightgbm as lgb
-    return lgb.LGBMClassifier(
+    return BalancedClassifier(lgb.LGBMClassifier(
         objective="multiclass", num_class=3, n_estimators=n_estimators,
         learning_rate=learning_rate, num_leaves=31, min_child_samples=300,
         subsample=0.8, subsample_freq=1, colsample_bytree=0.8, reg_lambda=1.0,
-        max_bin=int(max_bin), class_weight="balanced" if balanced else None,
+        max_bin=int(max_bin),
         n_jobs=n_jobs, random_state=seed, verbose=-1,
-    )
+    ), balanced=balanced)
 
 
 def predict_proba(model, X):

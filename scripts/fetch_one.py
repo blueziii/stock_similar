@@ -108,14 +108,16 @@ def main(code, check=False):
             return 0
         print(f"  有新数据（缓存 {have} / 远端 {remote}）", flush=True)
     print("读取 sina_all.pkl …", flush=True)
-    with open(path, "rb") as fh:
-        raw = pickle.load(fh)
-    raw[sym] = rec
-    print(f"写回 sina_all.pkl （约 1.2GB，要几十秒）…", flush=True)
-    tmp = path + ".tmp"
-    with open(tmp, "wb") as fh:
-        pickle.dump(raw, fh)
-    os.replace(tmp, path)
+    from fetch_sina_all import pkl_lock
+    with pkl_lock():                       # 跨进程互斥：并发 fetch_one / fetch_sina_all 会丢更新
+        with open(path, "rb") as fh:
+            raw = pickle.load(fh)
+        raw[sym] = rec
+        print(f"写回 sina_all.pkl （约 1.2GB，要几十秒）…", flush=True)
+        tmp = path + ".tmp"
+        with open(tmp, "wb") as fh:
+            pickle.dump(raw, fh)
+        os.replace(tmp, path)
     print("__new__=1", flush=True)
     print(f"完成，用时 {time.time()-t0:.1f}s", flush=True)
     return 0

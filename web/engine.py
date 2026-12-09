@@ -41,13 +41,15 @@ MAIN_H = {"d": 60, "w": 26, "m": 3}
 #   日线 120 天 0.600 / 周线 52 周 0.582 / 月线 24 月 0.567
 # 页面上默认就自动取最近这么长一段做比对，不用手动拖
 TMPL_LEN = {"d": 120, "w": 52, "m": 24}
-# 各档位实测平均绝对误差（scripts/validate_oos.py，**严格口径** as_of=i1，
-# 2026-12-07 重测：周线 300 / 日线 200 / 月线 150 个模板）。
+# 各档位实测平均绝对误差（scripts/validate_oos.py，**严格口径** as_of=i1）。
+# 2026-12-09 重测（V3.7：修完前复权因子 + ffill/<1元/月线聚合/mkt 量纲/事件去重之后再跑一遍，
+# 周线 150 / 日线 100 / 月线 100 个模板）。
 # 用来判断「预测幅度有没有超过噪音水平」。注意严格口径下这些 MAE 已经接近甚至超过
-# 「永远猜 0」的基线（周线 26 周 24.7 vs 23.1），所以幅度大小本身不代表方向可信。
-MAE_REF = {"d": {5: 5.6, 20: 9.5, 60: 16.6, 120: 26.7},
-           "w": {4: 10.4, 13: 17.9, 26: 24.7, 52: 32.9},
-           "m": {1: 8.6, 3: 19.1, 6: 28.6, 12: 52.0}}   # m12 样本不足，按 m6 比例外推
+# 「永远猜 0」的基线（周线 26 周 26.8 vs 24.8），所以幅度大小本身不代表方向可信。
+MAE_REF = {"d": {5: 5.6, 20: 11.1, 60: 17.2, 120: 27.8},
+           "w": {4: 10.4, 13: 17.4, 26: 26.8, 52: 34.3},
+           # 月线只有 1 期这一档测得出稳定样本；3/6/12 沿用旧值，仅作噪音参照
+           "m": {1: 9.9, 3: 19.1, 6: 28.6, 12: 52.0}}
 
 
 def price_gate(thr):
@@ -100,9 +102,14 @@ class DataSet:
         self.period = period
         self.Lg = z["Lg"]
         self.dates = [str(x) for x in z["dates"]]
-        if period == "w":
-            # 页面上一律显示普通日期（2026-12-04），不用 2026W49 这种周标签
-            self.dates = [iso_from_week(x) for x in self.dates]
+        if period in ("w", "m"):
+            # 页面上一律显示普通日期，不用 2026W49 这种周标签。
+            # 优先用"该周期最后一个真实交易日"（新缓存里的 date_last）：固定取 ISO 周五的话，
+            # 当周还没走完时页面会显示一个**未来日期**；月线用月初的话，当月公告会整个漏掉。
+            if "date_last" in getattr(z, "files", []):
+                self.dates = [str(x) for x in z["date_last"]]
+            elif period == "w":
+                self.dates = [iso_from_week(x) for x in self.dates]
         self.codes = [str(x) for x in z["codes"]]
         self.names = [str(x) for x in z["names"]]
         self.T, self.N = self.Lg.shape
@@ -342,9 +349,14 @@ class Engine:
         maxw = int(max(ws))
         # 候选窗口的结束点 si = b + L - 1，要求 si + maxw <= t_cut（后续收益完整落在 as_of 之前）；
         # b 从 0 开始，所以可用窗口数 = t_cut - maxw - L + 2。
-        keep = min(t_cut - maxw - L + 2, KEEP_MAX.get(period, n_all))
+        n_avail_win = t_cut - maxw - L + 2
+        keep = min(n_avail_win, KEEP_MAX.get(period, n_all))
         if keep <= 5:
             raise ValueError("历史数据不足以观察后续走势")
+        # KEEP_MAX 是"最多回溯多少期历史"，所以截断必须从**最近**往回切。
+        # 旧实现用 Win[:keep]（从最早开始取），日线 1500 期一截，
+        # 2025-09 之后的行情就再也进不了候选池——候选池永远缺最近一年。
+        s0 = max(0, n_avail_win - keep)
         Win = sliding_window_view(d.x, L, axis=0)
 
         # ---------- 第一阶段：价格形态相关 ----------
@@ -355,15 +367,15 @@ class Engine:
             b1 = min(b0 + B, d.N)
             # einsum 直接在 stride 视图上求和，省掉 transpose+contiguous 的大块拷贝
             # （实测这一段原来占总耗时的 50%，换成 einsum 后快 9 倍）
-            Wb = Win[:keep, b0:b1, :]
+            Wb = Win[s0:s0 + keep, b0:b1, :]
             dots = np.einsum("kbl,l->bk", Wb, z)
             with np.errstate(invalid="ignore", divide="ignore"):
-                c = dots / (L * sd[:keep, b0:b1].T)
-            c[~valid[:keep, b0:b1].T] = -2.0
+                c = dots / (L * sd[s0:s0 + keep, b0:b1].T)
+            c[~valid[s0:s0 + keep, b0:b1].T] = -2.0
             a, b = np.where(c >= LOW)
             if len(a):
                 ci.append(a + b0)
-                si.append(b + L - 1)
+                si.append(s0 + b + L - 1)
                 cp.append(c[a, b])
         if not ci:
             return self._empty(d, code, j0, i0, i1, thr, dz, L, ws, main_w)
@@ -737,9 +749,11 @@ class Engine:
             return None
         z = ((t - t.mean()) / sdv).astype(np.float32)
         sd, valid = d.sd(L)
-        keep = min(t_cut - hz - L + 2, KEEP_MAX.get(period, sd.shape[0]))
+        n_win = t_cut - hz - L + 2
+        keep = min(n_win, KEEP_MAX.get(period, sd.shape[0]))
         if keep <= 10:
             return None
+        s0 = max(0, n_win - keep)          # 与 analog 一致：截断从最近往回切
         Win = sliding_window_view(d.x, L, axis=0)
         LOW = price_gate(thr)
         ci, si, cp = [], [], []
@@ -748,14 +762,14 @@ class Engine:
             b1 = min(b0 + B, d.N)
             # einsum 直接在 stride 视图上求和，省掉 transpose+contiguous 的大块拷贝
             # （实测这一段原来占总耗时的 50%，换成 einsum 后快 9 倍）
-            Wb = Win[:keep, b0:b1, :]
+            Wb = Win[s0:s0 + keep, b0:b1, :]
             dots = np.einsum("kbl,l->bk", Wb, z)
             with np.errstate(invalid="ignore", divide="ignore"):
-                c = dots / (L * sd[:keep, b0:b1].T)
-            c[~valid[:keep, b0:b1].T] = -2.0
+                c = dots / (L * sd[s0:s0 + keep, b0:b1].T)
+            c[~valid[s0:s0 + keep, b0:b1].T] = -2.0
             a, b = np.where(c >= LOW)
             if len(a):
-                ci.append(a + b0); si.append(b + L - 1); cp.append(c[a, b])
+                ci.append(a + b0); si.append(s0 + b + L - 1); cp.append(c[a, b])
         if not ci:
             return None
         ci = np.concatenate(ci); si = np.concatenate(si); cp = np.concatenate(cp)

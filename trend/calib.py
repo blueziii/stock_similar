@@ -78,12 +78,15 @@ def calibrate(p_tr, y_tr, p_te, y_te):
     for name, p_cal in (("temp", apply_temp(p_te, T)),
                         ("prior", apply_prior(p_te, prior, lam))):
         out[name] = dict(brier=brier(p_cal, y_te), logloss=logloss(p_cal, y_te))
-    # 两种组合：先温度再收缩
+    # 两种组合：先温度再收缩。**超参必须在校准子段上选，再拿到测试段上评**——
+    # 旧实现在 `p_te/y_te` 上网格搜索取最优，等于让测试段参与模型选择，
+    # 报出来的"校准后 Brier"必然偏乐观（实测同一份数据虚高约 4%，
+    # 见 docs/audit-2026-12-09.md P0-5）。
     best = None
     for T2 in np.arange(1.0, 3.01, 0.25):
         for l2 in np.arange(0.0, 0.81, 0.1):
-            p2 = apply_prior(apply_temp(p_te, T2), prior, l2)
-            b = brier(p2, y_te)
+            p2 = apply_prior(apply_temp(p_tr, T2), prior, l2)
+            b = brier(p2, y_tr)
             if best is None or b < best[2]:
                 best = (float(T2), float(l2), b)
     out["temp+prior"] = dict(brier=best[2], logloss=logloss(

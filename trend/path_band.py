@@ -33,7 +33,9 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
 OUT = os.path.join(ROOT, "data", "trend")
-LAM = 0.94                  # EWMA 衰减（与 prediction_v2/baseline.py 一致）
+# EWMA 衰减**按周期**（0.94 是日频口径；周线实测 0.988 最准，见 prediction_v2/baseline.py 注释）
+LAM = 0.94                  # 兼容旧调用；实际取值走 LAM_BY_PERIOD
+LAM_BY_PERIOD = {"d": 0.94, "w": 0.988, "m": 0.99}
 ALPHA = 0.2                 # 名义覆盖率 80%
 Z_SMOOTH = 5                # z 序列滑动平均窗口（只平滑参数，不动数据）
 # 按时间分版本标定（因果）：每版只用 as_of 当时已成熟的样本
@@ -50,8 +52,11 @@ def band_payload(td, H, stride=None):
     from trend.path_predict import data_sig
     from trend.data import FEATURE_ORDER
     stride = stride or {"d": 10, "w": 3, "m": 1}.get(td.period, 3)
+    # λ 必须记**实际用的那个**（按周期取值）：签名里仍写常量 LAM 的话，
+    # 把 λ 从 0.94 改成本周期的值之后旧标定会被判"还有效"，标签页继续用旧 σ（这正是"签名漏项"）
+    lam = float(LAM_BY_PERIOD.get(td.period, LAM))
     return "|".join([BAND_VERSION, ENGINE_VERSION, td.period, str(int(H)),
-                     "stride=%d" % int(stride), "alpha=%s" % ALPHA, "lam=%s" % LAM,
+                     "stride=%d" % int(stride), "alpha=%s" % ALPHA, "lam=%s" % lam,
                      "smooth=%d" % Z_SMOOTH, ",".join(FEATURE_ORDER), data_sig(td)])
 
 
@@ -66,8 +71,13 @@ def winkler(y, lo, hi, alpha=ALPHA):
     return float(np.mean(w + (2.0 / alpha) * pen))
 
 
-def ewma_vol(d, lam=LAM):
-    """个股自身 EWMA 波动（只用 t 及之前的收益）：返回 (T, N)，与 d.Lg 对齐。"""
+def ewma_vol(d, lam=None):
+    """个股自身 EWMA 波动（只用 t 及之前的收益）：返回 (T, N)，与 d.Lg 对齐。
+
+    `lam=None` → 按周期取 `LAM_BY_PERIOD`（周线 0.988 / 月线 0.99 / 日线 0.94）。
+    """
+    if lam is None:
+        lam = float(LAM_BY_PERIOD.get(d.period, LAM))
     r = np.diff(d.Lg, axis=0)                       # (T-1, N)，Lg 是 ln 价
     T, N = d.Lg.shape
     var = np.full(N, np.nan)
@@ -121,9 +131,13 @@ def run(period="d", H=60, stride=10, ks=None, folds=3, seed=0, save=True):
     res = {"period": period, "H": H, "stride": stride, "ks": [int(k) for k in ks],
            "folds": [], "alpha": ALPHA, "lam": LAM}
     for f in range(folds):
-        # 扩展窗口：训练段 = 前 (folds-f) 段之前，测试段 = 紧随其后的一段
-        te_lo = int(round(n * (0.4 + 0.2 * f)))
-        te_hi = int(round(n * (0.4 + 0.2 * (f + 1))))
+        # 扩展窗口：前 40% 时点留给初始训练，剩下的均分成 `folds` 段做滚动测试。
+        # 原来写死 `0.4 + 0.2*f`（只对 folds=3 成立）：folds=4 时 te_lo 会算到 n → IndexError，
+        # folds=2 时最近的那 20% 永远进不了测试段，verdict 却照报 status="ok"。
+        nf = max(2, int(folds))
+        step = (1.0 - 0.4) / nf
+        te_lo = int(round(n * (0.4 + step * f)))
+        te_hi = min(int(round(n * (0.4 + step * (f + 1)))), n - 1)
         if te_hi <= te_lo:
             continue
         test_start = uniq[te_lo]
@@ -153,10 +167,14 @@ def run(period="d", H=60, stride=10, ks=None, folds=3, seed=0, save=True):
             a_lo, a_hi = np.percentile(ytr, [10, 90])
             A = (np.full(okte.sum(), a_lo), np.full(okte.sum(), a_hi))
             # B EWMA ±z·σ·√k（z 用训练集标准化残差分位定，保证口径一致）
-            vb = np.sqrt(np.maximum(vtr[oktr], 1e-12)) * np.sqrt(k)
+            # 注意：ewma_vol() 返回的已经是**每期 σ**（它内部做了 sqrt(var)），
+            # 这里不能再开一次根号——原写成 np.sqrt(vtr) 得到的是 σ^0.5，
+            # 与 calibrate_z 的 `u = r/(sig*√k)` 不是一个口径，且 √σ 会压缩截面波动差异
+            # （高波动股带偏窄、低波动股偏宽），而聚合覆盖率看起来仍在 80% 附近，不会暴露。
+            vb = np.maximum(vtr[oktr], 1e-12) * np.sqrt(k)
             ub = ytr / vb
             zb_lo, zb_hi = np.percentile(ub, [10, 90])
-            vbe = np.sqrt(np.maximum(vte[okte], 1e-12)) * np.sqrt(k)
+            vbe = np.maximum(vte[okte], 1e-12) * np.sqrt(k)
             B = (zb_lo * vbe, zb_hi * vbe)
             # C 尺度模型
             C_lo, C_hi, extra = _fit_band_model(Xtr[oktr], ytr, Xte[okte], seed=seed)
@@ -202,15 +220,23 @@ def run(period="d", H=60, stride=10, ks=None, folds=3, seed=0, save=True):
         c_beats_a = all(fd["mean_wink"]["C"] < fd["mean_wink"]["A"] for fd in good)
         c_beats_b = all(fd["mean_wink"]["C"] < fd["mean_wink"]["B"] for fd in good)
         cov = float(np.mean([fd["mean_cov"]["C"] for fd in good]))
+        # 覆盖率必须**单独**设闸门：Winkler 天然奖励更窄的区间，
+        # 只看"每折 Winkler 更小"会让一条覆盖 71% 的"80% 带"通过验收
+        # （存档里 d/H60 就是 status="ok" 而实测覆盖 76.97%）。
+        cov_ok = bool(0.68 * 100 <= cov <= 0.92 * 100)
         res["verdict"] = dict(
             status="ok",
             c_beats_const_all_folds=bool(c_beats_a),
             c_beats_ewma_all_folds=bool(c_beats_b),
             mean_cov_C=round(cov, 2),
-            enabled=bool(c_beats_a and c_beats_b),
-            note=("尺度模型在每一折都优于常数区间与 EWMA → 不确定性范围可以做成条件区间"
-                  if (c_beats_a and c_beats_b) else
-                  "尺度模型没有在每一折都优于基线 → 分位带不应上线（画出来会误导）"))
+            coverage_ok=cov_ok,
+            enabled=bool(c_beats_a and c_beats_b and cov_ok),
+            note=("尺度模型在每一折都优于常数区间与 EWMA，且实测覆盖落在 68%~92% → "
+                  "不确定性范围可以做成条件区间"
+                  if (c_beats_a and c_beats_b and cov_ok) else
+                  ("覆盖 %.1f%% 偏离名义 80%% 太多（或某折不胜基线）→ 分位带不应上线" % cov
+                   if (c_beats_a and c_beats_b) else
+                   "尺度模型没有在每一折都优于基线 → 分位带不应上线（画出来会误导）")))
         print("\n=== 判定 ===")
         print(f"  {res['verdict']['note']}")
         print(f"  C 平均覆盖 {cov:.1f}%（名义 80%）；每折都胜常数区间 = {c_beats_a}；"
@@ -429,16 +455,20 @@ def ewma_band(td, code, H=60, as_of_index=None):
     """
     d = td.d
     j = int(d.idx[code])
-    ok = np.where(np.isfinite(d.Lg[:, j]))[0]
-    i = int(ok[-1] if as_of_index is None else min(int(as_of_index), ok[-1]))
+    from trend.path_predict import snap_index
+    i = snap_index(d, j, as_of_index)      # 吸附到 ≤ as_of 的最后一根有效 K 线（停牌/次新股）
+    if i is None:
+        return None
     p0 = float(np.exp(d.Lg[i, j]))
-    # 该股自己的 EWMA 波动（截到 i）
+    # 该股自己的 EWMA 波动（截到 i），λ 按周期取（与 calibrate_z 里的 ewma_vol 必须一致，
+    # 否则标定与出带用的是两个不同的 σ）
+    lam = float(LAM_BY_PERIOD.get(td.period, LAM))
     r = np.diff(d.Lg[:i + 1, j]).astype(np.float64)
     var = np.nan
     for v in r:
         if not np.isfinite(v):
             continue
-        var = v ** 2 if not np.isfinite(var) else LAM * var + (1 - LAM) * v ** 2
+        var = v ** 2 if not np.isfinite(var) else lam * var + (1 - lam) * v ** 2
     sigma = float(np.sqrt(var)) if np.isfinite(var) and var > 0 else np.nan
     zv = z_for(td, H, i)
     if zv is None:

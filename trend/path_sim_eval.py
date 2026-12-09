@@ -24,7 +24,8 @@ sys.path.insert(0, ROOT)
 
 from trend.data import TrendData, FEATURE_ORDER  # noqa: E402
 from trend.path_predict import load_or_build_panel, get_cache  # noqa: E402
-from trend.path_sim import simulate  # noqa: E402
+from trend.path_sim import (simulate, PANEL_MIN_HIST, _models_for,  # noqa: E402
+                            _load_cache as _load_sim, cache_ok as _sim_ok)
 
 OUT = os.path.join(ROOT, "data", "trend")
 
@@ -58,10 +59,20 @@ def run(period="w", H=26, n_dates=12, n_stocks=40, seed=0, save=True):
     t0 = time.time()
     td = TrendData(period)
     d = td.d
-    P = load_or_build_panel(td, H, {"d": 10, "w": 3, "m": 1}.get(period, 3), min(80, max(40, H)))
+    P = load_or_build_panel(td, H, {"d": 10, "w": 3, "m": 1}.get(period, 3),
+                            PANEL_MIN_HIST.get(period, 40), require_label=False)
     X, didx, jidx, dates = P["X"], P["didx"], P["jidx"], P["dates"]
     b = get_cache(td, H=H)
     nodes = sorted(b["reg"].keys())
+    # 旧基线的模型必须**因果**：`get_cache()["reg"]` 是用**全部历史（含本次评估时点）**训的，
+    # 拿它在样本外时点上做预测等于把答案喂给对照组 → "旧主线 vs 新 medoid" 这个对比是废的
+    # （审计实测：旧基线因此系统性偏好）。这里用与 `simulate()` 完全相同的取模型规则
+    # （`_models_for`：as_of 在最终模型因果边界之后才用最终模型，否则用该折模型）。
+    sim_b = _load_sim(td, H)
+    ok_sim, why_sim = _sim_ok(sim_b, td, H)
+    if not ok_sim:
+        print(f"[eval] path_sim 缓存不可用（{why_sim or '无缓存'}）→ 无法做因果对比，请先重建")
+        return None
     ud = sorted(set(dates.tolist()))
     oos = ud[int(round(len(ud) * 0.75)):]          # 样本外段
     pick_dates = oos[:: max(1, len(oos) // n_dates)][:n_dates]
@@ -83,15 +94,20 @@ def run(period="w", H=26, n_dates=12, n_stocks=40, seed=0, save=True):
             p0 = float(np.exp(d.Lg[i, j]))
             # 实际路径
             act = p0 * np.exp(d.Lg[i:i + H + 1, j] - d.Lg[i, j])
-            # 旧：逐节点中位数 + 线性连接
+            # 旧：逐节点中位数 + 线性连接（**只用 as_of 当时可用的模型**）
+            reg_c, _basis = _models_for(sim_b, i)
+            if not reg_c:
+                continue
             xs, ys = [0], [p0]
+            from trend.path_predict import features_row
+            from trend.path_sim import sim_predict
+            xr = features_row(td, i, code).reshape(1, -1)
             for k in nodes:
-                m = b["reg"].get(int(k))
+                m = reg_c.get(int(k))
                 if m is None:
                     continue
-                from trend.path_predict import features_row
-                xr = features_row(td, i, code).reshape(1, -1)
-                xs.append(k); ys.append(p0 * float(np.exp(m.predict(xr)[0])))
+                xs.append(k)
+                ys.append(p0 * float(np.exp(sim_predict(m, xr)[0])))
             grid = np.arange(0, H + 1)
             old = np.interp(grid, xs, ys)
             # 新：代表性情景

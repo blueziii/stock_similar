@@ -123,23 +123,43 @@ def load_series(path):
         return None
     d = np.array(dates)
     out = dict(path=os.path.basename(path), n=n, dates=dates,
+               W=int(getattr(recs[0], "horizon", 0) or 0),
                act=np.array(act), pred=np.array(pred),
                lo=np.array(lo), hi=np.array(hi), up=np.array(up),
                mdd50=np.array(mdd_p50), mdd10=np.array(mdd_p10),
                mdd90=np.array(mdd_p90), amdd=np.array(act_mdd),
-               vz=np.nan_to_num(np.array(vz), nan=0.0),
+               # 缺失的波动状态保持 NaN，不要当 z=0：0 的含义是"与自身历史中位一致"，不是"未知"。
+               # 原来 `nan_to_num(nan=0)` 会把历史不足的股票当成"中等波动"参与分档标定。
+               vz=np.array(vz, dtype=float),
                rdates=np.array([r.as_of for r in recs if r.actual_return is not None]))
     return out
 
 
-def split_by_time(s, frac=0.6):
-    """按时间先后切分：前 frac 的时点拟合，后面的时点验收。"""
+def split_by_time(s, frac=0.6, purge=0):
+    """按时间先后切分：前 frac 的时点拟合，后面的时点验收。
+
+    `purge`（单位=唯一时点个数，应传预测档位 W）：拟合段最后 purge 个时点的**标签**
+    会伸进验收段，必须剔掉。`rollcal.py` 早就按"标签已成熟"截断（`idx + W <= cut`），
+    这里是同一份数据的同一个切分、原来却漏了 —— 验收段的覆盖率/BSS 因此偏乐观
+    （实测同一份 w_26 快照：无 purge 的 n_fit=918，purged 版训练段 683 条，
+    差 235 条 = 25.6% 的训练记录标签跨过了切点）。
+    """
     dates = sorted(set(s["rdates"].tolist()))
     k = max(3, int(round(len(dates) * frac)))
     k = min(k, len(dates) - 2)
-    fit_d, hold_d = set(dates[:k]), set(dates[k:])
-    fit = np.isin(s["rdates"], list(fit_d))
-    hold = np.isin(s["rdates"], list(hold_d))
+    di = {x: i for i, x in enumerate(dates)}
+    # purge 的单位是"唯一时点个数"，只有在**连续**采样时才等于档位 W。
+    # 验收快照往往只取 6~8 个时点（相隔几个月），此时按 W=26 去 purge 会把拟合段吃空
+    # （实测 w_26：n_fit=0 → 所有系数回落 1.0，覆盖率就那么停在 67%）。
+    # 折中：至少保留 3 个拟合时点，并在真的被降级时说出来。
+    p_eff = int(max(0, min(int(purge), k - 3)))
+    if int(purge) > 0 and p_eff < int(purge):
+        print(f"  [split] 采样时点只有 {len(dates)} 个，purge 由 {int(purge)} 降为 {p_eff}"
+              f"（否则拟合段为空）", flush=True)
+    fit = np.array([(di[x] + p_eff <= k - 1) for x in s["rdates"]])
+    hold = np.array([(di[x] >= k) for x in s["rdates"]])
+    fit_d = set(dates[:k])
+    hold_d = set(dates[k:])
     return fit, hold, fit_d, hold_d
 
 
@@ -169,7 +189,13 @@ def fit_f_by_vol(pred, lo, hi, act, k, vz, ngrp=3,
     分组边界用拟合段的分位数定，再原样套到验收段上（避免用验收段的信息）。
     """
     ok = np.isfinite(pred) & np.isfinite(lo) & np.isfinite(hi) & np.isfinite(act)
-    qs = np.nanquantile(vz[ok], np.linspace(0, 1, ngrp + 1)[1:-1]) if ok.sum() else []
+    # 波动状态可能整段缺失（历史不够、或该档位的快照里 vol_state 为 null）：
+    # 这时 `qs` 为空 → `edges` 只有 [-inf, +inf] → `edges[g+1]` 越界直接 IndexError，
+    # 整个 calibrate 中断（实测 m_3 的快照就是这样）。缺就不分组，全部回落 1.0。
+    n_fin = int(np.isfinite(vz[ok]).sum()) if ok.any() else 0
+    if n_fin < 40 * ngrp:
+        return [1.0] * ngrp, []
+    qs = np.nanquantile(vz[ok], np.linspace(0, 1, ngrp + 1)[1:-1])
     edges = [-np.inf] + list(qs) + [np.inf]
     out = []
     for g in range(ngrp):
@@ -185,7 +211,7 @@ def vol_group_of(vz, edges):
     g = np.zeros(len(vz), dtype=int)
     for i, e in enumerate(edges):
         g = g + (vz >= e).astype(int)
-    return g
+    return np.where(np.isfinite(vz), g, -1)      # -1 = 波动状态未知（系数回落到 1.0，不缩放）
 
 
 def interval_score(lo, hi, a, alpha=0.2):
@@ -268,8 +294,11 @@ def brier_skill(p, y, dates, n_boot=200):
             "n_dates": int(len(uni))}
 
 
-def calibrate_one(s, frac=0.6, verbose=True):
-    fit, hold, fd, hd = split_by_time(s, frac)
+def calibrate_one(s, frac=0.6, verbose=True, purge=None):
+    # purge 默认取该快照的预测档位（标签成熟期），避免训练段的标签跨进验收段
+    if purge is None:
+        purge = int(s.get("W") or 0) if isinstance(s, dict) else 0
+    fit, hold, fd, hd = split_by_time(s, frac, purge=int(purge))
     act, pred = s["act"], s["pred"]
     lo, hi, up = s["lo"], s["hi"], s["up"]
     y = (act > 0).astype(float)
@@ -296,11 +325,12 @@ def calibrate_one(s, frac=0.6, verbose=True):
         lo_c = k * p_raw + f * (lo[mask] - p_raw)
         hi_c = k * p_raw + f * (hi[mask] - p_raw)
         # 波动分组版
-        fg = np.array([f_grp[g] for g in vg[mask]], dtype=float)
+        fg = np.array([(f_grp[g] if 0 <= g < len(f_grp) else 1.0) for g in vg[mask]], dtype=float)
         lo_g = p_cal + fg * (lo[mask] - p_raw)
         hi_g = p_cal + fg * (hi[mask] - p_raw)
-        # 连续波动条件化版
+        # 连续波动条件化版（波动状态未知的行不缩放）
         f_i = np.clip(c_cont * np.exp(b_cont * s["vz"][mask]), 0.4, 4.0)
+        f_i = np.where(np.isfinite(f_i), f_i, 1.0)
         lo_ct = p_cal + f_i * (lo[mask] - p_raw)
         hi_ct = p_cal + f_i * (hi[mask] - p_raw)
         p_up = 0.5 + lam * (up[mask] - 0.5)

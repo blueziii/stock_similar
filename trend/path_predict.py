@@ -140,12 +140,19 @@ def market_status(period, H):
         return dict(enabled=False, method="A_zero", note="市场项读取失败 → 按 0 处理")
 
 
-_XSEC = {}          # (period,H,date) → 全市场各节点分数矩阵，供"相对强弱分位"用
+_XSEC = {}          # (周期,档位,节点,模型,日期) → 全市场各节点分数矩阵，供"相对强弱分位"用
+_XSEC_MAX = 24      # 上限（每条约 1.4MB），避免长期运行无限涨内存
 
 
 def _xsec_scores(td, i, b, nodes, verbose=False):
     """给定日期，算出**全市场**每只股票在每个节点的模型分数（截面分位要用到）。"""
-    key = (td.period, b.get("H"), str(td.d.dates[i]))
+    # 键必须覆盖"决定输出的全部输入"：档位 H、节点清单、以及模型缓存签名。
+    # 原来只有 (period, b.get("H"), 日期)，而调用处传的 b 没有 "H"（恒为 None），
+    # 于是 dense_nodes(13) 与 dense_nodes(26) 都是 13 个节点、长度相同节点不同 →
+    # 命中缓存后按新顺序读旧模型的分数，整体错位一行（实测 13 个节点里 12 个不同）。
+    reg_b = b.get("reg") if isinstance(b, dict) else None
+    key = (td.period, b.get("H") if isinstance(b, dict) else None,
+           tuple(int(k) for k in nodes), id(reg_b) if reg_b else 0, str(td.d.dates[i]))
     if key in _XSEC:
         return _XSEC[key]
     d = td.d
@@ -183,6 +190,10 @@ def _xsec_scores(td, i, b, nodes, verbose=False):
         if mdl is not None:
             scores[ci_] = sim_predict(mdl, Xall)
     _XSEC[key] = (scores, Xall)
+    # 上限：每个键约 1.4MB（nodes×N + N×42），长期开着的服务需要淘汰机制
+    if len(_XSEC) > _XSEC_MAX:
+        for k in list(_XSEC)[:len(_XSEC) - _XSEC_MAX]:
+            _XSEC.pop(k, None)
     return _XSEC[key]
 
 
@@ -270,10 +281,18 @@ def validation_summary(period, H):
     if key in _VAL:
         return _VAL[key]
     import json as _json
-    fp = os.path.join(CACHE_DIR, f"path_neutral_{period}_H{H}_raw.json")
-    neutral_file = os.path.exists(fp)
-    if not neutral_file:
-        fp = os.path.join(CACHE_DIR, f"path_validate_{period}_H{H}.json")
+    fp0 = os.path.join(CACHE_DIR, f"path_neutral_{period}_H{H}_raw.json")
+    try:
+        _st = os.stat(fp0 if os.path.exists(fp0)
+                      else os.path.join(CACHE_DIR, f"path_validate_{period}_H{H}.json"))
+        _mk = (int(_st.st_mtime), int(_st.st_size))
+    except OSError:
+        _mk = (0, 0)
+    # 用文件指纹做键：原来只按 (period,H) 缓存，跑完新的验收脚本后进程里读到的还是旧值
+    # （页面上的"检验"标签会一直停在上一版结论，直到重启服务）。
+    key = (period, H, _mk)
+    neutral_file = os.path.exists(fp0)
+    fp = fp0 if neutral_file else os.path.join(CACHE_DIR, f"path_validate_{period}_H{H}.json")
     out = {}
     if os.path.exists(fp):
         try:
@@ -330,17 +349,24 @@ def cache_path(period, H):
 
 
 def data_sig(td):
-    """行情数据指纹：用底层缓存文件的大小+修改时间（与日期显示格式无关）。
+    """数据指纹：底层缓存文件的大小+修改时间 + **特征定义版本**。
 
     早期版本用"末日期"当指纹，导致周线标签从 2026W49 改成 2026-12-04 时全量缓存误判过期。
+    V3.6 又把 `FEATURE_VERSION` 并进来：这份指纹同时喂给 `cache_freshness`、
+    `_panel_sig`、`path_sim.cache_payload`、`path_band.band_payload` 四处——
+    只改特征**算法**（比如把 `dd_from_high` 从 250 根改成按周期、把行业 breadth 的
+    分母从"全部成员"改成"有数据的成员"）而行情文件没变时，旧面板/旧模型会被静默复用，
+    推理却用新特征（train/serve skew）。放进这一个入口就全覆盖了。
     """
+    from trend.data import FEATURE_VERSION
     d = td.d
     fp = os.path.join(ROOT, "data", f"cache_{td.period}.npz")
     try:
         st = os.stat(fp)
-        return f"npz:{st.st_size}:{int(st.st_mtime)}:{int(d.T)}x{int(d.N)}"
+        return (f"npz:{st.st_size}:{int(st.st_mtime)}:{int(d.T)}x{int(d.N)}"
+                f"|feat:{FEATURE_VERSION}")
     except OSError:
-        return f"?|{int(d.T)}x{int(d.N)}|{len(FEATURE_ORDER)}"
+        return (f"?|{int(d.T)}x{int(d.N)}|{len(FEATURE_ORDER)}|feat:{FEATURE_VERSION}")
 
 
 def events_sig():
@@ -356,8 +382,9 @@ def events_sig():
 
 
 def _panel_sig(period, H, stride, min_hist, dsig="", require_label=True):
-    """面板缓存的指纹：周期/目标/步长/特征集/事件文件大小与时间。"""
+    """面板缓存的指纹：周期/目标/步长/**特征定义版本**/特征集/事件文件大小与时间。"""
     import hashlib
+    from trend.data import FEATURE_VERSION
     ev = []
     for fp in sorted(glob.glob(os.path.join(ROOT, "data", "events", "*.jsonl"))):
         try:
@@ -366,6 +393,7 @@ def _panel_sig(period, H, stride, min_hist, dsig="", require_label=True):
         except OSError:
             pass
     key = "|".join([period, str(H), str(stride), str(min_hist), dsig,
+                    FEATURE_VERSION,            # 特征算法变了 → 面板必须重建（原来只比名字）
                     ",".join(FEATURE_ORDER), ";".join(ev),
                     "lab=%d" % int(bool(require_label))])
     return hashlib.md5(key.encode("utf-8")).hexdigest()[:12]
@@ -388,9 +416,14 @@ def load_or_build_panel(td, H, stride, min_hist, verbose=False, require_label=Tr
     P = td.panel(H=H, stride=stride, min_hist=min_hist, require_label=require_label)
     try:
         os.makedirs(CACHE_DIR, exist_ok=True)
-        np.savez(fp, X=P["X"], y=P["y"], dates=P["dates"], didx=P["didx"], jidx=P["jidx"],
+        # 原子写：面板有 100~170MB，直接 np.savez(fp) 中途崩溃会留下半截文件，
+        # 而上面的读取分支用 try/except 把它当成"没有缓存" → 每个请求都重建
+        # （表现出来就是"随机卡死几十秒"）。
+        tmp = fp + ".tmp.npz"
+        np.savez(tmp, X=P["X"], y=P["y"], dates=P["dates"], didx=P["didx"], jidx=P["jidx"],
                  codes=P["codes"], features=np.array(P["features"]),
                  groups=np.array(P["groups"], dtype=object))
+        os.replace(tmp, fp)
         if verbose:
             print(f"  面板已缓存 {os.path.basename(fp)}", flush=True)
     except Exception as e:
@@ -425,25 +458,29 @@ def _future_dates(td, i, H):
 
 
 def _future_label(last_label, k, period):
-    """把"最后一根 K 线的标签"往后推 k 期，得到预测节点的日期（未来没有真实 K 线）。"""
+    """把"最后一根 K 线的标签"往后推 k 期，得到预测节点的日期（未来没有真实 K 线）。
+
+    月线先按**月份**算：`cache_m` 的标签是 `"2026-12-01"`（10 位 ISO，不是 `"2026-12"`），
+    以前靠 `len(lab)==7` 识别月线，那个分支永远进不去，于是月线落到日线分支、
+    按 `round(1.45*k)` 天外推——12 个月的节点全挤在 2026-12-02 ~ 12-18。
+    """
     import datetime
+    import re as _re
     lab = str(last_label)
     try:
+        if period == "m":                                  # 月线：按月份进位，保留 -01 标签格式
+            m = _re.match(r"^(\d{4})-(\d{1,2})", lab)
+            if m:
+                tot = int(m.group(1)) * 12 + (int(m.group(2)) - 1) + int(k)
+                return "%04d-%02d-01" % (tot // 12, tot % 12 + 1)
         if "W" in lab:                                    # 旧缓存里的周标签 2026W49
             y, w = lab.split("W")
             d0 = datetime.date.fromisocalendar(int(y), int(w), 5)
             return (d0 + datetime.timedelta(days=7 * int(k))).isoformat()
         if len(lab) >= 10 and lab[4] == "-" and lab[7] == "-":   # 周线/日线都是 ISO 日期
             d0 = datetime.date.fromisoformat(lab[:10])
-            step = 7 if period == "w" else None
-            days = 7 * int(k) if step else round(1.45 * int(k))
+            days = 7 * int(k) if period == "w" else round(1.45 * int(k))
             return (d0 + datetime.timedelta(days=days)).isoformat()
-        if len(lab) == 7:                                 # 月线 2026-12
-            y, m = int(lab[:4]), int(lab[5:7])
-            m2 = m + int(k)
-            y += (m2 - 1) // 12
-            m2 = (m2 - 1) % 12 + 1
-            return f"{y}-{m2:02d}"
         d0 = datetime.date.fromisoformat(lab[:10])        # 日线：按自然日 ≈1.45 倍（含周末）
         return (d0 + datetime.timedelta(days=round(1.45 * int(k)))).isoformat()
     except Exception:
@@ -692,6 +729,25 @@ def get_cache(td, H=13, max_age_days=7, verbose=False, dense=True, neutral=None)
     return build_cache(td, H=H, verbose=verbose, dense=dense, neutral=neutral)
 
 
+def snap_index(d, j, as_of_index=None):
+    """把请求的 `as_of_index` 吸附到"≤ 它"的最后一根**有价格的** K 线。
+
+    旧写法是 `i = min(as_of_index, last_valid)`——只夹了上界，于是：
+      · 用户在**停牌**那几根上松手 → `Lg[i]` 是 NaN，`p0 = exp(NaN)` 一路传到页面
+        （价格全变 null、`isFinite(null)` 还是 true，整张图纵轴被拉到 0）；
+      · `as_of_index` 传负数/超过末根 → 静默滑到别的日期，还会被当成 live 预测记进结算。
+    `j` 是股票列下标。返回 None 表示这只股票在该时点之前完全没有价格（次新股上市前）。
+    """
+    ok = np.where(np.isfinite(d.Lg[:, j]))[0]
+    if ok.size == 0:
+        return None
+    if as_of_index is None:
+        return int(ok[-1])
+    i = max(0, min(int(as_of_index), int(d.T) - 1))
+    pos = int(np.searchsorted(ok, i, side="right")) - 1
+    return int(ok[pos]) if pos >= 0 else None
+
+
 def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
     """返回报告用的路径结构（价格 + 节点 + 趋势状态 + 概率）。
 
@@ -703,8 +759,9 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
     """
     d = td.d
     j = int(d.idx[code])
-    ok = np.where(np.isfinite(d.Lg[:, j]))[0]
-    i = int(ok[-1] if as_of_index is None else min(int(as_of_index), ok[-1]))
+    i = snap_index(d, j, as_of_index)
+    if i is None:
+        raise ValueError("该股在所选时点之前没有价格数据（次新股/长期停牌），换个时点或股票")
     b = get_cache(td, H=H, verbose=verbose, dense=True)
     x = features_row(td, i, code)
 
@@ -783,7 +840,7 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
         mtf = mtf_states(td.d, i, code)
     except Exception:
         mtf = None
-    rank_pct = rank_percentile(td, i, {"reg": reg_causal} if reg_causal else None,
+    rank_pct = rank_percentile(td, i, {"reg": reg_causal, "H": H} if reg_causal else None,
                                nodes, code)
     sim = None
     if _sw("TREND_PATH_SIM"):
@@ -798,8 +855,18 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
             from trend.path_roll import roll_forward, record as roll_record
             roll = roll_forward(td, code, H, sim, as_of_index=i)
             roll_record(td.period, code, dict(
+                # H 必须写进记录：`record()` 用它决定文件名（`{period}_{code}_H{H}.jsonl`）。
+                # 不传就会写回迁移前的旧名，于是 `load_snapshots(period, code, H)` 永远读不到
+                # 新记录 —— 表现是"继承量一直是 0"，看起来像没有昨天的快照。
+                H=int(H),
                 as_of=roll["as_of"], p0=roll["p0"], w=roll["w"], bucket=roll["bucket"],
                 dev_pct=roll["dev_pct"], prev_as_of=roll["prev_as_of"],
+                # `live`：这一次是不是"预测时点就是当时最后一根 K 线"（线上预测）。
+                # 历史回放的快照也写进同一个文件，但它们的 as_of 在模型训练集里，
+                # 误差偏乐观 —— 事后统计必须能把两类分开（pred_log 早就有这个字段，
+                # 快照侧原来没有，等于没法清洗）。
+                live=bool(int(i) == int(snap_index(td.d, j, None) or -1)),
+                as_of_index=int(i),
                 prev_new=[{"step": int(q["step"]), "price": float(q["price"])} for q in roll["fresh"]],
                 inherited=[{"step": int(q["step"]), "price": float(q["price"])} for q in roll["inherited"]],
                 final=[{"step": int(q["step"]), "price": float(q["price"])} for q in roll["final"]],
@@ -813,13 +880,16 @@ def predict(td, code, as_of_index=None, H=13, cal=None, verbose=False):
             # live：只有"预测的就是这只股票最后一根 K 线"才算线上预测；
             # 用户在历史区间上看到的紫线属于回放，模型训练时已经见过那段行情，
             # 记进结算样本会把"模型是不是在失效"这套判断污染掉。
-            is_live = (i == int(ok[-1]))
+            is_live = (i == int(snap_index(d, j, None)))
             log_prediction(dict(
                 ts=time.strftime("%Y-%m-%d %H:%M"), period=td.period, code=code,
                 as_of=str(d.dates[i]), as_of_index=int(i), H=int(H),
                 live=bool(is_live),
                 p0=float(sim.get("p0") or 0),
                 path=[round(float(q["price"]), 2) for q in (sim.get("medoid") or [])],
+                # 骨架（模型逐期增量的累加）也存一份：结算时用它判"模型看涨还是看跌"，
+                # medoid 的终点还含随机残差，符号近随机，不能当模型方向。
+                skel=[round(float(q["price"]), 2) for q in (sim.get("trend_path") or [])],
                 stage=(stage or {}).get("label") if isinstance(stage, dict) else None,
                 block=sim.get("block"), pool_cond=bool(sim.get("pool_cond"))))
     except Exception:

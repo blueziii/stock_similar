@@ -4,7 +4,8 @@
 用法：
     python scripts/update_data.py            # 全量（含抓取，慢，几十分钟）
     python scripts/update_data.py --fast     # 跳过抓取，只用现有 sina_all.pkl 重建（几秒到几分钟）
-    python scripts/update_data.py --only fetch,build
+    python scripts/update_data.py --only fetch,cache   # 只跑指定步骤（fetch/cache/feat/market/volume/events）
+    python scripts/update_data.py --with-events        # 连事件/公告一起抓（访问巨潮/东财，慢）
 """
 import os
 import sys
@@ -42,9 +43,13 @@ def main():
     if not with_events:
         STEPS[:] = [x for x in STEPS if x[0] != "events"]
     only = None
-    for a in args:
+    for idx, a in enumerate(args):
         if a.startswith("--only="):
             only = {x.strip() for x in a.split("=", 1)[1].split(",") if x.strip()}
+        elif a == "--only" and idx + 1 < len(args):
+            # 文档里写的 `--only fetch,cache`（空格写法）原来完全不生效 →
+            # only=None → 跑全量（含 20 分钟抓取）。两种写法都支持。
+            only = {x.strip() for x in args[idx + 1].split(",") if x.strip()}
 
     steps = [s for s in STEPS if (only is None or s[0] in only) and not (fast and s[3])]
     if not steps:

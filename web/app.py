@@ -113,10 +113,49 @@ def _step_cost(name):
 # 趋势缓存（path_cache/path_sim/band z）在行情一更新就全部过期，现算一次要 30~60 秒
 # （日线更久）。放后台重建，用户就不用等"进入这个档位要现算一次"。
 _TREND_REBUILDING = {"on": False}
+_REBUILD_LOCK = os.path.join(HERE, "..", "data", "trend", ".rebuild.lock")
+
+
+def _take_rebuild_lock():
+    """跨**进程**去重：`_TREND_REBUILDING` 只是本进程的变量。
+
+    Flask 起来时如果用了 reloader/多 worker、或者用户手动跑了一次
+    `scripts/rebuild_trend_cache.py`，就可能有两条重建在同时写同一批缓存
+    （现在写入是原子的，但会互相覆盖、白跑二十分钟）。锁文件带 pid 与时间，
+    超过 2 小时视为残留。
+    """
+    try:
+        os.makedirs(os.path.dirname(_REBUILD_LOCK), exist_ok=True)
+        if os.path.exists(_REBUILD_LOCK):
+            try:
+                age = time.time() - os.path.getmtime(_REBUILD_LOCK)
+            except OSError:
+                age = 0
+            if age < 7200:
+                return False
+            os.remove(_REBUILD_LOCK)
+        fd = os.open(_REBUILD_LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.write(fd, f"{os.getpid()} {time.time():.0f}".encode())
+        os.close(fd)
+        return True
+    except FileExistsError:
+        return False
+    except Exception:
+        return True          # 拿不到锁文件也要能重建，宁可重复也不卡死
+
+
+def _release_rebuild_lock():
+    try:
+        os.remove(_REBUILD_LOCK)
+    except Exception:
+        pass
 
 
 def _rebuild_trend_async(reason=""):
     if _TREND_REBUILDING["on"]:
+        return
+    if not _take_rebuild_lock():
+        UPD["log"].append("已有另一个进程在重建趋势缓存，这次不重复启动")
         return
     _TREND_REBUILDING["on"] = True
     try:
@@ -140,6 +179,7 @@ def _rebuild_trend_async(reason=""):
         UPD["log"].append("趋势缓存重建失败：%r" % (e,))
     finally:
         _TREND_REBUILDING["on"] = False
+        _release_rebuild_lock()
 
 
 _STEP_NAME = {"fetch": "抓取全量行情", "cache": "重建 日/周/月 缓存", "feat": "重建特征通道",
@@ -183,6 +223,12 @@ def _run_update(fast, only="", code=""):
         if only:
             cmd0.append("--only=" + only)
             plan = [_STEP_NAME.get(k, k) for k in only.split(",") if k.strip()]
+            # 事件/公告步骤只有加 --with-events 才会被 update_data 执行
+            # （它要访问巨潮/东财，很慢，默认跳过）。以前这里从不传，于是
+            # `only=events` 会被 update_data 判成"没有要执行的步骤"、退出码 1、页面报"更新失败"，
+            # 而 app.py 的步骤名里却一直写着"抓取业绩预告与增减持"——一条永远走不到的死路径。
+            if any(k.strip() == "events" for k in only.split(",")):
+                cmd0.append("--with-events")
         elif fast:
             plan = ["重建 日/周/月 缓存", "重建特征通道", "重建大盘状态矩阵", "重建成交量矩阵"]
         else:
@@ -266,12 +312,11 @@ def _run_update(fast, only="", code=""):
                 new_bars = bool(int(m4.group(1)))
                 UPD["changed"] = new_bars
                 continue
-            m3 = re.search(r"(\d+(?:\.\d+)?)%", s)
-            if m3:
-                st.update(intra=min(1.0, float(m3.group(1)) / 100.0), real=True)
-                UPD["detail"] = s[:80]
-                _publish()
-                continue
+            # 曾经这里有一条 `re.search(r"(\d+(?:\.\d+)?)%", s)` 的兜底，把任何百分数
+            # 都当成"本步进度"。而 build_feat 每周期都会打印
+            # `有效比例 vol=86% amp=90% …`，于是第一行就把进度顶到 86%、还置 real=True
+            # 把按时间推进的心跳关掉 → 进度条卡死。这些步骤本来就没有真实百分比进度，
+            # 一律交给心跳（_STEP_COST + _tick）按时间推进，不再从日志里猜。
             UPD["detail"] = s[:80]
             _publish()
         return p.wait()
@@ -346,9 +391,15 @@ def update_start():
 
 @app.get("/api/trend/track")
 def trend_track():
-    """预测误差追踪：已成熟的历史预测 vs 实际走势。"""
+    """预测误差追踪：已成熟的历史预测 vs 实际走势。
+
+    `horizon`：只结算页面正在看的那个档位。同一 as_of 在 4 个档位各记一条，
+    不同 horizon 的难度差极大，混在一起按条数加权会让命中率主要由"点了哪些档位"决定。
+    """
     period = request.args.get("period")
     recent = int(request.args.get("recent", 30))
+    hv = request.args.get("horizon", "").strip()
+    horizon = int(hv) if hv else None
     try:
         from trend.pred_track import evaluate, evaluate_roll
         td = None
@@ -356,7 +407,7 @@ def trend_track():
             td = _td(period or "w")        # 复用同一份数据视图，别再 new 一个全量 DataSet
         except Exception:
             td = None
-        out = evaluate(period, recent, td=td)
+        out = evaluate(period, recent, td=td, horizon=horizon)
         try:
             out["roll"] = evaluate_roll(recent, td=td)
         except Exception as e:
@@ -598,8 +649,17 @@ def trend_band():
         as_of = int(av) if av else None
         out = ewma_band(td, code, H=H, as_of_index=as_of)
         if out is None:
-            return jsonify({"error": "该时点还没有足够成熟的样本用于标定波动带"
-                                     "（历史时点只允许用当时已成熟的分位数）",
+            # 区分两种"没有带"：① 这个档位的标定还不存在/已过期（数据或口径变了，
+            # 等后台 rebuild_trend_cache 跑完就会恢复）；② 时点太早、当时还没有成熟样本。
+            # 以前两种情况都回一句"该时点还没有足够成熟的样本"，把"缓存过期"说成"历史太早"。
+            from trend.path_band import try_z
+            stale = try_z(td.period, H, td=td) is None
+            msg = ("该档位的波动带还没标定，或标定已因行情/口径变化过期；"
+                   "后台重建完成后会自动恢复（也可手动跑 scripts/rebuild_trend_cache.py）"
+                   if stale else
+                   "该时点还没有足够成熟的样本用于标定波动带"
+                   "（历史时点只允许用当时已成熟的分位数）")
+            return jsonify({"error": msg, "stale": bool(stale),
                             "as_of_index": as_of, "horizon": H}), 409
         # 横轴日期（和数据里已有的那几期用真实日期，其余外推）
         try:

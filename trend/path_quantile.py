@@ -82,6 +82,30 @@ def winkler(y, lo, hi, alpha=0.2):
     return float(np.mean(w + (2.0 / alpha) * pen))
 
 
+def _boot_mae_ci(abs_err, didx, B=400, seed=0):
+    """MAE 的区块 bootstrap 置信区间（按**时点整块**重抽）。
+
+    同一时点上的几千只股票高度相关，按行重抽会把 CI 压得极窄（假的"很确定"）。
+    返回 [lo, hi]，单位与 mae_pt 一致（百分点）；时点太少返回 None。
+    """
+    try:
+        u = np.array(sorted(set(didx.tolist())))
+        if len(u) < 5:
+            return None
+        idx_of = {d: np.where(didx == d)[0] for d in u}
+        rng = np.random.default_rng(seed)
+        vals = []
+        for _ in range(B):
+            pick = rng.choice(u, len(u), replace=True)
+            ii = np.concatenate([idx_of[d] for d in pick])
+            vals.append(float(np.mean(abs_err[ii])) * 100)
+        vals = np.array(vals)
+        return [round(float(np.percentile(vals, 2.5)), 3),
+                round(float(np.percentile(vals, 97.5)), 3)]
+    except Exception:
+        return None
+
+
 def run(period="d", H=60, stride=10, ks=None, test_frac=0.25, n_estimators=60,
         seed=0, save=True, max_train=None):
     t0 = time.time()
@@ -109,6 +133,9 @@ def run(period="d", H=60, stride=10, ks=None, test_frac=0.25, n_estimators=60,
         return dict(period=period, H=H, status="no_lightgbm")
 
     Xtr_all, Xte_all = X[tr], X[te]
+    # 测试段的时点下标单独留一份：`didx` 是全量长度，先按 `te` 取子集才能与 `ok` 对齐
+    # （原来直接 `didx[ok]`，ok 是测试子集上的掩码 → 长度不匹配，整份脚本 IndexError）
+    didx_te = didx[te]
     if max_train and len(Xtr_all) > max_train:
         rng = np.random.default_rng(seed)
         sel = rng.choice(len(Xtr_all), size=max_train, replace=False)
@@ -140,10 +167,16 @@ def run(period="d", H=60, stride=10, ks=None, test_frac=0.25, n_estimators=60,
     for c in range(len(ks)):
         p10, p50, p90 = pred[0.1][:, c], pred[0.5][:, c], pred[0.9][:, c]
         m = np.isfinite(p10) & np.isfinite(p50) & np.isfinite(p90)
-        viol += int((p10[m] > p50[m]).sum() + (p50[m] > p90[m]).sum())
-        p50[m] = np.clip(p50[m], p10[m], p90[m])
-        p90[m] = np.maximum(p90[m], p50[m])
-        pred[0.5][:, c], pred[0.9][:, c] = p50, p90
+        viol += int((p10[m] > p50[m]).sum() + (p50[m] > p90[m]).sum()
+                    + (p10[m] > p90[m]).sum())
+        # 逐个样本把三个分位**排序**成正序。原来的 np.clip(p50, p10, p90) 在 p10>p90 时
+        # 直接返回 p90（因为 amin>amax 时 clip 取 amax），于是 p50:=p90 仍然 < p10，
+        # 留下 lo>hi 的**负宽度**区间：Winkler 里的 w=hi-lo 变负 → 分数被压低（看起来更好），
+        # 覆盖率又把这类行记为未覆盖，两个指标互相矛盾。
+        if m.any():
+            stacked = np.sort(np.stack([p10[m], p50[m], p90[m]], axis=1), axis=1)
+            p10[m], p50[m], p90[m] = stacked[:, 0], stacked[:, 1], stacked[:, 2]
+        pred[0.1][:, c], pred[0.5][:, c], pred[0.9][:, c] = p10, p50, p90
 
     # ---- 逐 k 评分 ----
     rows = []
@@ -165,15 +198,23 @@ def run(period="d", H=60, stride=10, ks=None, test_frac=0.25, n_estimators=60,
         c10, c90 = (np.percentile(ytr_k, [10, 90]) if ytr_k.size > 100 else (-np.inf, np.inf))
         cov = float(np.mean((yk >= p10) & (yk <= p90)))
         cov_c = float(np.mean((yk >= c10) & (yk <= c90)))
+        # 方向命中：预测符号 == 实际符号（实际恰为 0 视为不中）；
+        # 基线取"永远猜多数方向"的命中率（原来只给 mean(yk<=0)，不是可比的基线）
+        hit = (np.sign(p50) == np.sign(yk)) & (np.sign(yk) != 0)
         rows.append(dict(
             k=int(k), n=int(ok.sum()),
+            # n 是**面板行数**（同一时点上几千只股票），不是独立样本量；
+            # 独立样本数 ≈ 不同时点个数。两个都给，报告里不许只引用 n。
+            n_dates=int(len(set(didx_te[ok].tolist()))),
+            # MAE 的区块 bootstrap CI（按时点整块重抽，保留同期截面相关）
+            mae_ci_pt=_boot_mae_ci(np.abs(p50 - yk), didx_te[ok]),
             mae_pt=round(float(np.mean(mae)) * 100, 3),
             mae_zero_pt=round(float(np.mean(mae0)) * 100, 3),
             mae_mean_pt=round(float(np.mean(mae_mu)) * 100, 3),
             gain_vs_zero_pt=round(float(np.mean(mae0 - mae)) * 100, 3),
             gain_vs_mean_pt=round(float(np.mean(mae_mu - mae)) * 100, 3),
-            hit_pct=round(float(np.mean((p50 > 0) == (yk > 0))) * 100, 2),
-            hit_zero_pct=round(float(np.mean(yk <= 0)) * 100, 2),
+            hit_pct=round(float(np.mean(hit)) * 100, 2),
+            hit_zero_pct=round(float(max(np.mean(yk > 0), np.mean(yk <= 0))) * 100, 2),
             cov_pct=round(cov * 100, 2),
             width_pt=round(float(np.mean(p90 - p10)) * 100, 2),
             winkler=round(winkler(yk, p10, p90) * 100, 3),
@@ -203,8 +244,12 @@ def run(period="d", H=60, stride=10, ks=None, test_frac=0.25, n_estimators=60,
                verdict=dict(
                    center=("P50 平均优于零漂移" if gains.mean() > 0 else "P50 平均输给零漂移"),
                    center_all_k=(bool((gains > 0).all())),
-                   interval=("区间覆盖率接近名义 80%" if 60 <= covs.mean() <= 95 else
-                             ("区间过窄（覆盖率偏低）" if covs.mean() < 60 else "区间过宽")),
+                   # 覆盖率闸门收紧到 68%~92%：原来 60%~95% 几乎不可能失败，
+                   # 实测 73.27% 也被写成"接近名义 80%"（离名义差 6.7pt）。
+                   interval=(("区间覆盖率接近名义 80%%（%.1f%%）" % covs.mean())
+                             if 68 <= covs.mean() <= 92 else
+                             ("区间过窄（覆盖率 %.1f%% < 68%%）" % covs.mean() if covs.mean() < 68
+                              else "区间过宽（覆盖率 %.1f%% > 92%%）" % covs.mean())),
                    interval_skill=("条件区间优于常数分位区间" if wink.mean() < winkc.mean()
                                    else "条件区间没有优于常数分位区间"),
                    note="探针只跑单折，过与不过都要再看多折；这里先回答'有没有信号'"))

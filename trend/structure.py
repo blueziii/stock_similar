@@ -21,6 +21,7 @@ amp20、breakout、rel_ind 都不重复计算。
 import os
 import sys
 import argparse
+import warnings
 
 import numpy as np
 
@@ -73,6 +74,24 @@ def _last_two(P, col):
     return int(idx[-1]), int(idx[-2])
 
 
+def _quiet(fn):
+    """静音"空切片 / 全 NaN 切片"这类 RuntimeWarning。
+
+    次新股、长期停牌的列在这些 nan-reduction 上必然触发（`Mean of empty slice`、
+    `All-NaN slice encountered`、`Degrees of freedom <= 0`），每次请求刷 5 条，
+    而结果本来就是 NaN（下游会当缺失处理）。其它模块早就用 catch_warnings 静音了，
+    这里漏了（`_srv.log` 里全是它）。
+    """
+    def wrap(*a, **kw):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            return fn(*a, **kw)
+    wrap.__name__ = fn.__name__
+    wrap.__doc__ = fn.__doc__
+    return wrap
+
+
+@_quiet
 def struct_feats(d, i, cols=None):
     """给定日期的结构特征矩阵（N, F）；cols 可限制只算部分股票（索引）。"""
     L = _win(d, i)
@@ -89,7 +108,7 @@ def struct_feats(d, i, cols=None):
     hi_px = np.nanmax(L, axis=0)
     lo_px = np.nanmin(L, axis=0)
     rng = np.maximum(hi_px - lo_px, eps)
-    dd = close / np.maximum(hi_px, eps) - 1.0                     # 距窗口高点
+    # （这里原来有一行 `dd = close / hi_px - 1.0`，算完从未使用，已删）
     out[:, 8] = (close - lo_px) / rng                              # st_pos120
     out[:, 4] = 0.0
 
@@ -218,6 +237,7 @@ def struct_feats(d, i, cols=None):
     return out
 
 
+@_quiet
 def stage_of(d, i, cols=None, feats=None):
     """规则判定趋势阶段（返回字符串数组）。只用 as_of 之前的数据。
 
@@ -234,8 +254,13 @@ def stage_of(d, i, cols=None, feats=None):
     ma20 = np.nanmean(L[-20:], axis=0)
     ma60 = np.nanmean(L[-60:], axis=0) if L.shape[0] >= 60 else ma20
     hi = np.nanmax(L, axis=0)
-    dd = close / np.maximum(hi, 1e-9) - 1.0                 # 距窗口高点（log 比例）
-    r20 = close / np.maximum(L[-21], 1e-9) - 1.0 if L.shape[0] > 21 else np.zeros(n)
+    # L 是**对数价**（d.Lg = ln(price)），所以距离必须用对数差，不能做算术比。
+    # 旧写法 close/hi - 1 = ln(P)/ln(Hi) - 1 与价位强相关：
+    # 同样 -20% 的真实回撤，3 元股算出 -0.169、300 元股算出 -0.038（差 4.4 倍），
+    # 再与 unit = atr·√20（真·对数单位）比阈值，于是低价股更容易被判"下跌趋势"
+    # （实测按价位分层：0~5 元 62% 下跌趋势 / 15~50 元 82% 横盘）。
+    dd = close - hi                                          # 距窗口高点（log）
+    r20 = (close - L[-21]) if L.shape[0] > 21 else np.zeros(n)   # 近 20 期收益（log）
     f = feats if feats is not None else struct_feats(d, i, cols)
     hh, hl, lh, ll = f[:, 0] > 0.5, f[:, 1] > 0.5, f[:, 2] > 0.5, f[:, 3] > 0.5
     vol_exp = f[:, 11]
@@ -252,13 +277,21 @@ def stage_of(d, i, cols=None, feats=None):
         lab[sel] = name
 
     # 优先级从强到弱，先到先得（每个状态只在自己最有把握的地方认领）
-    put((~up_trend) & (lh | ll) & (ddn < -0.8), "下跌趋势")
-    put((ddn < -2.0) & (rdn > 1.0) & hl, "底部反转")
-    put(up_trend & hh & hl & (ddn > -1.0), "主升浪")
-    put(up_trend & (lh | ll) & (ddn > -1.5) & (vol_exp > 1.10), "顶部震荡")
-    put(up_trend & (ddn <= -1.0), "上涨初期")
+    #
+    # 阈值单位是 `unit = ATR·√20`（真·对数单位）。V3.6 修掉"把对数价当价格做算术比"
+    # 之后，dd/r20 的幅度回到真实量级（|ddn| 中位从 0.46 变成 1.45，约 3 倍），
+    # 所以阈值必须同步放大，否则 −0.8 这条会被 69% 的股票命中（修完当天实测
+    # 下跌趋势 69%、横盘 12%，等于对三分之二的市场说同一句话）。
+    # 这里按"跨价位、跨日期都保持原设计的判别力"重标：整体乘 2.5。
+    # 实测（周线 6 个日期）：横盘 48~64%、下跌趋势 13~21%、上涨初期 5~27%、
+    # 顶部震荡 4~16%、主升浪 4~21%，与 docs/experiments.md 记录的分布同量级。
+    put((~up_trend) & (lh | ll) & (ddn < -2.0), "下跌趋势")
+    put((ddn < -5.0) & (rdn > 2.5) & hl, "底部反转")
+    put(up_trend & hh & hl & (ddn > -2.5), "主升浪")
+    put(up_trend & (lh | ll) & (ddn > -3.8) & (vol_exp > 1.10), "顶部震荡")
+    put(up_trend & (ddn <= -2.5), "上涨初期")
     put((~up_trend) & hl & (rdn > 0), "上涨初期")
-    put((np.abs(rdn) < 1.0) & (np.abs(ddn) < 1.2) & (vol_exp < 1.15), "横盘")
+    put((np.abs(rdn) < 2.5) & (np.abs(ddn) < 3.0) & (vol_exp < 1.15), "横盘")
     lab[lab == ""] = "横盘"          # 结构不明确的，归到横盘（不硬造类别）
     return lab
 
@@ -268,6 +301,7 @@ MTF_LABEL = {"d": ["超短", "短", "中", "长"], "w": ["超短", "短", "中",
              "m": ["超短", "短", "中", "长"]}
 
 
+@_quiet
 def window_state(d, i, cols, w):
     """单一回看窗口（w 根 K 线）的状态：方向、位置、结构、波动。"""
     L = _win(d, i, max(w + KPIV * 2 + 1, w))
@@ -294,11 +328,13 @@ def window_state(d, i, cols, w):
                 hh[c] = 1.0 if L[k + li, c] > L[k + pi, c] else 0.0
             if lj >= 0 and pj >= 0:
                 hl[c] = 1.0 if L[k + lj, c] > L[k + pj, c] else 0.0
-    return dict(ret=close / np.maximum(seg[0], 1e-9) - 1.0,
-                pos=(close - lo) / rng, dd=close / np.maximum(hi, 1e-9) - 1.0,
+    # 与 stage_of 同口径：L 是对数价，收益/回撤用对数差（下游拿 atr·√w 当单位比阈值）
+    return dict(ret=close - seg[0],
+                pos=(close - lo) / rng, dd=close - hi,
                 hh=hh, hl=hl, atr=atr, n=n)
 
 
+@_quiet
 def mtf_states(d, i, code):
     """多周期联动：同一只股票在 短/中/长 三个回看窗口下的状态 + 一致性判断。"""
     j = int(d.idx[code]) if hasattr(d, "idx") else int(code)
@@ -316,8 +352,10 @@ def mtf_states(d, i, code):
         else:
             trend = "震荡"
         out.append(dict(label=lab, bars=int(w), trend=trend,
-                        ret_pct=round(ret * 100, 1), pos_pct=round(pos * 100, 0),
-                        dd_pct=round(dd * 100, 1),
+                        # ret / dd 是对数差，展示时换成百分比（expm1 比 ×100 更准）
+                        ret_pct=round(float(np.expm1(ret)) * 100, 1),
+                        pos_pct=round(pos * 100, 0),
+                        dd_pct=round(float(np.expm1(dd)) * 100, 1),
                         hh=bool(st["hh"][0] > 0.5), hl=bool(st["hl"][0] > 0.5)))
     # 一致性
     t3 = [o["trend"] for o in out]

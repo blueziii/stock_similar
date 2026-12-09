@@ -2,12 +2,13 @@
 """把一条预测快照整理成「页面能直接渲染的报告」。
 
 报告结构（V2.5）：独立案例数与时间跨度 / 基础风险（EWMA 波动 + 自身历史回撤）/ 历史上涨频率 /
-历史相似走势。数字一律走**校准后**口径（`data/calibration_v2.json`），并在报告里标出
-哪些项有样本外证据、哪些项只是描述。
+历史相似走势。
 
-注意：这里不会把"没有证据的东西"包装成有证据——
-点预测在 V2.0/V2.1 已被证明没有方向能力，所以报告里点预测后面永远跟一句
-「历史上这个档位的最优收缩系数是 k，收缩后 MAE 与"猜 0"持平」这类说明。
+**当前口径（V3.6 起）**：区间与概率**不做校准缩放**（k=λ=f=g=1.0），
+`data/calibration_v2.json` 只用来给"检验过没过"提供样本外证据（覆盖率 / BSS 下界）。
+文件头以前写"数字一律走校准后口径"，与实现相反，已改。
+页面上凡是"没有证据"的东西都必须标出来——点预测在 V2.0/V2.1 已被证明没有方向能力，
+所以报告里点预测后面永远跟一句「历史上这个档位的最优收缩系数是 k，收缩后 MAE 与"猜 0"持平」。
 """
 import os
 import sys
@@ -30,14 +31,37 @@ PRED_DIR = os.path.join(ROOT, "data", "predictions")
 _SNAP = {}
 
 
-def _snapshot(period, W):
-    """读该 (周期, 档位) 的历史快照，用于「同环境历史误差」「最近样本外窗口表现」。"""
-    key = (period, W)
+def _iso(v):
+    """周标签/ISO 日期统一成普通日期，便于排序与比较（2026W49 → 2026-12-04）。"""
+    try:
+        from web.engine import iso_from_week
+        return iso_from_week(v)
+    except Exception:
+        return str(v)
+
+
+def _snapshot(period, W, as_of=None, i_now=None):
+    """读该 (周期, 档位) 的历史快照，用于「同环境历史误差」「最近样本外窗口表现」。
+
+    时间边界有**两道**，缺一不可（页面允许拖选历史区间）：
+      1. `as_of` 日期不能晚于当前时点；
+      2. 该记录的**结果必须已经揭晓**：`as_of_index + W <= 当前下标`。
+         只做第 1 道是不够的——快照里的 `actual_return` 是后来用今天的数据回填的，
+         所以紧挨着当前时点的前 W 期，结局其实"还没发生"。实测只做第 1 道时，
+         as_of=2025W32、W=26 的 1393 条里有 238 条（17.1%）属于未来，
+         `mae_recent` 100% 由未来结局构成（26.00 vs 按成熟重算 22.54）。
+    """
+    key = (period, W, as_of, i_now)
     if key in _SNAP:
         return _SNAP[key]
     from prediction_v2.schema import read_jsonl
     fp = os.path.join(PRED_DIR, "pred_%s_%s_%s.jsonl" % (period, W, MODEL_VERSION))
     recs = [r for r in read_jsonl(fp) if r.actual_return is not None] if os.path.exists(fp) else []
+    if as_of:
+        recs = [r for r in recs if _iso(r.as_of) <= str(as_of)]
+    if i_now is not None:
+        recs = [r for r in recs
+                if r.as_of_index is not None and int(r.as_of_index) + int(W) <= int(i_now)]
     _SNAP[key] = recs
     return recs
 
@@ -49,12 +73,18 @@ def _trust_stats(recs, k, vz_now):
         return out
     acts = np.array([r.actual_return for r in recs], dtype=float)
     preds = np.array([r.predicted_return for r in recs], dtype=float)
-    zs = np.array([float((r.vol_state or {}).get("z") or 0.0) for r in recs])
+    # 波动状态缺失时保持 NaN（不要当 z=0：0 的含义是"与自身历史中位一致"，不是"未知"），
+    # 否则这些行会被算进「同波动状态」那一栏的样本。
+    zs = np.array([(float(r.vol_state["z"]) if (r.vol_state and r.vol_state.get("z") is not None)
+                    else np.nan) for r in recs], dtype=float)
     err = np.abs(k * preds - acts)
     ok = np.isfinite(err)
     out["mae_all"] = float(np.mean(err[ok])) if ok.any() else None
-    # 同波动状态（±0.5）的历史误差
-    sel = ok & (np.abs(zs - vz_now) <= 0.5)
+    # 同波动状态（±0.5）的历史误差（只在本行 z 有效、且当前 z 也有效时统计）
+    if vz_now is None or not np.isfinite(vz_now):
+        sel = np.zeros(len(recs), dtype=bool)
+    else:
+        sel = ok & np.isfinite(zs) & (np.abs(zs - vz_now) <= 0.5)
     out["mae_same_vol"] = float(np.mean(err[sel])) if sel.sum() >= 30 else None
     out["n_same_vol"] = int(sel.sum())
     # 最近两个时点的误差
@@ -101,6 +131,12 @@ def _cases(p2, code, as_of, W, n=6, L=None, cands=None):
         si, ci = int(c["si"]), int(c["ci"])
         st = si - L + 1
         if st < 0:
+            continue
+        # **案例"之后"那段也必须完整落在 as_of 之前**。
+        # engine 的边界只保证 `si + maxw <= t_cut`，而 maxw 在历史不足时会被降级（最小到 1），
+        # 于是 as_of 之前的总历史 < L+60+W 时，候选的"之后"会伸到 as_of 之后——
+        # 案例卡片上那句「之后 −20.8%」就含未来（实测 as_of=2021-02-26 时 30 条里 14 条越界）。
+        if si + W > int(as_of):
             continue
         # 展示去重：模板区间与已选片段重叠超过 90% 就跳过（同一波行情只留一段）
         if any(min(si, s0 + L - 1) - max(st, s0) > int(L * 0.9) for s0 in spans):
@@ -160,12 +196,18 @@ def build_report(p2, code, as_of=None, W=None, top=30, cal_override=None, tmpl_l
     br_all = risk_baseline(d, j_idx, i_now, W)
     ids = [e for e in (rec.analog_ends or []) if e]
     if ids:
-        br_all["span"] = [min(ids), max(ids)]
-    # 个股自身历史的区间跨度（用于「统计时间范围」）
-    own_span_end = d.dates[i_now]
-    own_span_start = d.dates[max(0, i_now - W * br_all.get("n_windows", 0))] \
-        if br_all.get("n_windows") else d.dates[0]
-    br_all["own_span"] = [own_span_start, own_span_end]
+        # 相似案例的时间跨度单独放一个字段：`span` 曾经被它覆盖，
+        # 而页面把 span 渲染成「这只股票自己的历史用了 N 段（span）」——
+        # 于是"自身历史 2019-05 ~ 2026-12"被显示成相似案例所在的几周。
+        br_all["analog_span"] = [min(ids), max(ids)]
+    # 个股自身历史的区间跨度（用于「统计时间范围」）。没有窗口时就明确"无"，别回落成全历史
+    # （原来 n_windows==0 会让页面显示"用了 0 段（2019-01 ~ 2026-12）"，把"什么都没算"说成"用了全历史"）。
+    if br_all.get("n_windows"):
+        own_span_end = d.dates[i_now]
+        own_span_start = d.dates[max(0, i_now - W * br_all["n_windows"])]
+        br_all["own_span"] = [own_span_start, own_span_end]
+    else:
+        br_all["own_span"] = None
 
     # 概率是否值得展示：只有样本外 BSS 为正、且 bootstrap 置信区间下界 > 0 才算通过
     prob_ok, bss = False, None
@@ -176,7 +218,8 @@ def build_report(p2, code, as_of=None, W=None, top=30, cal_override=None, tmpl_l
     if cal and cal.get("hold"):
         base_up = cal["hold"].get("up_actual")
 
-    snap = _snapshot(d.period, W)
+    snap = _snapshot(d.period, W, as_of=_iso(d.dates[int(rec.as_of_index)]),
+                     i_now=int(rec.as_of_index))
     trust = _trust_stats(snap, k, z)
     trust["vol_z"] = round(z, 2)
     trust["effN"] = rec.eff_n
@@ -237,7 +280,8 @@ def build_report(p2, code, as_of=None, W=None, top=30, cal_override=None, tmpl_l
         "freq": {
             "up": br_all.get("up_freq"),
             "n": br_all.get("n_ret"),
-            "span": br_all.get("span"),
+            "span": br_all.get("own_span"),      # 自身历史的统计跨度（不是相似案例的日期）
+            "analog_span": br_all.get("analog_span"),
             "note": "过去这些窗口里上涨的比例，不是未来上涨概率（检验没通过）",
         },
         # 收益区间（不提供点预测作为目标价）
@@ -252,7 +296,11 @@ def build_report(p2, code, as_of=None, W=None, top=30, cal_override=None, tmpl_l
         "raw": {"point": p, "p10": rec.quantiles.get("p10"), "p90": rec.quantiles.get("p90"),
                 "up": rec.up_probability, "n": rec.n_used, "effN": rec.eff_n,
                 "mdd_p50": m50, "mdd_p10": m10, "mdd_p90": m90, "es5": rec.downside_risk},
-        "cal": {"k": k, "f": round(f, 2), "lam": lam, "g": g, "applied": bool(cal)},
+        # applied 必须反映"有没有真的缩放"：原来写 bool(cal)，只要标定文件存在就返回 True，
+        # 而 k/λ/f/g 全是 1.0（等于什么都没做）。
+        "cal": {"k": k, "f": round(f, 2), "lam": lam, "g": g,
+                "applied": bool(abs(k - 1) > 1e-9 or abs(lam - 1) > 1e-9
+                                or abs(f - 1) > 1e-9 or abs(g - 1) > 1e-9)},
         "notes": [
             "不提供“目标价”：模型算出来的价位和“假设不涨不跌”差不多，当目标价用会误导。",
             "上面的风险数字只用这只股票自己的历史算；相似案例的数字只作对照——检验显示它更差。",

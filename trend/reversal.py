@@ -36,8 +36,28 @@ def build_events(d, didx, jidx, W, H, sig_col=0):
     """返回 {事件名: (N,) 0/1/NaN}。标签只用未来数据，特征只用 as_of 之前（面板已保证）。"""
     N = len(didx)
     T = d.T
-    # 每行的 σ（用 vol_state 特征，按行对齐；没有就退回全样本中位数）
-    sd = np.nanmedian(np.abs(np.diff(d.Lg, axis=0))) or 0.03
+    # 每行的 σ 必须**只用 as_of 之前的数据**：原来用全样本中位数 `np.nanmedian(|diff|)`，
+    # 阈值里混进了未来波动（同一个 as_of 的标签会随数据更新而变）。
+    # 这里改成"该股截至 as_of 的最近 20 期收益标准差"，用累加和向量化算。
+    LK = 20
+    Ns = d.Lg.shape[1]                             # 注意：N 是**面板行数**，不是股票数
+    r1 = np.diff(d.Lg, axis=0)                     # (T-1, Ns)
+    fin = np.isfinite(r1)
+    _z = np.zeros((1, Ns))
+    cs = np.vstack([_z, np.cumsum(np.where(fin, r1, 0.0), axis=0)])
+    cs2 = np.vstack([_z, np.cumsum(np.where(fin, r1 ** 2, 0.0), axis=0)])
+    cnt = np.vstack([_z, np.cumsum(fin.astype(np.float64), axis=0)])
+    lo_i = np.maximum(0, didx - LK)
+    s1 = cs[didx, jidx] - cs[lo_i, jidx]
+    s2 = cs2[didx, jidx] - cs2[lo_i, jidx]
+    c1 = cnt[didx, jidx] - cnt[lo_i, jidx]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        var = s2 / np.maximum(c1, 1) - (s1 / np.maximum(c1, 1)) ** 2
+    sd_row = np.sqrt(np.maximum(var, 0.0))
+    sd_row = np.where((c1 >= 10) & np.isfinite(sd_row) & (sd_row > 1e-8), sd_row, np.nan)
+    _fb = float(np.nanmedian(sd_row)) if np.isfinite(np.nanmedian(sd_row)) else 0.03
+    sd_row = np.where(np.isfinite(sd_row), sd_row, _fb)
+    sd = _fb                                       # 仅用于报告/兼容
     ev = {}
     for name in ("top_rev", "bottom_rev", "break_up", "fade"):
         ev[name] = np.full(N, np.nan)
@@ -66,20 +86,24 @@ def build_events(d, didx, jidx, W, H, sig_col=0):
         win_max = np.fmax(win_max, cur)
     win_max[~np.isfinite(win_max)] = np.nan
 
-    su = sd * np.sqrt(W)
-    sh = sd * np.sqrt(H)
+    su = sd_row * np.sqrt(W)
+    sh = sd_row * np.sqrt(H)
     up = past > 0.7 * su
     down = past < -0.7 * su
     flat = np.abs(past) < 0.5 * su
     with np.errstate(invalid="ignore"):
         chg = fut_end - base_now
-        # 顶部反转：在涨 → 未来确实转跌，且从阶段高点回撤 ≥0.7σ√H
+        # 顶部反转：在涨 → 未来确实转跌，且从阶段高点**回撤** ≥0.7σ√H
+        # （原来写 `win_max - fut_lo`：那是"过去最高→未来最低"的整段振幅，
+        #  只要未来某天低于过去高点就算数，等于没有回撤条件）
         ev["top_rev"] = np.where(up & np.isfinite(fut_end),
-                                 1.0 * ((chg <= -0.3 * sh) & ((win_max - fut_lo) >= 0.7 * sh)),
+                                 1.0 * ((chg <= -0.3 * sh) & ((win_max - fut_end) >= 0.7 * sh)),
                                  np.nan)
-        # 底部反转：在跌 → 未来确实转涨，且从阶段低点反弹 ≥0.7σ√H
+        # 底部反转：在跌 → 未来确实转涨，且从当前价**反弹** ≥0.7σ√H
+        # （原来写 `fut_hi - fut_lo`：那是未来 H 期的振幅，几乎恒 ≥0.7σ√H，
+        #  实测 97.7% 为真 → 这个条件什么都没筛掉；应是"涨上去多少"，以当前价为起点）
         ev["bottom_rev"] = np.where(down & np.isfinite(fut_end),
-                                    1.0 * ((chg >= 0.3 * sh) & ((fut_hi - fut_lo) >= 0.7 * sh)),
+                                    1.0 * ((chg >= 0.3 * sh) & ((fut_hi - base_now) >= 0.7 * sh)),
                                     np.nan)
         # 震荡转上涨：震荡 + 涨够多 + 创窗口新高
         ev["break_up"] = np.where(flat & np.isfinite(fut_end),
@@ -87,7 +111,8 @@ def build_events(d, didx, jidx, W, H, sig_col=0):
         # 上涨衰减：在涨 + 未来转跌（不要求深回撤，衰减比反转轻）
         ev["fade"] = np.where(up & np.isfinite(fut_end),
                               1.0 * (chg <= -0.3 * sh), np.nan)
-    return ev, dict(sd=float(sd), su=float(su), sh=float(sh))
+    return ev, dict(sd=float(sd), su=float(np.nanmedian(su)), sh=float(np.nanmedian(sh)),
+                    su_n=int(np.isfinite(su).sum()), kind="per_row_trailing_sigma")
 
 
 def run(period="w", W=13, H=13, folds=3, seed=0, n_jobs=4, rounds=120, save=True):

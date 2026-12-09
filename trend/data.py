@@ -56,6 +56,14 @@ FEATURE_GROUP = {
 
 FEATURE_ORDER = list(FEATURE_GROUP.keys())
 
+# 特征**定义**版本：42 个特征的算法/口径只要改一处就必须 bump。
+# 它进 `_panel_sig`，保证"改了特征公式"也会让落盘面板失效——
+# 以前签名只比特征**名字**，改口径后面板被静默复用，模型用旧特征训练、推理用新特征（train/serve skew）。
+FEATURE_VERSION = "feat-v2-2026-12"
+
+# "一年"折成多少根 K 线：dd_from_high 用它（周线 250 根 = 4.8 年、月线 = 20 年都是手误）
+LOOK_HIGH = {"d": 250, "w": 52, "m": 12}
+
 
 class TrendData:
     """一个周期（d/w）的趋势面板数据视图。"""
@@ -110,6 +118,11 @@ class TrendData:
                 v = float(row[{"mom": 0, "disp": 1, "up": 2, "amt": 3, "above": 4}[nm]])
                 out[key] = v if np.isfinite(v) else np.nan
         ml = self.p2.mkt_lg
+        # 两条动量必须同量纲：原来 `mkt_mom20` 取的是 mkt 通道的"过去 20 期**平均每期**收益"
+        # （量级 0.001），而 `mkt_mom60` 是"过去 60 期**累计**收益"（量级 0.26），
+        # 同名字段差 20~50 倍，任何"mom20 与 mom60 谁大"的比较都是错的。
+        # 这里统一成累计口径（与 ind_mom20/ind_mom60 一致）。
+        out["mkt_mom20"] = float(ml[i] - ml[i - 20]) if i >= 20 and np.isfinite(ml[i]) else np.nan
         out["mkt_mom60"] = float(ml[i] - ml[i - 60]) if i >= 60 and np.isfinite(ml[i]) else np.nan
         return out
 
@@ -136,11 +149,18 @@ class TrendData:
                 rr = d.Lg[:, mem]
                 r13 = np.full((T, mem.size), np.nan)
                 r13[13:] = rr[13:] - rr[:-13]
+                # 广度 = 上涨成员 / **有数据的成员**。
+                # 原来写 `np.nanmean(r13 > 0, axis=1)`：NaN > 0 得到的是 False 而不是 NaN，
+                # 分母变成"全部成员"，于是行业里大量成员还没上市时广度被系统性压向 0
+                # （实测 2020-03 偏差中位 −12.3pt、最大 −38.9pt，随成员覆盖率单调收敛到 0）。
+                valid = np.isfinite(r13)
+                cnt = valid.sum(axis=1)
+                up = (r13 > 0).sum(axis=1)          # NaN>0 为 False，等价于只数有效里的上涨
+                F["breadth"][:, k] = np.where(cnt > 0, up / np.maximum(cnt, 1), np.nan)
                 with np.errstate(invalid="ignore"):
                     import warnings
                     with warnings.catch_warnings():
                         warnings.simplefilter("ignore", RuntimeWarning)
-                        F["breadth"][:, k] = np.nanmean(r13 > 0, axis=1)
                         F["disp"][:, k] = np.nanstd(r13, axis=1)
         # 强弱 z：excess13 在过去 look 期内的分位
         ex = F["excess13"]
@@ -203,8 +223,10 @@ class TrendData:
                 out["dist_ma%d" % k] = np.where(np.isfinite(ma) & np.isfinite(lp), lp - ma, np.nan)
             else:
                 out["dist_ma%d" % k] = np.full(N, np.nan)
-        # 距离一年高点
-        look = min(250, i + 1)
+        # 距离"一年高点"：按**周期**换算根数（日线 250 / 周线 52 / 月线 12）。
+        # 旧实现固定 250 根：周线 = 4.8 年、月线 = 20 年，与"一年"无关，
+        # 而且和 structure.py（120 根）、path_market.py（已按周期换算）三处口径各不相同。
+        look = min(LOOK_HIGH.get(self.period, 250), i + 1)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
             hi = np.nanmax(d.Lg[i - look + 1:i + 1], axis=0)
@@ -293,8 +315,14 @@ class TrendData:
                     X[:, c_] = ev[name][ok]
                 elif name in inf:
                     X[:, c_] = inf[name][ok]
-                else:
+                elif name in sf:
                     X[:, c_] = sf[name][ok]
+                else:
+                    # 事件库不可用（data/events/ 被清掉、book.ok=False）时 ev 是空 dict，
+                    # 15 个 ev_* 全都不在 mf/ev/inf/sf 里 → 原来直接 KeyError，
+                    # 于是 validate/path_sim/前端所有接口一起 500。这里退化成 NaN（缺失），
+                    # 树模型天然能处理，不该让整条链路崩掉。
+                    X[:, c_] = np.nan
             rows.append(X)
             ys.append(y[ok])
             dts.append(np.full(n_ok, d.dates[i]))

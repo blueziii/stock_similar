@@ -102,7 +102,9 @@ def run(period="w", H=26, stride=3, folds=3, nodes=None, rankfeat=False,
     t0 = time.time()
     td = TrendData(period)
     d = td.d
-    P = td.panel(H=H, stride=stride)
+    # require_label=False：与 path_band / path_quantile 一致。原来用默认 True 会把最近 H 期
+    # 行情整段丢掉（`end = T-H-1`），既浪费最新样本，也让面板无法复用落盘缓存。
+    P = td.panel(H=H, stride=stride, require_label=False)
     X, didx, jidx, dates = P["X"], P["didx"], P["jidx"], P["dates"]
     if rankfeat:
         X = rank_rows(X, didx)
@@ -146,7 +148,12 @@ def run(period="w", H=26, stride=3, folds=3, nodes=None, rankfeat=False,
             p = m.predict(X[te_m])
             a = y[te_m]
             aneu = yneu[te_m]
-            ok = np.isfinite(a)
+            ok = np.isfinite(a) & np.isfinite(p) & np.isfinite(aneu)
+            # ↑ 三列都要有效。原来只检查 a：`aneu = y - Mkt`，当某日有效样本不足 20 时
+            # Mkt 是 NaN → aneu 为 NaN → `nan > 0` 是 False，与 p<=0 的 False 相等，
+            # 于是这些行被**静默算成命中**，ex_hit 系统性偏高。
+            if ok.sum() < 100:
+                continue
             # 绝对水平：模型路径 vs 随机游走
             mae = float(np.mean(np.abs(p[ok] - a[ok])) * 100)
             rw = float(np.mean(np.abs(a[ok])) * 100)
@@ -172,7 +179,15 @@ def run(period="w", H=26, stride=3, folds=3, nodes=None, rankfeat=False,
         ex_all = [x["ex_hit"] for fd in res["folds"] for x in fd["rows"]]
         res["summary"] = dict(ic_mean=float(np.mean(ic_all)) if ic_all else None,
                               ex_hit_mean=float(np.mean(ex_all)) if ex_all else None)
-        print(f"  全节点平均：IC {res['summary']['ic_mean']:+.3f}  超额方向命中 {res['summary']['ex_hit_mean']:.1f}%")
+        # 空 IC 时原来会 `f"{None:+.3f}"` 直接 TypeError（整份探针在收尾一步崩掉）
+        if ic_all:
+            print(f"  全节点平均：IC {res['summary']['ic_mean']:+.3f}  "
+                  f"超额方向命中 {res['summary']['ex_hit_mean']:.1f}%")
+        else:
+            print("  ⚠ 没有任何有效的截面 IC（折/节点都被跳过），不给出结论", flush=True)
+            res["verdict"] = "insufficient：没有有效 IC，不能下结论"
+    else:
+        res["verdict"] = "insufficient：所有折都被跳过（测试起点太早或训练样本不足）"
     if save:
         tag = "rank" if rankfeat else "raw"
         fp = os.path.join(OUT, f"path_neutral_{period}_H{H}_{tag}.json")

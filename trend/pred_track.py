@@ -38,7 +38,15 @@ _KEYS = None
 
 
 def _key(rec):
-    return (rec.get("period"), rec.get("code"), rec.get("as_of"), int(rec.get("H") or 0))
+    """去重键。**必须先把 as_of 规整成普通日期**：周线历史上同时存在 `2026W24` 与
+    `2026-06-12` 两种写法，原来直接拿原串当键，于是同一根 K 线会被记两条、
+    结算时又都归一成同一天 → 重复计入方向命中与误差中位数（实测 n=2、dir_hit=100%）。"""
+    try:
+        from web.engine import iso_from_week
+        as_of = iso_from_week(rec.get("as_of"))
+    except Exception:
+        as_of = rec.get("as_of")
+    return (rec.get("period"), rec.get("code"), as_of, int(rec.get("H") or 0))
 
 
 def _load_keys():
@@ -63,20 +71,48 @@ def _load_keys():
 
 
 def log_prediction(rec):
-    """记录一次预测（同键只保留最新一条）。任何异常都吞掉，绝不影响主流程。"""
+    """记录一次预测。**同键覆盖旧的**（不是"旧的留着、新的丢掉"）。
+
+    去重是为了不让同一 (周期,代码,日期,档位) 在统计里算两条；但模型缓存重建后
+    同一天再出预测时，日志里必须换成本次真正画出来的那条线——原来 `if k in keys: return False`
+    会让旧模型的路径永久留在日志里，此后所有结算都在给一条已经不存在的路径打分
+    （`path_roll.record` 的策略是"后写覆盖前写"，两份日志口径相反）。
+    任何异常都吞掉，绝不影响主流程。
+    """
     try:
         os.makedirs(os.path.dirname(LOG_FP), exist_ok=True)
         with _LOCK:
             keys = _load_keys()
             k = _key(rec)
             if k in keys:
-                return False
+                # 覆盖：整份重写（行数由"键的个数"决定，与请求次数无关，不会膨胀）
+                rows = [r for r in load_log() if _key(r) != k]
+                rows.append(_norm(rec))
+                tmp = LOG_FP + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    for r in rows:
+                        fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+                os.replace(tmp, LOG_FP)
+                _KEYS.clear()
+                _load_keys()
+                return True
             with open(LOG_FP, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
             keys.add(k)
         return True
     except Exception:
         return False
+
+
+def _norm(rec):
+    """写入/重写时把 as_of 统一成普通日期，避免同一根 K 线出现两种写法。"""
+    try:
+        from web.engine import iso_from_week
+        r = dict(rec)
+        r["as_of"] = iso_from_week(r.get("as_of"))
+        return r
+    except Exception:
+        return rec
 
 
 def load_log():
@@ -108,17 +144,23 @@ def _mdd(p):
     return float(np.min(p / peak - 1.0))
 
 
-def evaluate(period=None, recent_n=30, save=True, include_replay=False, td=None):
+def evaluate(period=None, recent_n=30, save=True, include_replay=False, td=None, horizon=None):
     """把已成熟的记录算成误差指标。
 
     include_replay=False（默认）：只结算"线上预测"（`live=True`，即预测时点就是当时最后一根 K 线）。
     历史回放的记录默认排除——那些 as_of 在模型训练集里，误差偏乐观，
     混进来会让"最近 N 条是不是变差了"这个判断失真。
+
+    horizon：只结算该档位。同一个 as_of 在 d/w/m × 4 个档位上各记一条，
+    按条数加权会让"方向命中"主要由用户点了哪些档位决定（各 horizon 难度差极大：
+    实测 3~5 步 MAE 0.05、14~26 步 0.16）。页面现在会把它正在看的档位传进来。
     """
     from trend.data import TrendData
     rows = load_log()
     if period:
         rows = [r for r in rows if r.get("period") == period]
+    if horizon:
+        rows = [r for r in rows if int(r.get("H") or 0) == int(horizon)]
     n_all = len(rows)
     n_replay = 0
     if not include_replay:
@@ -149,6 +191,10 @@ def evaluate(period=None, recent_n=30, save=True, include_replay=False, td=None)
         i = int(r.get("as_of_index") or -1)
         if i < 0 or i + H >= d.T:          # 还没走满 → 未成熟
             continue
+        # 下标必须仍然指向当时那一天：缓存重建（换数据源/截断历史）后下标会整体错位，
+        # 只凭下标结算会静默算到另一天上。日志里存了 as_of，一行校验就能挡住。
+        if str(r.get("as_of")) and str(d.dates[i]) != str(r.get("as_of")):
+            continue
         p0 = float(r.get("p0") or 0) or float(np.exp(d.Lg[i, j]))
         path = np.array([float(q) for q in (r.get("path") or [])], dtype=float)
         if path.size < 3:
@@ -164,10 +210,17 @@ def evaluate(period=None, recent_n=30, save=True, include_replay=False, td=None)
         mae = float(np.mean(np.abs(pv - av)) / p0 * 100)
         pred_ret = pv[-1] / p0 - 1
         act_ret = av[-1] / p0 - 1
+        # 方向口径：优先用**骨架**（模型逐期增量累加）判"模型看涨/看跌"。
+        # medoid 的终点还叠了一条随机残差路径，符号近随机；拿它统计方向命中，
+        # 等于把"残差恰好怎么抽"算进方向能力，与 path_sim 文档"medoid 不是点预测"自相矛盾。
+        skel = np.array([float(v) for v in (r.get("skel") or [])], dtype=float)
+        dir_pred = (float(skel[-1] / p0 - 1) if skel.size >= 2 and np.isfinite(skel[-1])
+                    else pred_ret)
         items.append(dict(period=r.get("period"), code=code, as_of=r.get("as_of"), H=H,
                           ts=r.get("ts"), stage=r.get("stage"),
                           end_err=round(end_err, 2), mae=round(mae, 2),
-                          dir_ok=bool(np.sign(pred_ret) == np.sign(act_ret)),
+                          dir_ok=bool(np.sign(dir_pred) == np.sign(act_ret)),
+                          dir_ok_medoid=bool(np.sign(pred_ret) == np.sign(act_ret)),
                           pred_ret=round(pred_ret * 100, 2), act_ret=round(act_ret * 100, 2),
                           mdd_err=round(abs(_mdd(pv) - _mdd(av)) * 100, 2)))
 
@@ -178,6 +231,9 @@ def evaluate(period=None, recent_n=30, save=True, include_replay=False, td=None)
                     end_err_med=round(float(np.median([x["end_err"] for x in sub])), 2),
                     mae_med=round(float(np.median([x["mae"] for x in sub])), 2),
                     dir_hit=round(float(np.mean([x["dir_ok"] for x in sub])) * 100, 1),
+                    # 同一批样本上"用 medoid 终点判方向"的命中率，只作对照（会被残差抽签稀释）
+                    dir_hit_medoid=round(float(np.mean([x.get("dir_ok_medoid", x["dir_ok"])
+                                                       for x in sub])) * 100, 1),
                     mdd_err_med=round(float(np.median([x["mdd_err"] for x in sub])), 2))
 
     items.sort(key=lambda x: str(x.get("as_of")))
@@ -284,7 +340,9 @@ def evaluate_roll(recent_n=30, save=True, td=None):
                 mf, nf = mae(r.get("final"))
                 mn, nn = mae(r.get("prev_new"))
                 mi, ni = mae(r.get("inherited"))
-                if mf is None or nf < 3:
+                # 至少要走过 5 期才参与比较：只走 3 期的快照误差天然小得多，
+                # 混进来会让"最近 N 条更好"变成"最近 N 条走得更短"（误差随 horizon 单调增）。
+                if mf is None or nf < 5:
                     continue
                 items.append(dict(period=period, code=code2, as_of=as_of, n=nf,
                                   w=r.get("w"), dev=r.get("dev_pct"),
@@ -297,13 +355,18 @@ def evaluate_roll(recent_n=30, save=True, td=None):
     def agg(sub):
         if not sub:
             return {}
+        # 三列必须在**同一批样本**上求均值：`mae_final` 原来对全部 sub 求均值、
+        # `mae_new/mae_old` 只对 both 子集求，页面再拿它们相除算"继承让误差降低 X%"，
+        # 分子分母不是一批人（实测：页面 2.4%，同分母重算 7.7%）。
         both = [x for x in sub if x["mae_new"] is not None and x["mae_old"] is not None]
         return dict(n=len(sub),
-                    mae_final=round(float(np.mean([x["mae_final"] for x in sub])), 5),
+                    mae_final=round(float(np.mean([x["mae_final"] for x in both])), 5)
+                    if both else None,
                     mae_new=round(float(np.mean([x["mae_new"] for x in both])), 5) if both else None,
                     mae_old=round(float(np.mean([x["mae_old"] for x in both])), 5) if both else None,
                     final_beats_new=round(float(np.mean([x["mae_final"] < x["mae_new"] for x in both])) * 100, 1) if both else None,
-                    n_both=len(both))
+                    n_both=len(both),
+                    n_steps_med=int(np.median([x["n"] for x in both])) if both else None)
     items.sort(key=lambda x: str(x["as_of"]))
     res = dict(n=len(items), all=agg(items), recent=agg(items[-recent_n:]),
                recent_n=min(recent_n, len(items)),

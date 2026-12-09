@@ -131,9 +131,14 @@ def fill_actuals(path, p2):
         r.evaluated = True
         n += 1
     if n:
-        with open(path, "w", encoding="utf-8") as f:
+        # 先写 .tmp 再 os.replace：这是**唯一的证据文件**（页面的可信度/案例跨度/最近误差，
+        # 以及 calibration_v2 / risk_v2 / incr_v2 / rollcal_v2 / backtest_v2 五个产物都从它派生）。
+        # 原来直接 open(path,"w") 先清空再逐条写：中断/磁盘满就是整份报废、无法恢复。
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             for r in recs:
                 f.write(r.to_json() + "\n")
+        os.replace(tmp, path)
     return n
 
 
@@ -300,14 +305,21 @@ def _run_chunk(args):
     period, W, tasks, top, wmode, seed = args
     p2 = P2Data(period)                      # 每个进程各建一次（周线约 3~4s）
     out = []
+    skipped = []
     rng = np.random.default_rng(seed)
     for (as_of, code) in tasks:
         try:
             rec = predict(p2, code, as_of=as_of, W=W, top=top, wmode=wmode, rng=rng)
             out.append(rec.to_json())
-        except Exception:
+        except Exception as e:
+            # 静默 continue 会让"能算出结果的股票"悄悄变成样本，
+            # 而失败的多是历史短/形态不典型/停牌的票——有系统性偏差且没人知道。
+            # 这里记录原因，run() 会把它打印出来并与任务数对账。
+            skipped.append((code, int(as_of), repr(e)[:80]))
             continue
-    return out
+    if skipped:
+        print(f"  [分片] 跳过 {len(skipped)} 个任务，前 3 例：{skipped[:3]}", flush=True)
+    return out, skipped
 
 
 def run(n_dates=8, n_stocks=120, period="w", W=None, seed=2024, reuse=True, jobs=1):
@@ -326,6 +338,11 @@ def run(n_dates=8, n_stocks=120, period="w", W=None, seed=2024, reuse=True, jobs
 
     rng = np.random.default_rng(seed)
     codes = [c for c in p2.d.codes if not c.startswith("bj")]
+    # 历史门槛**按周期换算**：原来写死"至少 120 根、且首根在 i-60 之前"，
+    # 而月线全样本只有 96 个月 → 任何股票都过不了 120 根 → `待预测 0 条`，
+    # 月线验收永远是"样本不足 0 条"（不报错，看起来像"数据不够"）。
+    min_bars = {"d": 120, "w": 60, "m": 24}.get(period, 60)
+    warm = max(12, 2 * int(W))
     # ---- 先把所有待预测任务摊平，再按 jobs 切片（多进程时 CPU 能吃满）----
     tasks = []
     for i in dates:
@@ -338,7 +355,7 @@ def run(n_dates=8, n_stocks=120, period="w", W=None, seed=2024, reuse=True, jobs
             if not np.isfinite(d.Lg[i, j]) or not np.isfinite(d.Lg[i + W, j]):
                 continue
             ok = np.where(np.isfinite(d.Lg[:, j]))[0]
-            if len(ok) < 120 or ok[0] > i - 60:
+            if len(ok) < min_bars or ok[0] > i - warm:
                 continue
             pool.append(c)
         rng.shuffle(pool)
@@ -363,14 +380,23 @@ def run(n_dates=8, n_stocks=120, period="w", W=None, seed=2024, reuse=True, jobs
                 outs = pool_.map(_run_chunk, args)
 
     done = 0
+    all_skipped = []
     with open(path, "a", encoding="utf-8") as f:
-        for k, lines in enumerate(outs):
+        for k, (lines, skipped) in enumerate(outs):
+            all_skipped += skipped
             for s in lines:
                 f.write(s + "\n")
             done += len(lines)
             print(f"  分片 {k+1}/{len(outs)} 写入 {len(lines)} 条，"
                   f"累计 {time.time()-t0:.0f}s", flush=True)
     fail = len(tasks) - done
+    if fail:
+        # 这个数字以前算出来就没人用：样本缺失是**有系统性偏**的（失败的多是历史短/停牌/次新），
+        # 而所有下游验收（MAE / 覆盖率 / BSS）都建立在这份快照上，必须让人看见缺了多少。
+        print(f"⚠ 有 {fail}/{len(tasks)} 个任务没出结果（{100.0*fail/max(1,len(tasks)):.1f}%），"
+              f"样本因此偏向「能算出结果」的股票", flush=True)
+        for s in all_skipped[:5]:
+            print(f"    例：{s[0]} @ 下标{s[1]}：{s[2]}", flush=True)
     nfill = fill_actuals(path, p2)
     print(f"回填真值 {nfill} 条 → 快照可直接用于校准（python -m prediction_v2.calibrate）")
     recs = read_jsonl(path)

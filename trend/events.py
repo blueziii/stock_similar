@@ -24,7 +24,11 @@ ROOT = os.path.dirname(HERE)
 EVENT_DIR = os.path.join(ROOT, "data", "events")
 BOOK_CACHE = os.path.join(EVENT_DIR, "_book.pkl")
 # 落盘缓存的口径版本：特征定义变了就 bump
-BOOK_VERSION = "evbook-v1"
+# 解析口径版本：建库逻辑（去重/折叠/特征定义）一改就必须 bump，
+# 否则进程内单例与 data/events/_book.pkl 都会继续用旧口径，
+# 而 path_predict 的 events_sig（文件大小+mtime）不会变 → 模型还会拿旧事件特征重建。
+# v2：同一份公告的多行折叠成一条（业绩预告里 38.8% 的行是重复记录）。
+BOOK_VERSION = "evbook-v2"
 
 TYPE_ID = {"业绩预告": 0, "减持": 1, "增持": 2, "回购": 3, "解禁": 4,
            "合同": 5, "重组": 6, "诉讼": 7, "问询": 8}
@@ -92,8 +96,41 @@ class EventBook:
                     r["type"] = t
                     n_raw += 1
                     tmp.setdefault(_code6(r.get("code6")), []).append(r)
+        n_dup = 0
         for c, rows in tmp.items():
-            rows.sort(key=lambda x: x["ann_date"])
+            rows.sort(key=lambda x: (x["ann_date"], str(x.get("report_date") or "")))
+            # **一条公告 = 一个事件**：源头（东财/巨潮）对同一份公告会按不同类型/指标返回多行
+            # （业绩预告里 38.8% 的行是这种重复：10528 组、组内公告日完全相同，
+            #  其中 1769 组同日同时有 +1 与 −1），原来逐行累加会把一次公告算成好几次、
+            # 正负还会互相抵消（ev_net90 直接归零）。
+            # 折叠规则：方向取 Σ(sign·strength) 的符号（真矛盾就记 0 = 不确定，不编方向），
+            # 强度取组内最大值，类别取强度最大的那一行（保证 ev_*90 的"次数"不重复计）。
+            out = []
+            i = 0
+            n = len(rows)
+            while i < n:
+                key = (str(rows[i].get("report_date") or ""), rows[i]["ann_date"])
+                j = i + 1
+                while j < n and (str(rows[j].get("report_date") or ""), rows[j]["ann_date"]) == key:
+                    j += 1
+                grp = rows[i:j]
+                if len(grp) == 1:
+                    out.append(grp[0])
+                else:
+                    n_dup += len(grp) - 1
+                    net = sum(float(x.get("sign", 0) or 0) * float(x.get("strength") or 0)
+                              for x in grp)
+                    main = max(grp, key=lambda x: abs(float(x.get("strength") or 0)))
+                    out.append(dict(type=main["type"], ann_date=main["ann_date"],
+                                    report_date=main.get("report_date"),
+                                    sign=(1.0 if net > 1e-9 else (-1.0 if net < -1e-9 else 0.0)),
+                                    strength=(max(float(x.get("strength") or 0) for x in grp)
+                                              if abs(net) > 1e-9 else 0.0),
+                                    collapsed=len(grp)))
+                i = j
+            tmp[c] = out
+        self.n_collapsed = n_dup
+        for c, rows in tmp.items():
             self.d[c] = dict(
                 days=np.array([_d2i(x["ann_date"]) for x in rows], dtype=np.int32),
                 sign=np.array([float(x.get("sign", TYPE_SIGN.get(x["type"], 0)) or 0) for x in rows]),
@@ -105,7 +142,13 @@ class EventBook:
 
     def features(self, code, as_of_date):
         z = dict.fromkeys(FEATURES, 0.0)
-        z["ev_days"] = 999.0
+        # 计数类特征用 0 表示"这段时间没有事件"，是对的；但"距上一次事件多少天"、
+        # "上一次事件的符号/强度"在没有事件时是**未知**，不是 0 —— 原来用 999 当哨兵，
+        # 而 ev_days 的真实取值最大能到 2900+（8 年），999 与"三四年前有过事件"无法区分。
+        # 改成 NaN（树模型原生支持缺失），ev_last_sign/ev_last_str 同理。
+        z["ev_days"] = np.nan
+        z["ev_last_sign"] = np.nan
+        z["ev_last_str"] = np.nan
         if not self.ok:
             return z
         e = self.d.get(_code6(code))
@@ -135,6 +178,7 @@ class EventBook:
 
 
 _book = None
+_book_sig = None
 _lock = threading.Lock()
 
 
@@ -165,19 +209,20 @@ def get_book(files=None):
     但每次重启都要重付，页面第一请求就得等它。所以把解析结果按文件指纹落到
     `data/events/_book.pkl`（约 20MB），重启时秒读；文件一变指纹就变，自动重建。
     """
-    global _book
-    if _book is not None:
+    global _book, _book_sig
+    sig = _files_sig(files)                    # 4 次 stat，可以每次都算
+    if _book is not None and _book_sig == sig:
         return _book
     with _lock:                                # 并发首访只建一次
-        if _book is not None:
+        if _book is not None and _book_sig == sig:
             return _book
-        sig = _files_sig(files)
         if os.path.exists(BOOK_CACHE):
             try:
                 import joblib
                 obj = joblib.load(BOOK_CACHE)
                 if obj.get("sig") == sig and obj.get("version") == BOOK_VERSION:
                     _book = _from_payload(obj["d"], obj.get("n_events"))
+                    _book_sig = sig
                     return _book
             except Exception:
                 pass
@@ -190,4 +235,5 @@ def get_book(files=None):
         except Exception:
             pass
         _book = b
+        _book_sig = sig
         return _book

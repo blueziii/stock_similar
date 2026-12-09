@@ -91,17 +91,14 @@ def own_history_risk(d, j, i, W, n_win=20):
             "n_own": len(vols)}
 
 
-def ewma_vol(d, j, i, W, lam=0.94, look=250):
-    """EWMA 波动率基准（λ=0.94，RiskMetrics 口径），折算到 W 期尺度。"""
-    seg = d.Lg[max(0, i - look):i + 1, j].astype(np.float64)
-    r = np.diff(seg)
-    r = r[np.isfinite(r)]
-    if len(r) < 30:
-        return np.nan
-    var = float(np.var(r[:20]))
-    for x in r[20:]:
-        var = lam * var + (1 - lam) * float(x) ** 2
-    return float(np.sqrt(var) * np.sqrt(W) * 100.0)
+def ewma_vol(d, j, i, W, lam=None, look=250):
+    """EWMA 波动率基准，按**周期**取 λ（见 baseline.LAM_BY_PERIOD），折算到 W 期尺度。
+
+    这份实现与 `baseline.ewma_vol` 是同口径的重复代码（审计 #18 已记录"三份实现"）；
+    这里直接转调 baseline，避免两处 λ 再走偏。
+    """
+    from prediction_v2.baseline import ewma_vol as _ew
+    return _ew(d, j, i, W, lam=lam, look=look)
 
 
 def predict(p2, code, as_of=None, W=None, top=30, wmode="heavy",
@@ -154,15 +151,15 @@ def predict(p2, code, as_of=None, W=None, top=30, wmode="heavy",
         raise ValueError("候选片段不足（严格口径下需要更多历史）")
 
     rs, ms, ss = np.array(rs), np.array(ms), np.array(ss)
-    eps = rs - ms - ss
+    eps = np.expm1(np.log1p(rs / 100.0) - np.log1p(ms / 100.0) - np.log1p(ss / 100.0)) * 100.0
 
     m_hat = float(np.median(ms))
     same = np.array([s for s, c in zip(ss, cs)
                      if int(p2.k_of[d.idx[c]]) == k_t])
     if k_t >= 0 and len(same) >= MIN_IND_CANDS:
-        s_hat, s_pool, ind_src = float(np.median(same)), same, "same_industry"
+        s_hat, s_pool, ind_src, s_shrink = float(np.median(same)), same, "same_industry", 1.0
     else:
-        s_hat, s_pool, ind_src = 0.5 * float(np.median(ss)), ss, "all_shrunk"
+        s_hat, s_pool, ind_src, s_shrink = 0.5 * float(np.median(ss)), ss, "all_shrunk", 0.5
     e_hat = float(np.median(eps))
 
     beta, gamma, n_win = p2.exposures(j, as_of, W)
@@ -171,17 +168,19 @@ def predict(p2, code, as_of=None, W=None, top=30, wmode="heavy",
 
     pred = beta * m_hat + gamma * s_hat + e_hat
 
+    # 行业段被收缩时，联合分布里必须用同一个系数：否则点预测的行业敞口只有分布里的一半，
+    # `pred_industry` 与 p10/p90 自相矛盾（98% 的请求都走 all_shrunk 这条路径）。
+    gamma_eff = gamma * s_shrink
+
     # ---- 区间 / 概率 / 风险 ----
     # 关键：按**同一条候选片段**把三段加起来（联合抽样），而不是三个分量各自独立抽。
     # 独立抽样等于假设市场/行业/个股不相关，方差被系统性低估，
     # 实测（v2.2 前一版）日线 60 天的 p10~p90 只覆盖 69%，而标称是 80%。
-    tot_j = beta * ms + gamma * ss + eps
-    if len(tot_j) >= 10:
-        mm = rng.choice(tot_j, N_BOOT, replace=True)
-    else:                                   # 退化路径：分量独立抽
-        mm = (beta * rng.choice(ms, N_BOOT, replace=True)
-              + gamma * rng.choice(s_pool, N_BOOT, replace=True)
-              + rng.choice(eps, N_BOOT, replace=True))
+    tot_j = beta * ms + gamma_eff * ss + eps
+    # 上面已经 `if len(rs) < 10: raise`，而 tot_j 长度恒等于 len(rs)，
+    # 所以"分量独立抽"的退化分支永远走不到（原来留着还配了一段"方差被低估"的注释，
+    # 让维护者以为有两条路径）。这里只保留联合抽样这一条。
+    mm = rng.choice(tot_j, N_BOOT, replace=True)
     tot = mm
     # 中心对齐：三段各自的中位相加 = 点预测，但「和的中位」不等于「中位之和」（分量右偏），
     # 直接把联合分布的区间挂在点预测上，避免出现「点预测 +9.7% 但区间中位 +16%」这种自相矛盾。

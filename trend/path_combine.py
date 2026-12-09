@@ -135,19 +135,29 @@ def run(period="w", H=26, stride=3, folds=3, seed=0, n_jobs=6, save=True):
             ir = _iso_fit(p_cal, a_cal)
             pred["E"][:, ci_] = ir.predict(p_te) if ir is not None else p_te
             pred["D"][:, ci_] = p_te        # 市场项为 0，D == C（市场未通过验收）
-        # A 随机游走
+        # A 随机游走；B 仅大盘。
+        # 注意：模型学的是**超额**（个股 − 大盘），而"仅大盘"意味着超额恒为 0，
+        # 所以 B 与 A 在数值上必然完全相同（同理 D 与 C：市场项没通过验收，等于不加）。
+        # 原来把它们打印成五个不同的模型，读者会以为"加了大盘项有信息"。这里明确标出。
         pred["A"][:] = 0.0
 
         row = {}
+        # 评估口径统一到**超额**：预测是超额，实际也必须先减掉大盘。
+        # 原来 `am = actual`（绝对收益），于是 C 的 MAE 里混进了"这只票本身涨了多少"，
+        # 与 A（超额=0）不可比，`skill_vs_A` 等于拿超额模型去打绝对基线。
+        ex_act = actual - np.array([Mkt[k][te_m] for k in nodes]).T
         for g in "ABCDE":
-            pm, am = pred[g], actual
+            pm = pred[g]
+            am = ex_act
             ep_mae = _mae(pm[:, -1], am[:, -1])
             full = float(np.nanmean([_mae(pm[:, j], am[:, j]) for j in range(pm.shape[1])]))
             row[g] = dict(endpoint_mae=ep_mae, fullpath_mae=full,
                           hit=_hit(pm[:, -1], am[:, -1]),
-                          ex_hit=_hit(pm[:, -1], am[:, -1] - Mkt[nodes[-1]][te_m]),
+                          ex_hit=_hit(pm[:, -1], am[:, -1]),
                           ic=xsec_ic(pm[:, -1], am[:, -1], didx[te_m])[0],
                           turn=_turn_recall(pm, am))
+        # 参照：绝对收益口径的零漂移 MAE（只说明"超额 vs 绝对"差多少，不参与 skill）
+        row["A"]["abs_mae"] = _mae(np.zeros_like(actual[:, -1]), actual[:, -1])
         for g in "BCDE":
             row[g]["skill_vs_A"] = (1 - row[g]["fullpath_mae"] / row["A"]["fullpath_mae"]) * 100
         res["folds"].append(dict(fold=f + 1, test_dates=[te_dates[0], te_dates[-1]],
@@ -155,8 +165,9 @@ def run(period="w", H=26, stride=3, folds=3, seed=0, n_jobs=6, save=True):
         print(f"\n折 {f+1}（{te_dates[0]} ~ {te_dates[-1]}）")
         print(f"  {'组':<4}{'终点MAE':>9}{'全路径MAE':>11}{'方向命中':>9}{'超额命中':>9}"
               f"{'RankIC':>8}{'转折识别':>9}{'Skill/A':>9}")
-        for g, nm in (("A", "随机游走"), ("B", "仅大盘"), ("C", "仅超额"),
-                      ("D", "大盘+超额"), ("E", "D+分数标定")):
+        for g, nm in (("A", "随机游走(超额=0)"), ("B", "仅大盘(超额=0，与 A 同值)"),
+                      ("C", "仅超额"), ("D", "大盘+超额(市场项未过验收 → = C)"),
+                      ("E", "D+分数标定")):
             r = row[g]
             print(f"  {g:<4}{r['endpoint_mae']:>9.2f}{r['fullpath_mae']:>11.2f}"
                   f"{r['hit']:>8.1f}%{r['ex_hit']:>8.1f}%{r['ic']:>8.3f}{r['turn']:>8.1f}%"

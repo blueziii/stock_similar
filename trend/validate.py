@@ -55,14 +55,19 @@ def block_boot_ci(metric_fn, y, p1, p0, didx, L=2, n_boot=200, seed=7):
     if nb < 5:
         return np.nan, np.nan, np.nan
     rng = np.random.default_rng(seed)
+    idx_of = {u: np.flatnonzero(didx == u) for u in uniq}
     vals = []
     for _ in range(n_boot):
         picks = []
         while len(picks) < nb:
             st = int(rng.integers(0, nb))
             picks += [uniq[(st + k) % nb] for k in range(L)]
-        sel = np.isin(didx, picks[:nb])
-        if sel.sum() < 200:
+        # 重复抽中的块必须**重复计入**。原来用 `np.isin(didx, picks)` 只做了集合判断，
+        # 等于每次重抽都"随机丢掉一部分块"，抽样方差被低估（实测 CI 只有正确口径的 78%），
+        # 而"ABC 相对 A 有没有增量"的唯一硬判据就是这个 CI。
+        # 同一 bug 在 trend/path_market.py 里已经按 `np.concatenate` 修过，这里是它的副本。
+        sel = np.concatenate([idx_of[p] for p in picks[:nb]] if nb else [np.array([], dtype=int)])
+        if sel.size < 200:
             continue
         try:
             vals.append(metric_fn(y[sel], p1[sel]) - metric_fn(y[sel], p0[sel]))

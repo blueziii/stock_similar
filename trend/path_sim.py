@@ -51,6 +51,7 @@ import sys
 import time
 import hashlib
 import argparse
+import threading
 import warnings
 
 import numpy as np
@@ -72,13 +73,16 @@ SIM_MAX_BIN = 64
 # 缓存口径版本：eps 定义、骨架训练方式、块长统计口径、抽样方式任一改动都要 bump
 # v3.1：训练目标补回"同日全市场截面去均值"（v3.0 漏掉，骨架会带上市场漂移）
 # v3.2：产物里增加 params（stride/采样上限/折数…），签名改为覆盖全部输入
-SIM_VERSION = "sim-v3.2-2026-12"
+# v3.3：残差池中心化（去掉模型样本外偏差造成的 +2.6%~3.2% 假漂移，见 eps_bias 字段）
+SIM_VERSION = "sim-v3.3-2026-12"
 # 折数 N_BLOCKS 定义在 path_predict（分类器折要用同一份），这里从那里导入
 # 筛选后残差池的最小行数；不足就明确"当时没有足够成熟样本"
 MIN_POOL = 500
 # 条件化抽样时每个格子至少要有的行数
 MIN_CELL = 3000
 MIN_CELL_BY_MOM = 5000
+# 建面板时要求的最少历史根数：**按周期给常数**（不要依赖 H，否则同一周期会生成多份 170MB 面板）
+PANEL_MIN_HIST = {"d": 40, "w": 40, "m": 24}
 
 
 def sim_predict(m, X):
@@ -106,20 +110,29 @@ def build_params(period, H, stride, n_blocks, seed, max_train_rows, max_pool_row
 
 
 def cache_payload(td, params):
-    """决定缓存能否复用的全部输入（字符串形式，同时存进 pkl 便于诊断）。"""
-    from trend import ENGINE_VERSION
-    p = params
+    """决定缓存能否复用的全部输入（字符串形式，同时存进 pkl 便于诊断）。
+
+    全部走 `p.get(..., 缺省)`：旧格式/半成品的 `params` 应当被判成"签名不一致 → 重建"，
+    而不是在这里抛 KeyError（那会让 `/api/trend/path` 直接 500，整站趋势功能不可用）。
+    """
+    from trend import ENGINE_VERSION as _EV
+    p = params or {}
+
+    def g(k, d="-"):
+        v = p.get(k, d)
+        return str(d if v is None else v)
+
     return "|".join([
-        SIM_VERSION, ENGINE_VERSION, p["period"], str(p["H"]),
+        SIM_VERSION, _EV, g("period"), g("H"),
         ",".join(FEATURE_ORDER),
         data_sig(td),                       # 行情
         events_sig(),                       # 事件文件（原来漏了）
-        "stride=%d" % p["stride"],          # 采样步长（原来漏了）
-        "nb=%d" % p["n_blocks"], "blk=%s" % (tuple(p["blocks"]),),
+        "stride=%s" % g("stride"),          # 采样步长（原来漏了）
+        "nb=%s" % g("n_blocks"), "blk=%s" % (tuple(p.get("blocks") or ()),),
         "rounds=%d" % SIM_ROUNDS, "eta=%s" % SIM_ETA, "max_bin=%d" % SIM_MAX_BIN,
-        "seed=%d" % p["seed"],
-        "max_train=%d" % p["max_train_rows"],   # 采样上限（原来漏了）
-        "max_pool=%d" % p["max_pool_rows"],     # 采样上限（原来漏了）
+        "seed=%s" % g("seed"),
+        "max_train=%s" % g("max_train_rows"),   # 采样上限（原来漏了）
+        "max_pool=%s" % g("max_pool_rows"),     # 采样上限（原来漏了）
     ])
 
 
@@ -134,9 +147,17 @@ def cache_ok(b, td, H=None):
     p = b.get("params")
     if not isinstance(p, dict):
         return False, "缓存没有参数记录（旧格式，需重建）"
-    if H is not None and int(p.get("H", -1)) != int(H):
-        return False, "档位不一致（缓存 H=%s）" % p.get("H")
-    if b.get("sig") != cache_sig(td, p):
+    if H is not None:
+        try:
+            if int(p.get("H", -1)) != int(H):
+                return False, "档位不一致（缓存 H=%s）" % p.get("H")
+        except (TypeError, ValueError):
+            return False, "缓存档位字段坏了（H=%r）" % (p.get("H"),)
+    try:
+        ok_sig = b.get("sig") == cache_sig(td, p)
+    except Exception as e:                 # 参数残缺 → 一律判"需重建"，不抛给调用方
+        return False, "签名无法比对（%r）" % (e,)
+    if not ok_sig:
         return False, "签名不一致（行情/事件/特征/参数/版本变过）"
     for k in ("reg", "eps", "pool_didx", "vol", "pmom", "blocks"):
         if k not in b:
@@ -252,7 +273,10 @@ def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True,
     if stride is None:
         stride = {"d": 10, "w": 3, "m": 1}.get(period, 3)
     nb = int(n_blocks or N_BLOCKS.get(period, 3))
-    mh = min(80, max(40, H))
+    # 面板里的 X 与 H 无关（Y 由本模块自己按 Lg 算），所以 min_hist 也**不能**依赖 H：
+    # 原来写 `mh = min(80, max(40, H))`，而 mh 进了 `_panel_sig`，于是 H=5/20/60/120
+    # 各生成一份 170MB 的面板（注释还写着"共用一份"）。这里固定成每周期一个常数。
+    mh = PANEL_MIN_HIST.get(period, 40)
     # 面板里的 X 与 H 无关（Y 由本模块自己按 Lg 算），同一周期固定用一个面板号，
     # 这样日线 5/20/60/120 共用一份面板（建一次 40~60s），path_band 也共用同一份。
     # require_label=False：不要求当期标签已成熟，否则面板会被 panel_H 截断，
@@ -277,7 +301,17 @@ def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True,
         Y[t] = y - M_all[pos_of, t - 1]                      # 截面超额（与残差同口径）
 
     # ---- walk-forward 切分：第 0 段只做初始训练，第 1..nb 段出样本外残差 ----
-    cuts = np.array_split(uidx, nb + 1)
+    # 折边界默认按"当前样本等分"（`np.array_split`）：这意味着新数据一到，所有边界整体右移，
+    # 同一个历史 as_of 可能落进**另一折**、用另一套折模型与残差池 → 页面上的紫线会变。
+    # 想让它以后不再变，把 SIM_FOLD_ANCHOR=fixed：改为"从样本起点按固定折长切"，
+    # 于是历史时点所属的折永远不变（代价：随着数据增长折数会变多，缓存仍要重建）。
+    _anchor = os.environ.get("SIM_FOLD_ANCHOR", "frac").lower()
+    if _anchor == "fixed":
+        _L = max(1, len(uidx) // (nb + 1))
+        cuts = [uidx[i * _L:min((i + 1) * _L, len(uidx))] for i in range(nb + 1)]
+        cuts = [c if c.size else np.array([uidx[-1]]) for c in cuts]
+    else:
+        cuts = np.array_split(uidx, nb + 1)
     segs = []
     for b in range(1, nb + 1):
         lo = int(cuts[b][0])
@@ -297,8 +331,11 @@ def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True,
         tr = (didx + H <= sg["start"])
         tr_idx = np.where(tr)[0]
         if tr_idx.size > max_train_rows:
-            tr_idx = rng.choice(tr_idx, size=max_train_rows, replace=False)
-            tr_idx.sort()
+            # 抽样时保留**最近**的那一段（行按 (时点, 股票) 排好序，取尾部即可），
+            # 原来的 `rng.choice(..., replace=False)` 是均匀随机抽：既不是注释说的"全部"，
+            # 也会把"最近期"随机丢掉，与"让模型吃到最新行情"的目的相反；
+            # 而且 reg_causal_from 由抽样后的最大 didx 决定，重抽一次因果边界就跳。
+            tr_idx = tr_idx[-int(max_train_rows):]
         tr_m = np.zeros(len(didx), dtype=bool)
         tr_m[tr_idx] = True
         pool = (didx >= sg["start"]) & (didx < sg["end"]) & (didx + H < d.T)
@@ -358,6 +395,14 @@ def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True,
     eps = act - mu
     keep = np.isfinite(eps).all(axis=1)
     eps = eps[keep].astype(np.float32)
+    # **残差必须中心化再重抽样**：eps 是"实际单期超额 − 该折模型预测"，
+    # 而模型在样本外系统性偏低（实测 mean(eps) 单期 +0.12%~+0.20%，t 值 21~28），
+    # 于是 mean(eps) = −mean(模型偏差)。不中心化就等于把这段偏差当成"随机起伏"
+    # 原样加回每一条路径：26 期累积 +2.6%~+3.2% 的假漂移，
+    # 表现为"最有可能的样子"（medoid）系统性高于同一份输出里的骨架（trend_path），
+    # 且 H 越大越明显。见 docs/audit-2026-12-09.md P2。
+    eps_bias = eps.mean(axis=0)
+    eps = (eps - eps_bias).astype(np.float32)
     pool_didx = i_all[keep].astype(np.int32)
     pool_rows = pool_idx_all[keep]
     if eps.shape[0] < MIN_POOL:
@@ -373,8 +418,9 @@ def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True,
     tr_all = (didx + H < d.T)
     tr_all_idx = np.where(tr_all)[0]
     if tr_all_idx.size > max_train_rows:
-        tr_all_idx = rng.choice(tr_all_idx, size=max_train_rows, replace=False)
-        tr_all_idx.sort()
+        # 同上：保留最近的一段，而不是均匀随机抽（那会把"最近行情"一起随机丢掉，
+        # 与注释"让模型吃到最新行情"相反，也会让 reg_causal_from 随抽样漂移）
+        tr_all_idx = tr_all_idx[-int(max_train_rows):]
     tr_all_m = np.zeros(len(didx), dtype=bool)
     tr_all_m[tr_all_idx] = True
     reg_final, _ = _train_nodes(X, Y, tr_all_m, H, seed, n_jobs, verbose, tag="最终 ")
@@ -401,6 +447,7 @@ def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True,
                reg_causal_at=reg_causal_at,
                blocks=block_models,           # 历史 as_of 用：当时可用的模型
                eps=eps, pool_didx=pool_didx, vol=vol, pmom=pmom,
+               eps_bias=[float(v) for v in eps_bias],   # 中心化时减掉的逐期均值（诊断用）
                block=choice["best"], block_evidence=choice["evidence"],
                pool_span=[str(d.dates[int(pool_didx.min())]),
                           str(d.dates[int(pool_didx.max())])],
@@ -443,6 +490,10 @@ def _choose_block(eps, blocks, seed=0, n_sim=400):
     """块长选择：重抽样后的 AC(1) / AC(|r|) 应最接近真实残差（都是按行统计后取平均）。"""
     rng = np.random.default_rng(seed)
     n, H = eps.shape
+    # 块长不能 >= H：那样 `integers(0, max(1, H-L+1))` 恒取 0（只剩"行首 H 个值"），
+    # 块内起点失去随机性，"用 AC 比较块长"这件事本身也就没有证据了
+    # （现网 m_H3 选了 block=8、m_H6 也选了 8、m_H1 选了 2）。
+    blocks = [int(L) for L in blocks if int(L) < int(H)] or [max(1, min(int(H) - 1, 2))]
     real_ac1 = _ac1_rows(eps)
     real_acr = _ac1_rows(np.abs(eps))
     if not np.isfinite(real_ac1) or not np.isfinite(real_acr):
@@ -487,10 +538,18 @@ def _models_for(b, i):
         return None, "缓存里没有折模型（旧格式），请重建"
     live_from = int(b.get("reg_causal_from") or 0)
     if live_from and i >= live_from:
-        return b.get("reg") or {}, "最终模型（训练到 %s）" % b.get("reg_causal_at", "")
+        reg = b.get("reg") or {}
+        # 空 dict 不是"可用模型"：以前 `or {}` 让缺失模型变成 mu 全 0 的水平直线，
+        # 还照样标着 model_used="最终模型"。这里明确判 None。
+        if not reg:
+            return None, "缓存里没有最终模型（内容不完整），请重建"
+        return reg, "最终模型（训练到 %s）" % b.get("reg_causal_at", "")
     for sg in blocks:
         if sg["start"] <= i < sg["end"]:
-            return sg.get("reg") or {}, "折 %d（训练截至 %s）" % (sg["idx"], sg["first_date"])
+            reg = sg.get("reg") or {}
+            if not reg:
+                return None, "折 %d 的模型缺失（缓存不完整），请重建" % sg.get("idx")
+            return reg, "折 %d（训练截至 %s）" % (sg["idx"], sg["first_date"])
     return None, ("as_of 早于第一个样本外折（%s），当时没有可用的因果模型"
                   % blocks[0]["first_date"])
 
@@ -526,7 +585,13 @@ def _trend_increments(td, i, code, reg, H, xrow=None):
 
 
 def _load_cache(td, H):
-    """读 path_sim 缓存。走 path_predict 的 mtime 缓存，避免每请求重读几十~上百 MB。"""
+    """读 path_sim 缓存（每次真的反序列化，见下）。
+
+    注意：**不能说"走 mtime 缓存"**。`path_predict.load_pkl_cached` 的进程内缓存默认是关的
+    （`TREND_PKL_CACHE=0`，因为 xgboost Booster 不是线程安全的，threaded=True 下共享会崩），
+    所以这里是每个请求都 `joblib.load` 一次——w_H26 约 187ms/38MB，d_H120 约 646ms/142MB。
+    `predict()` 里还会再调一次 `simulate()`，所以同一请求会反序列化两遍（已知成本，未优化）。
+    """
     from trend.path_predict import load_pkl_cached
     fp = sim_path(td.period, H)
     if not os.path.exists(fp):
@@ -535,6 +600,9 @@ def _load_cache(td, H):
         return load_pkl_cached(fp)
     except Exception:
         return None
+
+
+_BUILD_LOCK = threading.Lock()          # 请求内 lazy build 必须串行（固定 .tmp + 分钟级）
 
 
 def simulate(td, code, as_of_index=None, H=26, n_paths=500, n_show=6, verbose=False,
@@ -554,18 +622,27 @@ def simulate(td, code, as_of_index=None, H=26, n_paths=500, n_show=6, verbose=Fa
     if not ok:
         if not lazy_build:
             return None
-        try:
-            build(td.period, H, verbose=False)
-        except Exception:
-            return None
-        b = _load_cache(td, H)
-        ok, why = cache_ok(b, td, H)
-        if not ok:
-            return None
+        # 加锁：build 要跑 2~6 分钟、`atomic_dump` 写的是固定 `${fp}.tmp`，
+        # 两个并发请求（或请求 + rebuild_trend_cache 子进程）交叉写同一个 tmp 会互相截断，
+        # 之后 _load_cache 的 except 把它当"没缓存"再重建 → "随机重建/偶发 500"。
+        with _BUILD_LOCK:
+            b = _load_cache(td, H)          # 也许别人刚建好
+            ok, why = cache_ok(b, td, H)
+            if not ok:
+                try:
+                    build(td.period, H, verbose=False)
+                except Exception:
+                    return None
+                b = _load_cache(td, H)
+                ok, why = cache_ok(b, td, H)
+                if not ok:
+                    return None
     d = td.d
     j = int(d.idx[code])
-    valid = np.where(np.isfinite(d.Lg[:, j]))[0]
-    i = int(valid[-1] if as_of_index is None else min(int(as_of_index), valid[-1]))
+    from trend.path_predict import features_row, snap_index
+    i = snap_index(d, j, as_of_index)          # 吸附到 ≤ as_of 的最后一根有效 K 线
+    if i is None:
+        return None
     p0 = float(np.exp(d.Lg[i, j]))
     Hh = int(b["H"])
 
@@ -573,7 +650,6 @@ def simulate(td, code, as_of_index=None, H=26, n_paths=500, n_show=6, verbose=Fa
     if reg is None:
         return None
     # 特征行只算一次：骨架增量与"当前波动档"都用它（原来各算一遍）
-    from trend.path_predict import features_row
     xrow = features_row(td, i, code)
     mu = _trend_increments(td, i, code, reg, Hh, xrow=xrow)
 
@@ -592,7 +668,8 @@ def simulate(td, code, as_of_index=None, H=26, n_paths=500, n_show=6, verbose=Fa
     sig_now = float(xrow[FEATURE_ORDER.index("vol_state")])
     if not np.isfinite(sig_now) or sig_now <= 0:
         sig_now = float(np.nanmedian(volpool))
-    Lb = int(b["block"])
+    # 块长必须 < H（旧缓存里可能是 >= H 的值，那样抽样起点恒为 0、等于没有块抽样）
+    Lb = max(1, min(int(b["block"]), int(Hh) - 1 if int(Hh) > 1 else 1))
     okrow = np.isfinite(eps).all(axis=1)
     eps = eps[okrow].astype(np.float64)
     volpool = volpool[okrow]

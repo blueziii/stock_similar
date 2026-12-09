@@ -55,9 +55,13 @@ def run(period="w", H=26, n_dates=12, n_stocks=30, seed=0, save=True):
     d = td.d
     codes = [c for c in d.codes]
     rng = np.random.default_rng(seed)
-    # 取样本外时点：留出最后 H 格保证标签成熟
-    lo, hi = 120, d.T - H - 1
-    dates = np.linspace(lo, hi, n_dates).astype(int)
+    # 取样本外时点：留出最后 H 格保证标签成熟。
+    # lo 原来硬编码 120：月线 T=96、H=12 时 hi=83 < lo=120，linspace 从 120 递减到 83，
+    # 绝大多数时点被 `i+H >= d.T` 静默丢掉（12 个只剩 1 个），脚本照旧打印一张表。
+    lo_req = {"d": 120, "w": 60, "m": 6}.get(d.period, 60)
+    hi = d.T - H - 1
+    lo = max(1, min(lo_req, hi - 1))
+    dates = np.unique(np.linspace(lo, hi, n_dates).astype(int))
     pick = rng.choice(len(codes), size=min(n_stocks, len(codes)), replace=False)
     sel = [codes[i] for i in pick]
 
@@ -96,7 +100,11 @@ def run(period="w", H=26, n_dates=12, n_stocks=30, seed=0, save=True):
     print(f"有效样本 {len(rows)}，用时 {time.time()-t0:.0f}s", flush=True)
 
     def mae(key):
-        v = np.array([abs(r[key] - r["act_end"]) for r in rows if key in r], dtype=float)
+        # 用**占起点价的百分比**而不是绝对价差：绝对价差的单位是"元"，
+        # 等于按股价水平加权（100 元的股票同样 10% 误差贡献 10 个"点"，10 元的只贡献 1 个），
+        # 而同一张表里的形态距离（vol/mdd）是百分比，两者根本不可比。
+        # 原来这张表的"终点MAE(pt)"其实是元，却被当成百分点读。
+        v = np.array([abs(r[key] / r["p0"] - 1.0) * 100.0 for r in rows if key in r], dtype=float)
         return float(np.mean(v)), float(np.median(v)), int(v.size)
 
     res = {"period": period, "H": H, "n": len(rows), "lambdas": list(LAMBDAS)}
@@ -117,7 +125,7 @@ def run(period="w", H=26, n_dates=12, n_stocks=30, seed=0, save=True):
     res["shape_actual_mean"] = {k: float(np.mean([r["act_" + k] for r in rows]))
                                 for k in ("vol", "mdd", "ac1", "acr")}
 
-    print(f"\n{'设置':28s} {'终点MAE(pt)':>12s} {'形态距离(波动/回撤/AC1/AC|r|)':>34s}")
+    print(f"\n{'设置':28s} {'终点MAE(占起点%)':>14s} {'形态距离(波动/回撤/AC1/AC|r|)':>34s}")
     print(f"{'零漂移（不涨不跌）':26s} {z_mae[0]:12.2f}  {'—':>32s}")
     for nm, m, dist in tab[1:]:
         if dist is None:
