@@ -34,6 +34,69 @@ ABLATIONS = {"A": ("A",), "AB": ("A", "B"), "ABC": ("A", "B", "C"),
              "ABCD": ("A", "B", "C", "D")}
 
 
+def acc_at_cov(p, y, covs=(0.05, 0.1, 0.2, 0.3, 0.5, 0.7, 1.0)):
+    """**选择性预测**：只对"最有把握的那部分"出结论，看命中率随覆盖率怎么变。
+
+    两种口径都给：
+      · `cls`  ：三分类命中（预测类别 == 实际类别），把握度 = max(p)
+      · `dir`  ：只看上涨/下跌（震荡样本剔除），把握度 = |p(涨) − p(跌)|
+    返回 {coverage: 命中率}，以及"要达到 target 最少需要放弃多少样本"。
+
+    为什么必须这么报：整体命中率被"震荡"这个大类稀释，而且没有方向能力时整体就是 50%。
+    但如果有排序能力，**放弃一部分样本**之后命中率可以显著高于 50%——
+    这时只能说"在最有把握的 X% 上命中 Y%"，不能说"模型准确率 Y%"。
+    """
+    out = {}
+    y = np.asarray(y)
+    p = np.asarray(p, dtype=float)
+    if p.ndim != 2 or p.shape[1] < 3 or len(y) < 200:
+        return out
+    # --- 三分类 ---
+    conf = p.max(axis=1)
+    pred = p.argmax(axis=1)
+    ok = np.isfinite(conf) & (y >= 0)
+    order = np.argsort(-np.where(ok, conf, -np.inf))
+    n = int(ok.sum())
+    cls = {}
+    for c in covs:
+        k = max(1, int(round(n * c)))
+        idx = order[:k]
+        cls[f"{int(round(c*100))}%"] = round(float(np.mean(pred[idx] == y[idx])) * 100, 1)
+    out["cls"] = cls
+    # --- 方向（剔除震荡）---
+    m = ok & (y != 1)
+    if m.sum() >= 200:
+        pu, pd = p[:, 2], p[:, 0]
+        c2 = np.abs(pu - pd)
+        pm = (pu > pd).astype(int)          # 1=看涨 0=看跌
+        idx_all = np.where(m)[0]
+        order2 = idx_all[np.argsort(-c2[idx_all])]
+        nn = len(idx_all)
+        dirs = {}
+        for c in covs:
+            k = max(1, int(round(nn * c)))
+            idx = order2[:k]
+            hit = float(np.mean((pm[idx] == 1) == (y[idx] == 2))) * 100
+            dirs[f"{int(round(c*100))}%"] = round(hit, 1)
+        out["dir"] = dirs
+        # 达到 70% 需要放弃多少
+        hit_all = None
+        for c in (1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.15, 0.1):
+            k = max(1, int(round(nn * c)))
+            idx = order2[:k]
+            hit = float(np.mean((pm[idx] == 1) == (y[idx] == 2))) * 100
+            if hit_all is None:
+                hit_all = hit
+            if hit >= 70.0:
+                out["dir_reach70"] = dict(coverage_pct=round(c * 100, 1), acc_pct=round(hit, 1))
+                break
+        else:
+            out["dir_reach70"] = None
+        out["dir_all"] = round(hit_all, 1) if hit_all is not None else None
+        out["dir_n"] = int(nn)
+    return out
+
+
 def evaluate(p, y):
     pred = p.argmax(axis=1)
     return dict(
@@ -207,6 +270,18 @@ def run(period="w", H=13, stride=2, folds=3, model="lgbm", tau_c=0.5,
                     fold["dir_n"] = int(m.sum())
                     line.append(f"    方向命中（不含震荡，n={m.sum()}）{hit*100:.1f}%"
                                 f"　永远猜多数方向 {base*100:.1f}%")
+                    # 选择性预测：只在最有把握的样本上出结论时，命中率能到多少
+                    aac = acc_at_cov(pp, yt)
+                    if aac:
+                        fold["acc_at_cov"] = aac
+                        if aac.get("dir"):
+                            line.append("    选择性命中（方向，放弃把握不足的样本）："
+                                        + "  ".join(f"{k}→{v}%" for k, v in aac["dir"].items()))
+                            r70 = aac.get("dir_reach70")
+                            line.append("    达到 70% 需要：" +
+                                        (f"只保留最有把握的 {r70['coverage_pct']}% 样本"
+                                         if r70 else "**任何覆盖率都到不了 70%**")
+                                        + f"（全样本方向命中 {aac.get('dir_all')}%）")
         except Exception as e:
             line.append(f"    方向命中算不出：{e!r}")
         fold.pop("_test_p", None); fold.pop("_pA", None); fold.pop("_pABCD", None)
