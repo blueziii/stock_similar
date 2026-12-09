@@ -144,7 +144,8 @@ def _mdd(p):
     return float(np.min(p / peak - 1.0))
 
 
-def evaluate(period=None, recent_n=30, save=True, include_replay=False, td=None, horizon=None):
+def evaluate(period=None, recent_n=30, save=True, include_replay=False, td=None, horizon=None,
+             sim_version="auto"):
     """把已成熟的记录算成误差指标。
 
     include_replay=False（默认）：只结算"线上预测"（`live=True`，即预测时点就是当时最后一根 K 线）。
@@ -154,6 +155,11 @@ def evaluate(period=None, recent_n=30, save=True, include_replay=False, td=None,
     horizon：只结算该档位。同一个 as_of 在 d/w/m × 4 个档位上各记一条，
     按条数加权会让"方向命中"主要由用户点了哪些档位决定（各 horizon 难度差极大：
     实测 3~5 步 MAE 0.05、14~26 步 0.16）。页面现在会把它正在看的档位传进来。
+
+    sim_version：只结算**同一套算法口径**的记录。`"auto"`（默认）= 用当前
+    `path_sim.SIM_VERSION` 作为口径，把别的版本（以及没有 prov 的老记录）单独计数、
+    不混进统计。理由：换一次版本（残差去偏、折锚点、抽样种子）紫线数值就会变，
+    把两套口径的误差平均在一起，得到的既不是旧模型的成绩也不是新模型的成绩。
     """
     from trend.data import TrendData
     rows = load_log()
@@ -166,9 +172,35 @@ def evaluate(period=None, recent_n=30, save=True, include_replay=False, td=None,
     if not include_replay:
         n_replay = sum(1 for r in rows if not r.get("live", True))
         rows = [r for r in rows if r.get("live", True)]
+    # ---- 口径隔离：只结算当前 sim 版本 ----
+    cur_ver = None
+    if sim_version == "auto":
+        try:
+            from trend.path_sim import SIM_VERSION
+            cur_ver = SIM_VERSION
+        except Exception:
+            cur_ver = None
+    elif sim_version:
+        cur_ver = str(sim_version)
+    n_other_ver, n_no_prov = 0, 0
+    if cur_ver:
+        keep = []
+        for r in rows:
+            v = ((r.get("prov") or {}).get("sim_version") or "")
+            if not v:
+                n_no_prov += 1          # 老记录没有 prov：无法归属，不混进统计
+                continue
+            if str(v) != str(cur_ver):
+                n_other_ver += 1
+                continue
+            keep.append(r)
+        rows = keep
     if not rows:
         return {"n": 0, "matured": 0, "n_replay": n_replay,
-                "note": "还没有线上预测记录（页面上打开一次紫线就会开始记）"}
+                "cur_sim_version": cur_ver, "n_other_version": n_other_ver,
+                "n_no_prov": n_no_prov,
+                "note": ("还没有该口径（%s）的线上预测记录；换过算法版本后统计会重新累积"
+                         % (cur_ver or "当前"))}
 
     tds = {}
     if td is not None:                      # 复用调用方已经建好的数据视图（省几百 MB）
@@ -269,6 +301,7 @@ def evaluate(period=None, recent_n=30, save=True, include_replay=False, td=None,
         _alarm("info", "已结算样本只有 %d 条，结论暂不可靠（建议 ≥30）" % len(items))
 
     res = dict(period=period, n=len(rows), n_all=n_all, n_replay=n_replay,
+               cur_sim_version=cur_ver, n_other_version=n_other_ver, n_no_prov=n_no_prov,
                matured=len(items),
                health=alarms,
                generated_at=time.strftime("%Y-%m-%d %H:%M"),
@@ -283,12 +316,30 @@ def evaluate(period=None, recent_n=30, save=True, include_replay=False, td=None,
     return res
 
 
-def evaluate_roll(recent_n=30, save=True, td=None):
-    """结算滚动继承：同一批快照上比较「融合 / 纯重预测 / 纯继承」谁更准。"""
+def evaluate_roll(recent_n=30, save=True, td=None, sim_version=None):
+    """结算滚动继承：同一批快照上比较「融合 / 纯重预测 / 纯继承」谁更准。
+
+    `sim_version` 默认 **None（不过滤）**：这里比的是**同一份快照内部**三列路径谁更准
+    （`final` / `prev_new` / `inherited` 是同一次算出来的），所以跨口径平均不会像
+    `evaluate()` 那样把"绝对误差水平"混在一起。默认改成过滤会把 298 条老快照全丢掉，
+    反而让这块永远显示 0 条。想知道混了几个口径，看返回里的 `versions` 计数。
+    """
     from trend.data import TrendData
     snap_dir = os.path.join(ROOT, "data", "trend", "snapshots")
     if not os.path.isdir(snap_dir):
         return {"n": 0, "note": "还没有快照（打开一次页面就会生成）"}
+    # 口径隔离：同 evaluate()，只结算当前 sim 版本（快照里的 prov.sim_version）
+    cur_ver = None
+    if sim_version == "auto":
+        try:
+            from trend.path_sim import SIM_VERSION
+            cur_ver = SIM_VERSION
+        except Exception:
+            cur_ver = None
+    elif sim_version:
+        cur_ver = str(sim_version)
+    n_other_ver = 0
+    ver_count = {}
     tds = {}
     if td is not None:                      # 复用调用方的数据视图；别的周期的快照才另建
         tds[td.period] = td.d
@@ -296,7 +347,19 @@ def evaluate_roll(recent_n=30, save=True, td=None):
     for fn in sorted(os.listdir(snap_dir)):
         if not fn.endswith(".jsonl"):
             continue
-        period, code2 = fn[:-6].split("_", 1)
+        # 快照按档位分文件后名字是 `{period}_{code}_H{H}.jsonl`（V3.7 起），
+        # 原来的 `fn[:-6].split("_", 1)` 会把 code 解析成 "sz300979_H26" → 认不出股票、
+        # 整份文件被静默跳过（继承结算永远是 0 条）。这里先剥掉档位后缀。
+        base = fn[:-6]
+        period, rest = base.split("_", 1)
+        H_file = None
+        if "_H" in rest:
+            rest, hstr = rest.rsplit("_H", 1)
+            try:
+                H_file = int(hstr)
+            except ValueError:
+                H_file = None
+        code2 = rest
         if period not in tds:
             try:
                 tds[period] = TrendData(period).d
@@ -321,6 +384,18 @@ def evaluate_roll(recent_n=30, save=True, td=None):
                 except Exception:
                     pass
                 as_of = r.get("as_of")
+                # 档位必须与文件名一致（迁移过来的老快照可能没有 H 字段）
+                if H_file is not None and int(r.get("H") or H_file) != int(H_file):
+                    continue
+                # 只结算同一 sim 口径（换版本后紫线数值会变，混在一起平均没有意义）
+                v = ((r.get("prov") or {}).get("sim_version") or "unknown")
+                ver_count[v] = ver_count.get(v, 0) + 1
+                if cur_ver:
+                    if v != "unknown" and str(v) != str(cur_ver):
+                        n_other_ver += 1
+                        continue
+                    if v == "unknown":
+                        continue          # 没有 prov 的老快照：无法归属，不混进统计
                 try:
                     i = list(d.dates).index(as_of)
                 except ValueError:
@@ -370,6 +445,8 @@ def evaluate_roll(recent_n=30, save=True, td=None):
     items.sort(key=lambda x: str(x["as_of"]))
     res = dict(n=len(items), all=agg(items), recent=agg(items[-recent_n:]),
                recent_n=min(recent_n, len(items)),
+               cur_sim_version=cur_ver, n_other_version=n_other_ver,
+               versions=ver_count,
                generated_at=time.strftime("%Y-%m-%d %H:%M"))
     a = res["all"]
     if a.get("mae_new") and a.get("mae_final"):
