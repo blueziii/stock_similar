@@ -58,6 +58,30 @@ OUT = os.path.join(ROOT, "data", "trend", "path_bench")
 
 
 # ---------------------------------------------------------------- 目标与指标
+def _paired_boot(didx, diff, block_dates=2, n_boot=400, seed=11):
+    """按**交易日块**对配对差值 (模型 − 零漂移) 做 bootstrap，给出 95%CI。
+
+    为什么必须配对 + 按块：同一批测试行、同一个真实回撤，两个模型只差预测；
+    而相邻预测日的未来窗口重叠，独立同分布假设不成立（块长按 H/stride 取）。
+    返回 (mean, lo, hi)；lo>0 表示"模型比零漂移差"，hi<0 表示"模型更好"。
+    """
+    uniq = np.unique(didx)
+    if len(uniq) < 5 or len(diff) == 0:
+        return None, None, None
+    pos = {int(u): np.flatnonzero(didx == u) for u in uniq}
+    n = len(uniq)
+    B = max(2, int(block_dates))
+    blocks = [np.concatenate([pos[int(uniq[(st + k) % n])] for k in range(B)]) for st in range(n)]
+    rng = np.random.default_rng(seed)
+    means = np.empty(n_boot)
+    for b in range(n_boot):
+        pick = rng.integers(0, n, n)
+        idx = np.concatenate([blocks[int(i)] for i in pick])
+        means[b] = float(np.mean(diff[idx]))
+    return (float(np.mean(diff)), float(np.percentile(means, 2.5)),
+            float(np.percentile(means, 97.5)))
+
+
 def build_targets(td, didx, jidx, H):
     """返回 (Y, valid)：Y[t,h] = ln(C_{t+h}/C_t)，h 从 1 开始；valid 标出窗口完整的行。"""
     d = td.d
@@ -71,7 +95,15 @@ def build_targets(td, didx, jidx, H):
 
 
 def _mdd(path):
-    """一行价格路径的最大回撤（负数，比例）。"""
+    """一行价格路径的最大回撤（负数，比例）。
+
+    **必须把当前价格 1.0 作为初始峰值**：未来路径 [0.95, 0.90] 的真实回撤是 −10%
+    （从现在的 1.00 跌到 0.90），若只拿 [0.95, 0.90] 算，0.95 会被当成历史最高点，
+    算出 −5.26% —— 系统性低估。这个漏起点会让"回撤误差"整体偏小，
+    进而把"模型学会了预测回撤"这种结论建立在错误口径上。
+    """
+    path = np.asarray(path, dtype=float)
+    path = np.concatenate(([1.0], path))
     peak = np.maximum.accumulate(path)
     return float(np.min(path / peak - 1.0))
 
@@ -105,10 +137,20 @@ def path_metrics(P, Y, H, thr=0.03):
         p2, y2 = P[:, lo:hi], Y[:, lo:hi]
         return float(np.mean(np.sign(p2) == np.sign(y2))) * 100
     flat = bool(np.allclose(P, 0.0))
+    # 方向基线必须是**最优恒定分类器**：对 sign(实际终点) 的三类计数取最大者。
+    # 只用"上涨占比"会低估基线（下跌样本多时，恒猜下跌更强），把模型优势说大。
+    sg = np.sign(end_y)
+    c_up, c_dn = float(np.mean(sg > 0)), float(np.mean(sg < 0))
+    c_fl = float(np.mean(sg == 0))
+    major = max(c_up, c_dn, c_fl)
     return dict(
         n=int(n),
-        up_rate=round(float(np.mean(end_y > 0)) * 100, 1),   # 实际上涨占比 = 方向基线
+        up_rate=round(c_up * 100, 1),
+        down_rate=round(c_dn * 100, 1),
+        major_rate=round(major * 100, 1),                    # 最优恒定分类器准确率
+        dir_edge=(None if flat else round((float(np.mean(sgn_ok)) - major) * 100, 1)),
         dir_end=(None if flat else round(float(np.mean(sgn_ok)) * 100, 1)),
+        _mdd_row=mdd_err,                                    # 逐行回撤误差（配对 bootstrap 用）
         dir_end_big=(None if flat else
                      (round(float(np.mean(sgn_ok[big])) * 100, 1) if big.sum() > 30 else None)),
         n_big=int(big.sum()),
@@ -207,39 +249,69 @@ def run(period="w", H=20, models=("zero", "hist", "xgb", "cat", "tcn"),
         if "xgb" in preds and "tcn" in preds:
             preds["xgb+tcn"] = 0.5 * preds["xgb"] + 0.5 * preds["tcn"]
         Yte = Y[te]
+        didx_te = didx[te]
+        mdd_rows = {}
         for name, pr in preds.items():
             mt = path_metrics(np.asarray(pr, dtype=float), Yte, H)
             if mt is None:
                 continue
+            mdd_rows[name] = mt.pop("_mdd_row", None)
             rows.append(dict(model=name, fold=fd["idx"], **mt))
             de = "  —  " if mt["dir_end"] is None else f"{mt['dir_end']:5.1f}%"
             print(f"  折{fd['idx']} {name:<8} 终点方向 {de}  终点MAE {mt['end_mae']:>6.2f}pp"
                   f"  逐期MAE {mt['path_mae']:>6.2f}pp  路径相关 {mt['path_corr']}  回撤误差 {mt['mdd_err']:>5.2f}pp",
                   flush=True)
+        # 配对块 bootstrap：模型 vs 零漂移 的回撤误差差（与终点 MAE 差）
+        if "zero" in mdd_rows and mdd_rows["zero"] is not None:
+            for name, mrow in mdd_rows.items():
+                if name == "zero" or mrow is None:
+                    continue
+                d = mrow - mdd_rows["zero"]            # 负 = 模型回撤误差更小（更好）
+                mn, lo, hi = _paired_boot(didx_te, d, block_dates=max(2, int(np.ceil(H / stride)) + 1))
+                for r in rows:
+                    if r["model"] == name and r["fold"] == fd["idx"]:
+                        r["mdd_diff"] = round(mn, 2)
+                        r["mdd_lo"] = round(lo, 2)
+                        r["mdd_hi"] = round(hi, 2)
+                        break
+                sig = "显著更好" if hi < 0 else ("显著更差" if lo > 0 else "不显著")
+                print(f"        {name:<8} 回撤误差配对差 {mn:+.2f}pp  CI [{lo:+.2f},{hi:+.2f}] → {sig}",
+                      flush=True)
+
     if not rows:
         print("没有可用结果")
         return None
 
     print(f"\n{'='*20} 汇总（{period} H={H}，{folds} 折） {'='*20}")
-    print(f"  {'模型':<9}{'终点方向':>9}{'方向基线':>9}{'终点MAE':>9}{'逐期MAE':>9}"
-          f"{'路径相关':>9}{'回撤误差':>9}{'短/中/长':>16}")
+    print(f"  {'模型':<9}{'终点方向':>9}{'多数类基线':>10}{'方向净增':>9}{'终点MAE':>9}{'逐期MAE':>9}"
+          f"{'回撤误差':>9}{'回撤配对CI':>18}")
     summ = {}
     for name in models + (("xgb+tcn",) if ("xgb" in models and "tcn" in models) else ()):
         rs = [r for r in rows if r["model"] == name]
         if not rs:
             continue
-        g = lambda k: round(float(np.mean([r[k] for r in rs if r[k] is not None])), 2) if any(
-            r[k] is not None for r in rs) else None
+        # 必须用 .get：`mdd_diff` 之类只存在于部分模型的行上（零漂移没有配对差），
+        # 用 r[k] 会 KeyError 把整个汇总打挂。
+        def g(k):
+            vals = [r.get(k) for r in rs if r.get(k) is not None]
+            return round(float(np.mean(vals)), 2) if vals else None
         s = dict(n_folds=len(rs), dir_end=g("dir_end"), dir_end_big=g("dir_end_big"),
                  end_mae=g("end_mae"), path_mae=g("path_mae"), path_corr=g("path_corr"),
-                 up_rate=g("up_rate"), mdd_err=g("mdd_err"),
+                 up_rate=g("up_rate"), major_rate=g("major_rate"), dir_edge=g("dir_edge"),
+                 mdd_err=g("mdd_err"), mdd_diff=g("mdd_diff"),
+                 mdd_lo=round(float(np.mean([r["mdd_lo"] for r in rs if r.get("mdd_lo") is not None])), 2)
+                 if any(r.get("mdd_lo") is not None for r in rs) else None,
+                 mdd_hi=round(float(np.mean([r["mdd_hi"] for r in rs if r.get("mdd_hi") is not None])), 2)
+                 if any(r.get("mdd_hi") is not None for r in rs) else None,
                  dir_short=g("dir_short"), dir_mid=g("dir_mid"),
                  dir_long=g("dir_long"), folds=rs)
         summ[name] = s
-        seg = f"{s['dir_short']}/{s['dir_mid']}/{s['dir_long']}"
         de = "—" if s["dir_end"] is None else f"{s['dir_end']:.1f}%"
-        print(f"  {name:<9}{de:>9}{s['up_rate']:>8.1f}%{s['end_mae']:>9.2f}"
-              f"{s['path_mae']:>9.2f}{str(s['path_corr']):>9}{s['mdd_err']:>9.2f}{seg:>16}")
+        ed = "—" if s["dir_edge"] is None else f"{s['dir_edge']:+.1f}pp"
+        ci = ("—" if s["mdd_diff"] is None else
+              f"{s['mdd_diff']:+.2f}[{s['mdd_lo']:+.2f},{s['mdd_hi']:+.2f}]")
+        print(f"  {name:<9}{de:>9}{s['major_rate']:>9.1f}%{ed:>9}{s['end_mae']:>9.2f}"
+              f"{s['path_mae']:>9.2f}{s['mdd_err']:>9.2f}{ci:>18}")
     z = summ.get("zero")
     if z:
         print("\n  === 相对零漂移基准 ===")
