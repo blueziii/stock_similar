@@ -57,12 +57,13 @@ from prediction_v2.experiments.model_benchmark import _folds  # noqa: E402
 CFG = [("w", 13, 3), ("w", 26, 3), ("d", 20, 10), ("d", 60, 10)]
 POOL = {"w": dict(t_stride=1, j_cap=None), "d": dict(t_stride=3, j_cap=2500),
         "m": dict(t_stride=1, j_cap=1200)}
-VARIANTS = ["A", "B", "M", "K", "C1", "C2", "D1", "D2", "D3", "D4", "D5"]
+VARIANTS = ["A", "B", "M", "K", "F1", "C1", "C2", "D1", "D2", "D3", "D4", "D5"]
 VARIANT_DESC = {
     "A": "现有紫线",
     "B": "零漂移",
     "M": "完全跟随大盘(用真实大盘=上限参考)",
     "K": "生产校准中心（无形态）",
+    "F1": "校准中心+紫线形态·幅度标定（融合）",
     "C1": "状态期望（规则态）",
     "C2": "状态期望（学习态）",
     "D1": "状态+检索+校准（规则态）",
@@ -361,6 +362,23 @@ def run_config(period="w", H=26, stride=3, n_test=120, n_cal=70, folds_used=("la
                             preds["D5"] = p0 * np.exp(np.concatenate([[0.0], lc + l4]))
                             # K：只有校准中心、不带任何形态——直接检验"能不能预测相对强弱"
                             preds["K"] = p0 * np.exp(np.concatenate([[0.0], lc]))
+                            # F1（融合）：**校准中心 + 紫线自己的形态**，但把形态的幅度
+                            # 按 |MDD| = k·σ·√H 重新标定（去掉紫线原有的多余抖动）。
+                            # 这是"紫线 + 区间"最自然的融合：水平用有证据的那层，起伏用紫线的
+                            # medoid 形状（比"历史片段加权平均"更像真实 K 线），幅度只用可标定的量。
+                            if "A" in preds and kmdd is not None:
+                                la = np.log(np.asarray(preds["A"], dtype=float)[1:] / p0)
+                                shp = la - lc
+                                shp = shp - shp.mean()
+                                tgt = kmdd * float(sig[i, j]) * np.sqrt(H)
+                                best, bs = np.inf, 0.0
+                                for sc in np.linspace(0.1, 3.0, 30):
+                                    pth = p0 * np.exp(np.concatenate([[0.0], lc + sc * shp]))
+                                    got = abs(mdd_of(pth))
+                                    if abs(got - tgt) < best:
+                                        best, bs = abs(got - tgt), float(sc)
+                                lf = lc + bs * shp
+                                preds["F1"] = p0 * np.exp(np.concatenate([[0.0], lf]))
             if "A" not in preds or "D4" not in preds or "M" not in preds:
                 continue
             row = dict(i=i, j=j, date=str(d.dates[i]), p0=p0,

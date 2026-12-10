@@ -570,7 +570,7 @@ async function toggleBand() {
       // 先要"形态中心"那版（画法②：中心有起伏）；历史时点拿不到（409）就退回零漂移中心。
       let j = null;
       const r2 = await fetch(`/api/trend/band?period=${myPeriod}&code=${myCode}` +
-                             `&horizon=${REND.horizon}&as_of_index=${i1}&mode=shape`);
+                             `&horizon=${REND.horizon}&as_of_index=${i1}&mode=fuse`);
       if (r2.ok) {
         j = await r2.json();
         if (j.error) j = null;
@@ -657,9 +657,14 @@ function paintSimCaption() {
   if (BANDMODE && REND && REND.band) {
     const b = REND.band, last = b.points[b.points.length - 1];
     const shape = (b.mode === 'shape');
+    const fuse = (b.mode === 'fuse');
     const bandTxt = `（标称 80%，σ=${b.sigma_pct}%，${b.horizon} 期后约 `
       + `${((last.lo / b.price - 1) * 100).toFixed(0)}% ~ +${((last.hi / b.price - 1) * 100).toFixed(0)}%）`;
-    if (shape) {
+    if (fuse) {
+      cap.innerHTML = `正在看：<b>紫线形态 + 标定幅度</b>（水平取校准中心，起伏取现有紫线的形状，`
+        + `幅度按 |MDD| 重新标定）×${b.shape_scale || 1}）＋<b>区间</b>` + bandTxt
+        + `　<span style="color:#b03a3a">这是"紫线 + 区间"的融合版：比现有紫线准，但中心仍不含方向信息</span>`;
+    } else if (shape) {
       cap.innerHTML = `正在看：<b>有起伏的中心</b>（零漂移＋标定幅度的形态）＋<b>区间</b>`
         + bandTxt
         + `　<span style="color:#b03a3a">中心那条线不含方向信息；区间只回答"能晃多宽、最坏跌多深"</span>`;
@@ -668,7 +673,7 @@ function paintSimCaption() {
         + bandTxt
         + `　<span style="color:#b03a3a">这不是方向预测，只回答"能晃多宽"</span>`;
     }
-    if (shape && b.n_cand) {
+    if ((shape || fuse) && b.n_cand) {
       cap.innerHTML += `<div style="margin-top:3px;font-size:11.5px;color:#5b574d">`
         + `形态取自 ${b.n_cand} 段状态序列最像的历史片段（幅度按 |MDD|≈${b.k_mdd}·σ·√H 标定）</div>`;
     }
@@ -1392,5 +1397,6 @@ function drawMain(el, d) {
     }
   } catch (e) {}
 }
+
 
 

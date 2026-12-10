@@ -87,8 +87,14 @@ def _engine_objects(td, period, H):
     return obj
 
 
-def shape_band(td, code, H=26, as_of_index=None, n_points=None):
-    """返回 dict(points=[{step,k,lo,mid,hi}], ...)；不可用时 available=False 并给原因。"""
+def shape_band(td, code, H=26, as_of_index=None, mode="shape"):
+    """返回 dict(points=[{step,k,lo,mid,hi}], ...)；不可用时 available=False 并给原因。
+
+    mode:
+        "shape"  中心 = 零漂移 + 标定幅度的**状态检索**形态（V3.31 D4）
+        "fuse"   中心 = **生产校准中心 + 现有紫线的形态**，形态幅度按 |MDD| 重新标定
+                 （V3.36 F1：四档位里三个比现有紫线更准 −0.7~−1.3pt，一个打平）
+    """
     d = td.d
     period = td.period
     T = int(d.T)
@@ -109,15 +115,41 @@ def shape_band(td, code, H=26, as_of_index=None, n_points=None):
     p0 = float(np.exp(np.asarray(d.Lg[i, j], dtype=float)))
     if not np.isfinite(p0) or p0 <= 0:
         return dict(available=False, reason="当前价无效")
-    pc, info = forecast_C(obj["model"], i, j, H)
-    cand = obj["pool"].candidates(i, j, info["map_seq"], H)
-    p4, meta = forecast_D4(obj["model"], obj["pool"], i, j, H, obj["kmdd"], cand=cand)
-    if "fallback" in meta:
-        return dict(available=False, reason="没有找到足够相似的历史片段")
     sig = float(obj["sig"][i, j])
     if not np.isfinite(sig) or sig <= 0:
         return dict(available=False, reason="波动估计无效")
-    lg = np.log(np.asarray(p4[1:], dtype=float) / p0)
+
+    meta = {}
+    if mode == "fuse":
+        # 融合版：紫线的水平（校准中心）+ 紫线的形态（medoid 残差），幅度重新标定
+        from trend.path_sim import simulate
+        s = simulate(td, code, as_of_index=i, H=H)
+        if not s or not s.get("main") or not s.get("center"):
+            return dict(available=False, reason="紫线这一档没有可用情景")
+        pa = np.array([q["price"] for q in s["main"]], dtype=float)[:H + 1]
+        pc = np.array([q["price"] for q in s["center"]], dtype=float)[:H + 1]
+        if pa.size < H + 1 or pc.size < H + 1 or not (np.isfinite(pa).all() and np.isfinite(pc).all()):
+            return dict(available=False, reason="紫线路径长度不足")
+        lc = np.log(pc[1:] / p0)
+        shp = np.log(pa[1:] / p0) - lc
+        shp = shp - shp.mean()
+        target = float(obj["kmdd"]) * sig * np.sqrt(H)
+        best, bs = np.inf, 0.0
+        for sc in np.linspace(0.1, 3.0, 30):
+            got = abs(_mdd(p0 * np.exp(np.concatenate([[0.0], lc + sc * shp]))))
+            if abs(got - target) < best:
+                best, bs = abs(got - target), float(sc)
+        lg = lc + bs * shp
+        meta = dict(shape_scale=round(bs, 3))
+    else:
+        pc_path, info = forecast_C(obj["model"], i, j, H)
+        cand = obj["pool"].candidates(i, j, info["map_seq"], H)
+        p4, m4 = forecast_D4(obj["model"], obj["pool"], i, j, H, obj["kmdd"], cand=cand)
+        if "fallback" in m4:
+            return dict(available=False, reason="没有找到足够相似的历史片段")
+        lg = np.log(np.asarray(p4[1:], dtype=float) / p0)
+        meta = dict(n_cand=int(m4.get("n_cand") or 0))
+
     ks = np.arange(1, H + 1, dtype=float)
     zlo = np.interp(ks, z["ks"], z["zlo"])
     zhi = np.interp(ks, z["ks"], z["zhi"])
@@ -129,11 +161,21 @@ def shape_band(td, code, H=26, as_of_index=None, n_points=None):
         pts.append(dict(step=int(k), k=int(k),
                         lo=round(float(lo[n]), 4), mid=round(float(mid[n]), 4),
                         hi=round(float(hi[n]), 4)))
-    return dict(available=True, mode="shape", period=period, horizon=int(H),
+    note = ("中心=校准中心＋现有紫线的形态，形态幅度按 |MDD|≈%.2f·σ·√H 重新标定（不含方向信息）"
+            % float(obj["kmdd"])) if mode == "fuse" else \
+           ("中心=零漂移＋标定幅度的状态检索形态（不含方向信息）")
+    return dict(available=True, mode=mode, period=period, horizon=int(H),
                 code=code, as_of=str(d.dates[i]), as_of_index=i, price=round(p0, 4),
                 sigma_pct=round(sig * 100, 2), k_mdd=round(float(obj["kmdd"]), 3),
-                n_cand=int(meta.get("n_cand") or 0),
                 measured_cov_pct=z.get("measured_cov_pct"),
                 band_version=z.get("version"),
-                points=pts,
-                note="中心=零漂移+标定幅度的形态（不含方向信息）；带=σ·√k 标定，标称 80%")
+                points=pts, note=note + "；带=σ·√k 标定，标称 80%", **meta)
+
+
+def _mdd(prices):
+    p = np.asarray(prices, dtype=float)
+    p = p[np.isfinite(p)]
+    if p.size < 2:
+        return 0.0
+    peak = np.maximum.accumulate(p)
+    return float(np.min(p / peak - 1.0))
