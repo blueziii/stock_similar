@@ -1,0 +1,139 @@
+# -*- coding: utf-8 -*-
+"""区间预测（画法②）：**有起伏的中心** + 跟着起伏的 80% 带。
+
+两种画法的区别只在一个地方：中心。
+
+    画法①（`path_band.ewma_band`）  中心 = 零漂移（一条横线）      —— 不装作知道水平
+    画法②（本模块）                 中心 = 零漂移 + **标定幅度的形态** —— 有回踩/反弹，
+                                     但中心那条线**不携带方向信息**（V3.31/V3.34 的 D4）
+
+带的算法两边完全相同：`lo/hi = 中心 × exp(z_k · σ · √k)`，其中
+  · σ 是该股自己的 EWMA 波动（λ 按周期，见 `trajectory_forecast.EWMA_LAM`）；
+  · z_k 取 `path_band` 的 **production_z**（按时间分版本标定，历史时点不会用未来样本）。
+
+为什么中心允许有起伏、却不允许有斜率（V3.31 §4、V3.34 §1）：
+  · 斜率＝方向，五个独立验收全部否决（V3.18 / V3.29 / V3.31 / V3.33 / V3.34）；
+  · 起伏＝幅度与形态，可以标定：把形态去漂移后，按 `|MDD| = k·σ·√H` 反解缩放系数，
+    k 只用训练段中位（V3.20/V3.21：MDD 校准后 P80 覆盖 78.8~80.1%）。
+所以这条线的正确读法是"**会晃多宽、最坏跌多深**"，不是"会到多少钱"。
+
+因果：本模块只允许 `as_of >= cutoff`（cutoff = T−1−H，即"所有标签已成熟"的最后一根）。
+更早时点的形态检索池会用到 as_of 之后的成熟片段 → 直接返回 available=False，由前端退回画法①。
+"""
+import os
+import sys
+import json
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+
+from trend.regime_model import load_regime  # noqa: E402
+from trend.trajectory_forecast import (PathPool, forecast_C, forecast_D4,  # noqa: E402
+                                      ewma_sigma, mdd_ratio_train)
+
+# 进程内缓存：模型 / 检索池 / 幅度常数 / 单只股票的结果
+_CACHE = {}
+_Z_CACHE = {}
+
+
+def _z_arrays(period, H):
+    """取该档位的 production_z（z_lo/z_hi 按 k），带磁盘缓存。"""
+    key = (period, H)
+    if key in _Z_CACHE:
+        return _Z_CACHE[key]
+    fp = os.path.join(ROOT, "data", "trend", "path_band_%s_H%d.json" % (period, H))
+    if not os.path.exists(fp):
+        return None
+    b = json.load(open(fp, encoding="utf-8"))
+    pz = b.get("production_z") or {}
+    zz = pz.get("z") or []
+    if not zz:
+        return None
+    ks = np.array([q["k"] for q in zz], dtype=float)
+    zlo = np.array([q["z_lo"] for q in zz], dtype=float)
+    zhi = np.array([q["z_hi"] for q in zz], dtype=float)
+    out = dict(ks=ks, zlo=zlo, zhi=zhi,
+               measured_cov_pct=pz.get("measured_cov_pct"),
+               version=pz.get("version"))
+    _Z_CACHE[key] = out
+    return out
+
+
+def _engine_objects(td, period, H):
+    """状态模型 + 检索池 + 幅度常数（一次性构建、进程内复用）。"""
+    d = td.d
+    T = int(d.T)
+    key = (period, H, T)
+    if key in _CACHE:
+        return _CACHE[key]
+    cutoff = T - 1 - H
+    m, _, _ = load_regime(period, "rule", H=H, cutoff=cutoff, verbose=False)
+    sig = ewma_sigma(d, period)
+    pool = PathPool(m, d, H, sig=sig)
+    # 幅度常数用训练段尾部 120 个时点（与 eval 脚本同口径）
+    idx = []
+    i = max(80, cutoff - H - 240)
+    while i <= cutoff - H and len(idx) < 120:
+        if np.isfinite(d.Lg[i]).any():
+            j = int(np.argmax(np.isfinite(d.Lg[i]) & np.isfinite(d.Lg[min(i + H, T - 1)])))
+            idx.append((int(i), j))
+        i += 2
+    kmdd = mdd_ratio_train(pool, H, idx)
+    obj = dict(model=m, pool=pool, sig=sig, kmdd=kmdd, cutoff=cutoff)
+    _CACHE[key] = obj
+    return obj
+
+
+def shape_band(td, code, H=26, as_of_index=None, n_points=None):
+    """返回 dict(points=[{step,k,lo,mid,hi}], ...)；不可用时 available=False 并给原因。"""
+    d = td.d
+    period = td.period
+    T = int(d.T)
+    if code not in d.idx:
+        return dict(available=False, reason="没有这只股票")
+    j = int(d.idx[code])
+    i = int(as_of_index) if as_of_index is not None else T - 1
+    i = min(max(i, 0), T - 1)
+    obj = _engine_objects(td, period, H)
+    if i < obj["cutoff"] or obj["kmdd"] is None:
+        return dict(available=False,
+                    reason="历史时点的形态检索池会用到 as_of 之后的片段，"
+                           "本档位只在最近 %d 根内提供形态中心（更早请用零漂移中心）"
+                           % max(0, T - 1 - obj["cutoff"]))
+    z = _z_arrays(period, H)
+    if z is None:
+        return dict(available=False, reason="这一档的波动带还没标定")
+    p0 = float(np.exp(np.asarray(d.Lg[i, j], dtype=float)))
+    if not np.isfinite(p0) or p0 <= 0:
+        return dict(available=False, reason="当前价无效")
+    pc, info = forecast_C(obj["model"], i, j, H)
+    cand = obj["pool"].candidates(i, j, info["map_seq"], H)
+    p4, meta = forecast_D4(obj["model"], obj["pool"], i, j, H, obj["kmdd"], cand=cand)
+    if "fallback" in meta:
+        return dict(available=False, reason="没有找到足够相似的历史片段")
+    sig = float(obj["sig"][i, j])
+    if not np.isfinite(sig) or sig <= 0:
+        return dict(available=False, reason="波动估计无效")
+    lg = np.log(np.asarray(p4[1:], dtype=float) / p0)
+    ks = np.arange(1, H + 1, dtype=float)
+    zlo = np.interp(ks, z["ks"], z["zlo"])
+    zhi = np.interp(ks, z["ks"], z["zhi"])
+    lo = p0 * np.exp(lg + zlo * sig * np.sqrt(ks))
+    hi = p0 * np.exp(lg + zhi * sig * np.sqrt(ks))
+    mid = p0 * np.exp(lg)
+    pts = [dict(step=0, k=0, lo=round(p0, 4), mid=round(p0, 4), hi=round(p0, 4))]
+    for n, k in enumerate(ks):
+        pts.append(dict(step=int(k), k=int(k),
+                        lo=round(float(lo[n]), 4), mid=round(float(mid[n]), 4),
+                        hi=round(float(hi[n]), 4)))
+    return dict(available=True, mode="shape", period=period, horizon=int(H),
+                code=code, as_of=str(d.dates[i]), as_of_index=i, price=round(p0, 4),
+                sigma_pct=round(sig * 100, 2), k_mdd=round(float(obj["kmdd"]), 3),
+                n_cand=int(meta.get("n_cand") or 0),
+                measured_cov_pct=z.get("measured_cov_pct"),
+                band_version=z.get("version"),
+                points=pts,
+                note="中心=零漂移+标定幅度的形态（不含方向信息）；带=σ·√k 标定，标称 80%")

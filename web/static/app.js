@@ -522,7 +522,7 @@ function legendHTML(t) {
     const bAsOf = (REND && REND.band && REND.band.as_of) || '';
     return `<span><i style="background:#4a463c"></i><b>零漂移中心</b>（不涨不跌）</span>
       <span><i style="background:#c9bcd8"></i>波动范围 80%（该股 EWMA 波动放大到 k 期）</span>${real}
-      <button type="button" class="lgbtn" id="bandToggle" style="margin-left:auto">换回模型路径</button>`;
+      <button type="button" class="lgbtn" id="bandToggle" style="margin-left:auto">换回单线</button>`;
   }
   const baseNm = (() => {
     try {
@@ -545,7 +545,7 @@ function legendHTML(t) {
       <span><i style="background:#6b3fa0"></i><b id="lgsimname">${baseNm}</b></span>
       ${(tp0 && tp0.band) ? '<span><i style="background:#e6dbf0"></i>检验过的波动范围</span>' : ''}
       ${real}
-      <button type="button" class="lgbtn" id="bandToggle" style="margin-left:auto">看波动带（零漂移）</button>`;
+      <button type="button" class="lgbtn" id="bandToggle" style="margin-left:auto">看区间（形态中心）</button>`;
   }
 
   // 「昨天的路径」已从图上移除（2026-12，用户要求）：它和主路径常常差 40% 以上，
@@ -556,7 +556,7 @@ function legendHTML(t) {
       [1, 2, 3].map(i => `<button type="button" class="scenchip${SCENIDX === i ? ' on' : ''}" data-scen="${i}">可能 ${i}</button>`).join('')
     }<button type="button" class="lgbtn" id="lgscenToggle">换一条 ↻</button></span>
     ${real}
-    <button type="button" class="lgbtn" id="bandToggle" style="margin-left:auto">看波动带（零漂移）</button>`;
+    <button type="button" class="lgbtn" id="bandToggle" style="margin-left:auto">看区间（形态中心）</button>`;
 }
 
 async function toggleBand() {
@@ -567,15 +567,25 @@ async function toggleBand() {
     if (btn) btn.textContent = '正在算…';
     try {
       const i1 = OV.offset + SEL.i1;
-      const r = await fetch(`/api/trend/band?period=${myPeriod}&code=${myCode}` +
-                            `&horizon=${REND.horizon}&as_of_index=${i1}`);
-      const j = await r.json();
-      if (j.error) throw new Error(j.error);
+      // 先要"形态中心"那版（画法②：中心有起伏）；历史时点拿不到（409）就退回零漂移中心。
+      let j = null;
+      const r2 = await fetch(`/api/trend/band?period=${myPeriod}&code=${myCode}` +
+                             `&horizon=${REND.horizon}&as_of_index=${i1}&mode=shape`);
+      if (r2.ok) {
+        j = await r2.json();
+        if (j.error) j = null;
+      }
+      if (!j) {
+        const r = await fetch(`/api/trend/band?period=${myPeriod}&code=${myCode}` +
+                              `&horizon=${REND.horizon}&as_of_index=${i1}`);
+        j = await r.json();
+        if (j.error) throw new Error(j.error);
+      }
       if (REND !== myRend || myPeriod !== PERIOD) return;   // 已经换股/换周期，丢弃
       REND.band = j;
     } catch (e) {
-      if (btn) btn.textContent = '看波动带（零漂移）';
-      alert('波动带计算失败：' + e.message);
+      if (btn) btn.textContent = '看区间（形态中心）';
+      alert('区间计算失败：' + e.message);
       return;
     }
   }
@@ -646,10 +656,22 @@ function paintSimCaption() {
   if (!cap) return;
   if (BANDMODE && REND && REND.band) {
     const b = REND.band, last = b.points[b.points.length - 1];
-    cap.innerHTML = `正在看：<b>零漂移中心</b>（假设不涨不跌，${b.price}）＋<b>波动范围</b>`
-      + `（标称 80%，σ=${b.sigma_pct}%，${b.horizon} 期后约 `
-      + `${((last.lo / b.price - 1) * 100).toFixed(0)}% ~ +${((last.hi / b.price - 1) * 100).toFixed(0)}%）`
-      + `　<span style="color:#b03a3a">这不是方向预测，只回答"能晃多宽"</span>`;
+    const shape = (b.mode === 'shape');
+    const bandTxt = `（标称 80%，σ=${b.sigma_pct}%，${b.horizon} 期后约 `
+      + `${((last.lo / b.price - 1) * 100).toFixed(0)}% ~ +${((last.hi / b.price - 1) * 100).toFixed(0)}%）`;
+    if (shape) {
+      cap.innerHTML = `正在看：<b>有起伏的中心</b>（零漂移＋标定幅度的形态）＋<b>区间</b>`
+        + bandTxt
+        + `　<span style="color:#b03a3a">中心那条线不含方向信息；区间只回答"能晃多宽、最坏跌多深"</span>`;
+    } else {
+      cap.innerHTML = `正在看：<b>零漂移中心</b>（假设不涨不跌，${b.price}）＋<b>波动范围</b>`
+        + bandTxt
+        + `　<span style="color:#b03a3a">这不是方向预测，只回答"能晃多宽"</span>`;
+    }
+    if (shape && b.n_cand) {
+      cap.innerHTML += `<div style="margin-top:3px;font-size:11.5px;color:#5b574d">`
+        + `形态取自 ${b.n_cand} 段状态序列最像的历史片段（幅度按 |MDD|≈${b.k_mdd}·σ·√H 标定）</div>`;
+    }
     // 标称 80% ≠ 实测可靠程度：把该档位的样本外真实覆盖率摆出来
     if (b.measured_cov_pct != null) {
       cap.innerHTML += `<div style="margin-top:3px;font-size:11.5px;color:#5b574d">`
@@ -1155,9 +1177,15 @@ function drawMain(el, d) {
       for (let i = 1; i < BD.length; i++) dp += ` L ${X(BD[i].step)} ${Y(BD[i][kk])}`;
       s += `<path d="${dp}" fill="none" stroke="#8d6bb0" stroke-width="1.1" stroke-dasharray="4 3" opacity=".85"/>`;
     });
-    // 中心线：零漂移（一条横线，就是"不涨不跌"）
-    s += `<line x1="${X(0)}" y1="${Y(p0)}" x2="${X(xmax)}" y2="${Y(p0)}"
-      stroke="#4a463c" stroke-width="2"/>`;
+    // 中心线：画法①是一条横线（"不涨不跌"）；画法②跟着形态起伏走（点里有 mid）
+    if (BD[0].mid != null) {
+      let dm = `M ${X(BD[0].step)} ${Y(BD[0].mid)}`;
+      for (let i = 1; i < BD.length; i++) dm += ` L ${X(BD[i].step)} ${Y(BD[i].mid)}`;
+      s += `<path d="${dm}" fill="none" stroke="#4a463c" stroke-width="2"/>`;
+    } else {
+      s += `<line x1="${X(0)}" y1="${Y(p0)}" x2="${X(xmax)}" y2="${Y(p0)}"
+        stroke="#4a463c" stroke-width="2"/>`;
+    }
     const lastB = BD[BD.length - 1];
     s += `<text x="${X(lastB.step)}" y="${Y(lastB.hi) - 7}" font-size="10.5" fill="#6b3fa0"
       text-anchor="end">+${((lastB.hi / p0 - 1) * 100).toFixed(0)}%</text>`
@@ -1364,4 +1392,5 @@ function drawMain(el, d) {
     }
   } catch (e) {}
 }
+
 

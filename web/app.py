@@ -647,6 +647,21 @@ def trend_band():
         td = _td(period)
         H = int(hv) if hv else 26
         as_of = int(av) if av else None
+        if (request.args.get("mode") or "").strip() == "shape":
+            # 画法②：中心 = 零漂移 + 标定幅度的形态（有回踩/反弹，但不携带方向）。
+            # 只在"最近几根"可用：更早的时点，形态检索池会用到 as_of 之后的成熟片段。
+            from trend.band_shape import shape_band
+            sb = shape_band(td, code, H=H, as_of_index=as_of)
+            if not sb.get("available"):
+                return jsonify({"error": sb.get("reason") or "该时点不提供形态中心",
+                                "mode": "shape", "as_of_index": as_of,
+                                "horizon": H}), 409
+            try:
+                from trend.path_predict import _future_dates
+                sb["future_dates"] = _future_dates(td, int(sb.get("as_of_index")), H)
+            except Exception:
+                pass
+            return jsonify(sb)
         out = ewma_band(td, code, H=H, as_of_index=as_of)
         if out is None:
             # 区分两种"没有带"：① 这个档位的标定还不存在/已过期（数据或口径变了，
