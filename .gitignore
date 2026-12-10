@@ -14,3 +14,6 @@ _srv.log
 _srv.err
 *.swp
 .DS_Store
+
+# 临时安装目录（baostock 探针用，不进仓库）
+.vendor/
