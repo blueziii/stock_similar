@@ -652,7 +652,8 @@ def trend_band():
             # 只在"最近几根"可用：更早的时点，形态检索池会用到 as_of 之后的成熟片段。
             from trend.band_shape import shape_band
             sb = shape_band(td, code, H=H, as_of_index=as_of,\
-                                  mode=(request.args.get("mode") or "shape").strip())
+                                  mode=(request.args.get("mode") or "shape").strip(),
+                                  level=float(request.args.get("level") or 0.6))
             if not sb.get("available"):
                 return jsonify({"error": sb.get("reason") or "该时点不提供形态中心",
                                 "mode": "shape", "as_of_index": as_of,
@@ -695,6 +696,7 @@ if __name__ == "__main__":
     if os.environ.get("TREND_WARM", "1") != "0":
         threading.Thread(target=_warm_periods, daemon=True).start()
     app.run(host="127.0.0.1", port=8600, threaded=True)
+
 
 
 

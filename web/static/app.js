@@ -384,7 +384,7 @@ function render(d) {
   const t = d.target, u = d.unit;
   // 每次出新报告都要把"看图模式"复位：BANDMODE/SCENIDX 是全局的，
   // 不复位就会出现"图例写着零漂移波动带、图上画的是情景路径"（因为新报告没有 band）。
-  BANDMODE = false; SCENIDX = 0;
+  SCENIDX = 0;
   if (!d.total) {
     $('#result').innerHTML = `<div class="err">这段形态在全市场历史里找不到足够相似的片段（可能太独特，或区间太短、太长）。换一段长度不同的区间再试。</div>`;
     return;
@@ -503,8 +503,10 @@ function hideChartLoad() {
 let REND = null;
 
 // false = 现在的模型路径（趋势模型给节点 + 残差块重抽样造波动）
-// true  = 零漂移中心 + EWMA 波动带（中心不预测涨跌，宽度来自该股自身波动）
-let BANDMODE = false;
+// 融合区间**常显**（2026-12 用户要求："放一块，不用按钮切换"）：
+// 主图永远同时画「紫线（形态中心）」+「80% 区间带」，不再有开关。
+// 数据来自 /api/trend/band?mode=fuse（取不到时退 mode=shape，再退零漂移带）。
+const BANDMODE = true;
 
 function legendHTML(t) {
   const real = (t && t.later && (t.real || []).some(b => b))
@@ -519,10 +521,12 @@ function legendHTML(t) {
     return (refY && m[1] === refY) ? `${m[2]}-${m[3]}` : tx;
   };
   if (BANDMODE) {
-    const bAsOf = (REND && REND.band && REND.band.as_of) || '';
-    return `<span><i style="background:#4a463c"></i><b>零漂移中心</b>（不涨不跌）</span>
-      <span><i style="background:#c9bcd8"></i>波动范围 80%（该股 EWMA 波动放大到 k 期）</span>${real}
-      <button type="button" class="lgbtn" id="bandToggle" style="margin-left:auto">换回单线</button>`;
+    const b = REND && REND.band;
+    const fuse = b && b.mode === 'fuse';
+    const cnm = fuse ? '紫线（形态中心）' : '中心（零漂移）';
+    return `<span class="lgmode">画法：${fuse ? '紫线 + 区间' : '中心 + 区间'}</span>
+      <span><i style="background:#6b3fa0"></i><b>${cnm}</b></span>
+      <span><i style="background:#c9bcd8"></i>80% 区间（σ·√k 标定）</span>${real}`;
   }
   const baseNm = (() => {
     try {
@@ -537,15 +541,14 @@ function legendHTML(t) {
   // 「昨天的路径 / 今天的重预测」列出来，于是"节点插值 + 市场条件情景"那张图上，
   // 深绿的条件情景虚线会被误认为"昨天的路径"。
   const modeChip = SIM0
-    ? `<span class="lgmode">画法：情景路径</span>`
+    ? `<span class="lgmode">画法：紫线 + 区间</span>`
     : `<span class="lgmode">画法：节点插值（该时点没有可用情景）</span>`;
 
   if (!SIM0) {
     return `${modeChip}
       <span><i style="background:#6b3fa0"></i><b id="lgsimname">${baseNm}</b></span>
       ${(tp0 && tp0.band) ? '<span><i style="background:#e6dbf0"></i>检验过的波动范围</span>' : ''}
-      ${real}
-      <button type="button" class="lgbtn" id="bandToggle" style="margin-left:auto">看区间（形态中心）</button>`;
+      ${real}`;
   }
 
   // 「昨天的路径」已从图上移除（2026-12，用户要求）：它和主路径常常差 40% 以上，
@@ -555,54 +558,37 @@ function legendHTML(t) {
     <span class="lgwrap"><i style="background:#cbbfe0"></i>其他可能${
       [1, 2, 3].map(i => `<button type="button" class="scenchip${SCENIDX === i ? ' on' : ''}" data-scen="${i}">可能 ${i}</button>`).join('')
     }<button type="button" class="lgbtn" id="lgscenToggle">换一条 ↻</button></span>
-    ${real}
-    <button type="button" class="lgbtn" id="bandToggle" style="margin-left:auto">看区间（形态中心）</button>`;
+    ${real}`;
 }
 
-async function toggleBand() {
-  const btn = document.getElementById('bandToggle');
-  const want = !BANDMODE;
-  const myCode = CUR && CUR.code, myPeriod = PERIOD, myRend = REND;
-  if (want && !(REND && REND.band)) {
-    if (btn) btn.textContent = '正在算…';
-    try {
-      const i1 = OV.offset + SEL.i1;
-      // 先要"形态中心"那版（画法②：中心有起伏）；历史时点拿不到（409）就退回零漂移中心。
-      let j = null;
+// 区间带**常显**：不再有开关。这里只负责按当前股票/周期/档位取一次数据，
+// 拿到后重画。取不到（历史时点/该档位未标定）就静默跳过——主图仍画紫线。
+async function ensureBand() {
+  if (!REND || !OV || !CUR) return;
+  if (REND.band && REND.band.as_of_index === (OV.offset + SEL.i1)
+      && REND.band.horizon === REND.horizon) return;
+  const myRend = REND, myCode = CUR.code, myPeriod = PERIOD;
+  const i1 = OV.offset + SEL.i1, H = REND.horizon;
+  let j = null;
+  try {
+    const r = await fetch(`/api/trend/band?period=${myPeriod}&code=${myCode}` +
+                          `&horizon=${H}&as_of_index=${i1}&mode=fuse&level=0.6`);
+    if (r.ok) { j = await r.json(); if (j && j.error) j = null; }
+    if (!j) {
       const r2 = await fetch(`/api/trend/band?period=${myPeriod}&code=${myCode}` +
-                             `&horizon=${REND.horizon}&as_of_index=${i1}&mode=fuse`);
-      if (r2.ok) {
-        j = await r2.json();
-        if (j.error) j = null;
-      }
-      if (!j) {
-        const r = await fetch(`/api/trend/band?period=${myPeriod}&code=${myCode}` +
-                              `&horizon=${REND.horizon}&as_of_index=${i1}`);
-        j = await r.json();
-        if (j.error) throw new Error(j.error);
-      }
-      if (REND !== myRend || myPeriod !== PERIOD) return;   // 已经换股/换周期，丢弃
-      REND.band = j;
-    } catch (e) {
-      if (btn) btn.textContent = '看区间（形态中心）';
-      alert('区间计算失败：' + e.message);
-      return;
+                             `&horizon=${H}&as_of_index=${i1}&mode=shape&level=0.6`);
+      if (r2.ok) { j = await r2.json(); if (j && j.error) j = null; }
     }
-  }
-  BANDMODE = want;
-  const lg = document.getElementById('legend');
-  if (lg) lg.innerHTML = legendHTML(REND && REND.target);
-  // 带模式下「继承昨天路径」这句没意义，先存原文再摘掉；「换一条」也隐藏
-  const ol = document.getElementById('oneline');
-  if (ol) {
-    if (want) {
-      REND._oneline = REND._oneline || ol.textContent;
-      ol.textContent = REND._oneline.split(' · ')
-        .filter(s => !/继承昨天路径/.test(s)).join(' · ');
-    } else if (REND._oneline) {
-      ol.textContent = REND._oneline;
+    if (!j) {
+      const r3 = await fetch(`/api/trend/band?period=${myPeriod}&code=${myCode}` +
+                             `&horizon=${H}&as_of_index=${i1}`);
+      if (r3.ok) { j = await r3.json(); if (j && j.error) j = null; }
     }
+  } catch (e) {
+    return;                                  // 取不到就不画带，不影响紫线
   }
+  if (REND !== myRend || myPeriod !== PERIOD || !j) return;
+  REND.band = j;
   drawMain(document.getElementById('chart1'), REND);
   bindScenClicks();
   refreshLegend();
@@ -615,8 +601,6 @@ function bindLegend() {
   document.querySelectorAll('#legend .scenchip').forEach(b => {
     b.onclick = () => selectScen(+b.dataset.scen);
   });
-  const bt = document.getElementById('bandToggle');
-  if (bt) bt.onclick = toggleBand;
 }
 
 // 选中情景 / 切模式后重画图例（顺便刷新哪个小按钮是亮的）
@@ -658,12 +642,12 @@ function paintSimCaption() {
     const b = REND.band, last = b.points[b.points.length - 1];
     const shape = (b.mode === 'shape');
     const fuse = (b.mode === 'fuse');
-    const bandTxt = `（标称 80%，σ=${b.sigma_pct}%，${b.horizon} 期后约 `
+    const bandTxt = `（名义 ${b.level_pct || 80}%，σ=${b.sigma_pct}%，${b.horizon} 期后约 `
       + `${((last.lo / b.price - 1) * 100).toFixed(0)}% ~ +${((last.hi / b.price - 1) * 100).toFixed(0)}%）`;
     if (fuse) {
-      cap.innerHTML = `正在看：<b>紫线形态 + 标定幅度</b>（水平取校准中心，起伏取现有紫线的形状，`
-        + `幅度按 |MDD| 重新标定）×${b.shape_scale || 1}）＋<b>区间</b>` + bandTxt
-        + `　<span style="color:#b03a3a">这是"紫线 + 区间"的融合版：比现有紫线准，但中心仍不含方向信息</span>`;
+      cap.innerHTML = `正在看：<b>紫线（校准中心 + 形态）</b>＋<b>80% 区间</b>` + bandTxt
+        + `　<span style="color:#b03a3a">形态幅度按 |MDD| 标定（缩放 ×${b.shape_scale || 1}）；`
+        + `中心那条线不含方向信息</span>`;
     } else if (shape) {
       cap.innerHTML = `正在看：<b>有起伏的中心</b>（零漂移＋标定幅度的形态）＋<b>区间</b>`
         + bandTxt
@@ -672,6 +656,11 @@ function paintSimCaption() {
       cap.innerHTML = `正在看：<b>零漂移中心</b>（假设不涨不跌，${b.price}）＋<b>波动范围</b>`
         + bandTxt
         + `　<span style="color:#b03a3a">这不是方向预测，只回答"能晃多宽"</span>`;
+    }
+    if (b.level_measured_cov_pct != null) {
+      cap.innerHTML += `<div style="margin-top:3px;font-size:11.5px;color:#5b574d">`
+        + `该档位实测：名义 ${b.level_pct || 80}% 的带实际覆盖了 `
+        + `${b.level_measured_cov_pct}% 的样本外路径（窄 ${100 - Math.round((b.level_pct || 80) === 80 ? 100 : (b.level_pct === 60 ? 61 : 48))}% 就少覆盖对应比例）</div>`;
     }
     if ((shape || fuse) && b.n_cand) {
       cap.innerHTML += `<div style="margin-top:3px;font-size:11.5px;color:#5b574d">`
@@ -764,6 +753,7 @@ async function loadTrendPath() {
     REND.trendpath = j;
     hideChartLoad();
     drawMain($('#chart1'), REND);
+    ensureBand();                      // 区间带常显：紫线画完就去取，取不到不影响紫线
     if (badge) {
       const s = j.state_proba || {};
       const Vs = (j.validation || {});
@@ -1397,6 +1387,11 @@ function drawMain(el, d) {
     }
   } catch (e) {}
 }
+
+
+
+
+
 
 
 

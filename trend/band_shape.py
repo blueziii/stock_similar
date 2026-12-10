@@ -39,7 +39,34 @@ _CACHE = {}
 _Z_CACHE = {}
 
 
-def _z_arrays(period, H):
+_LEVEL_CACHE = {}
+
+# 名义覆盖率 → z 的缩放比（由 scripts/calib_band_levels.py 实测：
+# 60% 带宽 ≈ 80% 的 0.62、50% ≈ 0.49）。各档位的精确比值存在 band_levels.json 里。
+LEVEL_FALLBACK = {0.8: 1.0, 0.6: 0.62, 0.5: 0.49}
+
+
+def _level_ratio(period, H, level):
+    """取该档位"名义 level" 的 z 缩放比与实测覆盖率。"""
+    key = (period, H)
+    if key not in _LEVEL_CACHE:
+        fp = os.path.join(ROOT, "data", "trend", "regime", "band_levels.json")
+        try:
+            _LEVEL_CACHE[key] = json.load(open(fp, encoding="utf-8"))
+        except Exception:
+            _LEVEL_CACHE[key] = {}
+    store = _LEVEL_CACHE[key] or {}
+    tag = "%s_%d" % (period, H)
+    res = store.get(tag) or {}
+    pct = int(round(level * 100))
+    covs = [res[k][str(pct)]["cov"] for k in res if str(pct) in res[k]]
+    ratio = (store.get("_ratio") or {}).get(tag, {}).get(str(pct))
+    if ratio is None:
+        ratio = LEVEL_FALLBACK.get(level, 1.0)
+    return float(ratio), (float(np.mean(covs)) if covs else None)
+
+
+def _z_arrays(period, H, level=0.8):
     """取该档位的 production_z（z_lo/z_hi 按 k），带磁盘缓存。"""
     key = (period, H)
     if key in _Z_CACHE:
@@ -87,7 +114,7 @@ def _engine_objects(td, period, H):
     return obj
 
 
-def shape_band(td, code, H=26, as_of_index=None, mode="shape"):
+def shape_band(td, code, H=26, as_of_index=None, mode="shape", level=0.8):
     """返回 dict(points=[{step,k,lo,mid,hi}], ...)；不可用时 available=False 并给原因。
 
     mode:
@@ -112,6 +139,7 @@ def shape_band(td, code, H=26, as_of_index=None, mode="shape"):
     z = _z_arrays(period, H)
     if z is None:
         return dict(available=False, reason="这一档的波动带还没标定")
+    ratio, meas_cov = _level_ratio(period, H, level)
     p0 = float(np.exp(np.asarray(d.Lg[i, j], dtype=float)))
     if not np.isfinite(p0) or p0 <= 0:
         return dict(available=False, reason="当前价无效")
@@ -151,8 +179,8 @@ def shape_band(td, code, H=26, as_of_index=None, mode="shape"):
         meta = dict(n_cand=int(m4.get("n_cand") or 0))
 
     ks = np.arange(1, H + 1, dtype=float)
-    zlo = np.interp(ks, z["ks"], z["zlo"])
-    zhi = np.interp(ks, z["ks"], z["zhi"])
+    zlo = np.interp(ks, z["ks"], z["zlo"]) * ratio
+    zhi = np.interp(ks, z["ks"], z["zhi"]) * ratio
     lo = p0 * np.exp(lg + zlo * sig * np.sqrt(ks))
     hi = p0 * np.exp(lg + zhi * sig * np.sqrt(ks))
     mid = p0 * np.exp(lg)
@@ -167,6 +195,8 @@ def shape_band(td, code, H=26, as_of_index=None, mode="shape"):
     return dict(available=True, mode=mode, period=period, horizon=int(H),
                 code=code, as_of=str(d.dates[i]), as_of_index=i, price=round(p0, 4),
                 sigma_pct=round(sig * 100, 2), k_mdd=round(float(obj["kmdd"]), 3),
+                level=float(level), level_pct=int(round(level * 100)),
+                level_measured_cov_pct=(round(meas_cov, 1) if meas_cov is not None else None),
                 measured_cov_pct=z.get("measured_cov_pct"),
                 band_version=z.get("version"),
                 points=pts, note=note + "；带=σ·√k 标定，标称 80%", **meta)
@@ -179,3 +209,4 @@ def _mdd(prices):
         return 0.0
     peak = np.maximum.accumulate(p)
     return float(np.min(p / peak - 1.0))
+
