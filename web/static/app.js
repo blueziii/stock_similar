@@ -626,12 +626,14 @@ function scenPaths(tp) {
   // 实测三种候选（medoid 8.64pt / 骨架 8.18 / 校准 8.04 / 零漂移 7.99，逐期 MAE 周线 H=26）
   // 说明 medoid 里的随机残差是纯噪声，而"市场腿=0"的架构下最优中心就是平的。
   // 老缓存没有 center 时回退到 medoid，避免接口降级把图带崩。
-  const main = Array.isArray(tp.sim.center) && tp.sim.center.length > 1
-    ? tp.sim.center
-    : (Array.isArray(tp.sim.medoid) ? tp.sim.medoid : []);
-  const mainName = (Array.isArray(tp.sim.center) && tp.sim.center.length > 1)
-    ? '条件中心'
-    : '代表性情景';
+  // 主紫线 = sim.main（校准中心 + 真实残差形状，终点锚定在中心上）。
+  // 回退顺序：main → center（纯直线）→ medoid（老缓存）。
+  const hasMain = Array.isArray(tp.sim.main) && tp.sim.main.length > 1;
+  const hasCenter = Array.isArray(tp.sim.center) && tp.sim.center.length > 1;
+  const main = hasMain ? tp.sim.main
+    : (hasCenter ? tp.sim.center : (Array.isArray(tp.sim.medoid) ? tp.sim.medoid : []));
+  const mainName = hasMain ? '条件中心 + 情景形状'
+    : (hasCenter ? '条件中心' : '代表性情景');
   if (main.length < 2) return [];         // 没有主路径就别返回半成品，否则下游取 [0].price 会抛错
   return [{ name: mainName, arr: main }]
     .concat((tp.sim.scenarios || []).slice(0, 3)

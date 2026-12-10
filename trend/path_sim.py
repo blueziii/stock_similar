@@ -732,6 +732,28 @@ def _center_path(p0, H, ml, shrink, exc_pct=0.0):
     return out
 
 
+def _main_path(p0, H, ml, shrink, exc_pct, rets, mu, med):
+    """主紫线 = 校准中心（水平）+ medoid 的残差形状（起伏），终点锚定在中心上。
+
+    `rets`：(n_paths, H) 每条情景的逐期对数收益增量（含骨架 mu）
+    `mu`  ：骨架逐期增量（对数）
+    `med` ：代表性情景的下标
+    形状项 `shape = cumsum(rets[med]) − cumsum(mu)` 是"这条情景比骨架多走了多少"；
+    再减掉 `shape[-1]·(k+1)/H` 使它终点归零 → 终点仍严格等于校准中心，不带水平偏差。
+    """
+    H = int(H)
+    add = (float((ml or {}).get("add_pct") or 0.0) + float(exc_pct or 0.0)) / 100.0
+    center_log = np.array([add * (k + 1) / max(1, H) for k in range(H)])
+    shape = np.cumsum(np.asarray(rets[med], dtype=float)[:H]) - np.cumsum(
+        np.asarray(mu, dtype=float)[:H])
+    shape = shape - shape[-1] * (np.arange(1, H + 1) / max(1, H))
+    out = [dict(step=0, price=round(float(p0), 4))]
+    for k in range(H):
+        out.append(dict(step=int(k + 1),
+                        price=round(float(p0) * float(np.exp(center_log[k] + shape[k])), 4)))
+    return out
+
+
 def _center_mode(ml, shrink, exc_pct=0.0):
     on = bool((ml or {}).get("enabled"))
     has_exc = abs(float(exc_pct or 0.0)) > 1e-9
@@ -1008,6 +1030,12 @@ def simulate(td, code, as_of_index=None, H=26, n_paths=500, n_show=6, verbose=Fa
         # 但那是**相对**信息，摊到单只股票的绝对价格上不足以战胜大盘自身的波动。
         # 所以主中心按 CENTER_SHRINK 收缩到 flat；等市场腿通过验收后再放开。
         center=_center_path(p0, H, _ml, CENTER_SHRINK, _exc_pct),
+        # 主紫线（页面上画的那条）= **校准中心 + 一条真实残差形状**。
+        # 纯中心是"匀速直线"（数学上就是期望，没有任何起伏），看起来不像真实走势；
+        # 而 500 条情景里的 medoid 又带着随机残差、连水平都不准。
+        # 这里把两者拆开用：**水平**取校准中心（已验证 RankIC 0.23、十档单调），
+        # **形状**取 medoid 的残差增量，并把它在终点处归零（保证终点仍等于校准中心）。
+        main=_main_path(p0, Hh, _ml, CENTER_SHRINK, _exc_pct, rets, mu, med),
         center_mode=_center_mode(_ml, CENTER_SHRINK, _exc_pct),
         scenarios=[to_path(paths[k], p0) for k in alt],
         metrics=dict(medoid_end_ret=round(float(np.expm1(term[med])) * 100, 2),
