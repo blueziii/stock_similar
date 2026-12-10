@@ -57,16 +57,19 @@ from prediction_v2.experiments.model_benchmark import _folds  # noqa: E402
 CFG = [("w", 13, 3), ("w", 26, 3), ("d", 20, 10), ("d", 60, 10)]
 POOL = {"w": dict(t_stride=1, j_cap=None), "d": dict(t_stride=3, j_cap=2500),
         "m": dict(t_stride=1, j_cap=1200)}
-VARIANTS = ["A", "B", "C1", "C2", "D1", "D2", "D3", "D4"]
+VARIANTS = ["A", "B", "M", "K", "C1", "C2", "D1", "D2", "D3", "D4", "D5"]
 VARIANT_DESC = {
     "A": "现有紫线",
     "B": "零漂移",
+    "M": "完全跟随大盘(用真实大盘=上限参考)",
+    "K": "生产校准中心（无形态）",
     "C1": "状态期望（规则态）",
     "C2": "状态期望（学习态）",
     "D1": "状态+检索+校准（规则态）",
     "D2": "状态+检索+校准（学习态）",
     "D3": "状态+检索·纯形态（规则态）",
     "D4": "零漂移中心+形态·幅度校准（规则态）",
+    "D5": "校准中心+标定形态（规则态）",
 }
 
 
@@ -99,6 +102,29 @@ def metrics(pred, act, p0):
     out["step_dir"] = float(np.mean(np.sign(pred[1:] - p0) == np.sign(act[1:] - p0)))
     out["vol_ratio"] = float(dp.std() / da.std()) if da.std() > 1e-12 else np.nan
     out["mdd_err"] = float(abs(mdd_of(pred) - mdd_of(act)) * 100)
+    return out
+
+
+def metrics_vs_market(pred, act, mkt_path, p0):
+    """相对"跟随大盘"那一档的指标（衡量**个股相对强弱**的预测力）。
+
+    mkt_path: 与 act 等长的"大盘跟随"价格路径（第 0 个是起点）。
+    这里的基线不是"不涨不跌"，而是"这只股票接下来完全跟着大盘走"——
+    对"预测走势"这件事，这才是诚实的对照：打不过它，说明模型说不出谁强谁弱。
+    """
+    pred = np.asarray(pred, dtype=float)
+    act = np.asarray(act, dtype=float)
+    mkt = np.asarray(mkt_path, dtype=float)
+    m = min(pred.size, act.size, mkt.size)
+    pred, act, mkt = pred[:m], act[:m], mkt[:m]
+    out = {}
+    out["mae_vs_mkt"] = float(np.mean(np.abs(pred[1:] - act[1:])) / p0 * 100)
+    out["mkt_mae_vs_mkt"] = float(np.mean(np.abs(mkt[1:] - act[1:])) / p0 * 100)
+    # 超额方向：终点相对大盘是跑赢还是跑输
+    pe = pred[-1] / mkt[-1] - 1.0
+    ae = act[-1] / mkt[-1] - 1.0
+    out["dir_ex"] = float(np.sign(pe) == np.sign(ae) and abs(ae) > 1e-9)
+    out["ex_end_err"] = float(abs(pe - ae) * 100)
     return out
 
 
@@ -300,15 +326,20 @@ def run_config(period="w", H=26, stride=3, n_test=120, n_cal=70, folds_used=("la
             if not np.isfinite(act).all() or act[0] <= 0:
                 continue
             preds = {"B": zero_path(p0, H)}
+            s_live = None
             try:
                 from trend.path_sim import simulate
-                s = simulate(td, code, as_of_index=i, H=H)
-                if s and s.get("main"):
-                    arr = np.array([q["price"] for q in s["main"]], dtype=float)
+                s_live = simulate(td, code, as_of_index=i, H=H)
+                if s_live and s_live.get("main"):
+                    arr = np.array([q["price"] for q in s_live["main"]], dtype=float)
                     if arr.size >= H + 1:
                         preds["A"] = arr[:H + 1]
             except Exception:
-                pass
+                s_live = None
+            # M：完全跟随大盘（个股相对强弱的诚实基线）
+            mk = np.asarray(td.p2.mkt_lg[i:i + H + 1], dtype=float) - float(td.p2.mkt_lg[i])
+            if np.isfinite(mk).all():
+                preds["M"] = p0 * np.exp(mk)
             for tag, key in (("rule", "C1"), ("learned", "C2")):
                 p, info = forecast_C(models[tag], i, j, H)
                 preds[key] = p
@@ -321,13 +352,26 @@ def run_config(period="w", H=26, stride=3, n_test=120, n_cal=70, folds_used=("la
                     preds["D3"] = p3
                     p4, _ = forecast_D4(models[tag], pools[tag], i, j, H, kmdd, cand=cand)
                     preds["D4"] = p4
-            if "A" not in preds or "D4" not in preds:
+                    # D5：**有证据的水平**（生产校准中心）+ **标定幅度的形态**（D4 的零均值起伏）
+                    if s_live and s_live.get("center"):
+                        cen = np.array([q["price"] for q in s_live["center"]], dtype=float)[:H + 1]
+                        if cen.size >= H + 1 and np.isfinite(cen).all():
+                            lc = np.log(cen[1:] / p0)
+                            l4 = np.log(p4[1:] / p0)
+                            preds["D5"] = p0 * np.exp(np.concatenate([[0.0], lc + l4]))
+                            # K：只有校准中心、不带任何形态——直接检验"能不能预测相对强弱"
+                            preds["K"] = p0 * np.exp(np.concatenate([[0.0], lc]))
+            if "A" not in preds or "D4" not in preds or "M" not in preds:
                 continue
             row = dict(i=i, j=j, date=str(d.dates[i]), p0=p0,
                        mkt_vol=_mkt_vol(td, i),
                        state0=int(need[i, j]))
             for k in VARIANTS:
+                if k not in preds:
+                    continue
                 for mk, mv in metrics(preds[k], act, p0).items():
+                    row[k + "." + mk] = mv
+                for mk, mv in metrics_vs_market(preds[k], act, preds["M"], p0).items():
                     row[k + "." + mk] = mv
                 # 预测路径自己的状态序列 vs 实际状态序列（趋势转换判断）
                 ps = forecast_path_states(models["rule"], i, j, preds[k], period)
@@ -405,23 +449,30 @@ def _summarize(rows, H, stride):
         d_ = dict(n=len(rows))
         for mk in ("mae_pt", "end_err", "shape_err", "peak_t", "trough_t",
                    "peak_val", "trough_val", "vol_ratio", "mdd_err",
-                   "state_acc", "turn_acc"):
+                   "state_acc", "turn_acc", "mae_vs_mkt", "mkt_mae_vs_mkt",
+                   "ex_end_err"):
             d_[mk] = _mean(k + "." + mk)
-        for mk in ("dir_end", "step_dir", "shape_corr"):
+        for mk in ("dir_end", "step_dir", "shape_corr", "dir_ex"):
             d_[mk] = _mean(k + "." + mk)
         agg[k] = d_
 
     # 配对差 + 块 bootstrap（只有这些才允许下"更好/更差"的结论）
     base = np.array([r["B.mae_pt"] for r in rows], dtype=float)
+    mkt_base = np.array([r["M.mae_vs_mkt"] for r in rows], dtype=float)
     stats, plist, plab = {}, [], []
     targets = [k for k in VARIANTS if k != "B"]
     for k in targets:
-        diff = np.array([r[k + ".mae_pt"] for r in rows], dtype=float) - base
+        diff = np.array([r.get(k + ".mae_pt", np.nan) for r in rows], dtype=float) - base
         bb = block_bootstrap(dates, diff, du, block, n_boot=1000)
         e_base = np.array([r["B.end_err"] for r in rows], dtype=float)
-        diff_e = np.array([r[k + ".end_err"] for r in rows], dtype=float) - e_base
+        diff_e = np.array([r.get(k + ".end_err", np.nan) for r in rows], dtype=float) - e_base
         bb_e = block_bootstrap(dates, diff_e, du, block, n_boot=1000)
-        stats[k] = dict(mae_diff=bb, end_diff=bb_e)
+        # 相对"跟随大盘"的配对差（衡量个股相对强弱的预测力）
+        diff_m = np.array([r.get(k + ".mae_vs_mkt", np.nan) for r in rows], dtype=float) - mkt_base
+        okm = np.isfinite(diff_m)
+        bb_m = block_bootstrap([dates[q] for q in range(len(dates)) if okm[q]],
+                               diff_m[okm], du, block, n_boot=1000) if okm.sum() > 30 else None
+        stats[k] = dict(mae_diff=bb, end_diff=bb_e, mkt_diff=bb_m)
         # 单侧 p：H1 为"比零漂移更准"（差值为负）
         if bb:
             plist.append(min(bb["p"], 1.0))
@@ -555,6 +606,21 @@ def print_report(res):
             for gname, g in s["groups"].items():
                 print(("  %-6s" + " %8.2f" * len(VARIANTS)) % (
                     gname, *[_g(g.get(k)) for k in VARIANTS]))
+
+        # ---- 第二张表：相对"跟随大盘"（衡量个股相对强弱的预测力）----
+        print("\n  相对大盘口径（基线 M＝完全跟随大盘；这里才看得出\"谁强谁弱\"的预测力）：")
+        print("  %-26s %10s %10s %10s %8s" % ("方法", "超额MAE", "M的超额MAE", "差(配对)", "超额方向%"))
+        for k in VARIANTS:
+            if k == "M":
+                continue
+            a = s["agg"][k]
+            bb = s["paired"].get(k, {}).get("mkt_diff")
+            print("  %-26s %10.2f %10.2f %10s %8.1f" % (
+                "%s %s" % (k, VARIANT_DESC[k]), _g(a["mae_vs_mkt"]),
+                _g(a.get("mkt_mae_vs_mkt")), 
+                ("%+0.2f" % bb["mean"]) if bb else "  ——",
+                _g(a.get("dir_ex"), 100)))
+        print("  注：M 的\"超额MAE\"就是真实超额幅度；差为负 = 比\"跟着大盘走\"更准。")
         t = fd.get("transition")
         if t:
             print("\n  状态演变（第二步）样本外：n=%d  Viterbi 逐步命中 %.1f%% vs 状态不变 %.1f%%" % (
@@ -602,3 +668,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
