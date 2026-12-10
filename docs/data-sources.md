@@ -8,7 +8,7 @@
 | 数据 | 接口 | 覆盖 | 备注 |
 |---|---|---|---|
 | **个股日线（长历史）** | 已经在 `data/sina_all.pkl` 里 | sz000001 到 **1993-04**、sh600519 到 2001、sh601318 到 2007，中位 2272 根 | 不用抓。`scripts/build_cache_v2.py` 的 `MIN_YEAR=2019` 把它裁掉了 |
-| **个股 5 分钟 K 线** | `push2his.eastmoney.com/api/qt/stock/kline/get?klt=5`（**直连**） | 每次约 1000 根 ≈ 20 个交易日，可用 `beg/end` 翻页 | README 之前写"push2his 拿不到"，实测**直连可用**、走代理反而断连 |
+| **个股 5 分钟 K 线** | `push2his.eastmoney.com/api/qt/stock/kline/get?klt=5`（**直连**） | **只有最近约 32 个交易日**（2026-10-28 起） | README 之前写"拿不到"，实测直连可用；但 `lmt` 加到 3000、`beg/end` 往前翻都拿不到更早 —— `klt=15/30/60` 同样只到 2026-10-28。新浪 5 分钟 `datalen=1023` 只有 22 个交易日，腾讯 `mkline` 不可用。**结论：分钟级只能拿近一个多月，做不了多年波动模型** |
 | **个股 1 分钟 K 线** | 同上，`klt=1` | 同上 | 同上 |
 | **市场级两融汇总** | `datacenter-web.eastmoney.com` → `RPTA_RZRQ_LSHJ` | **2010-03-31 → 今日**，日度 | 字段含 `RZYE`（融资余额）、`RZYEZB`（占流通市值比）、`RZMRE`（融资买入额）、`LTSZ` |
 | **北向资金日度** | 同域 → `RPT_MUTUAL_DEAL_HISTORY` | **2014-11-17 → 今日**（按 `MUTUAL_TYPE` 分沪股通/深股通） | 部分"合计"类型自 2024-08 起为 null，**分通道的 004/006 仍有值** |
