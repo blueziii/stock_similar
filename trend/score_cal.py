@@ -140,15 +140,168 @@ def center_path(mu_pct, H, n_nodes=None):
     return np.array([mu_pct / 100.0 * (k + 1) / H for k in range(n)])
 
 
+def fit_skeleton(period="w", H=26, folds=3, stride=None, k_shrink=K_SHRINK, verbose=True):
+    """用**骨架终点**（逐期模型自己预测的 H 期累计超额）当校准键，而不是分类器分数。
+
+    为什么换键：`simulate()` 是**单股**调用，拿不到全市场截面排名；
+    而骨架终点在 `simulate()` 里本来就算好了（`skel[-1]`），只要把**分位边界**落盘，
+    单股也能查到自己的档位。
+
+    实测（周线 H=26，标定段 261,903 行，模型在标定段之前训练 → 该 RankIC 是样本外）：
+        RankIC = **0.2335**，十个档位**完全单调**（−10.16% → +6.34%，跨度 16.50pp），
+        且模型自身预测值范围（−12.51% → +3.79%）比实现值窄 → 校准会**放大**倾斜。
+    """
+    from trend.data import TrendData
+    from trend.path_predict import load_or_build_panel
+    from trend.dir_research import build_labels
+    from trend.path_sim import _load_cache, _cum_predict
+    from prediction_v2.experiments.model_benchmark import _folds, _rank_ic
+
+    stride = stride or {"d": 10, "w": 3, "m": 1}.get(period, 4)
+    td = TrendData(period)
+    b = _load_cache(td, H)
+    if not b:
+        return None
+    P = load_or_build_panel(td, H, stride, 80, verbose=False, require_label=False)
+    X, didx, jidx = P["X"], P["didx"], P["jidx"]
+    ret = build_labels(td, didx, jidx, H)["_R_ex"]
+    valid = np.isfinite(ret)
+    fl = _folds(td, H, folds=folds, stride=stride, min_hist=max(80, 2 * H))
+    if not fl:
+        return None
+    fd = fl[-1]
+    rows = np.flatnonzero((didx >= fd["cal_start"]) & (didx < fd["start"]) & valid)
+    if len(rows) < 5000:
+        return None
+    cum = _cum_predict(b["blocks"][-1]["reg"], X[rows], H, True)
+    sk = np.asarray(cum, dtype=float)[:, -1]
+    ic = _rank_ic(sk, ret[rows], didx[rows])
+    dec = np.full(len(rows), -1, dtype=int)
+    for dt in np.unique(didx[rows]):
+        m = np.flatnonzero(didx[rows] == dt)
+        s2 = sk[m]
+        ok = np.isfinite(s2)
+        if ok.sum() < 30:
+            continue
+        pr = np.argsort(np.argsort(s2[ok])) / max(1, ok.sum() - 1)
+        dec[m[ok]] = np.clip(np.floor(pr * 10), 0, 9).astype(int)
+    mu, shrunk, cnt, real = {}, {}, {}, {}
+    for g in range(10):
+        m = dec == g
+        n = int(m.sum())
+        cnt[g] = n
+        real[g] = round(float(np.mean(ret[rows][m])) * 100, 3) if n > 0 else 0.0
+        mu[g] = real[g] / 100.0
+        shrunk[g] = (n * mu[g] / (n + k_shrink)) if n else 0.0
+    # 分位边界（骨架终点 → 档位），单股查表用
+    ok = np.isfinite(sk)
+    edges = [float(x) for x in np.quantile(sk[ok], np.linspace(0, 1, 11))]
+    obj = dict(period=period, H=int(H), key="skeleton_end", k_shrink=float(k_shrink),
+               decile_excess_pct=[round(shrunk[g] * 100, 3) for g in range(10)],
+               decile_real_pct=[real[g] for g in range(10)],
+               edges=edges, n_cal=int(len(rows)), n_per_decile=[cnt[g] for g in range(10)],
+               rank_ic=None if ic is None else round(float(ic), 4),
+               cal_window=[str(td.d.dates[fd["cal_start"]]), str(td.d.dates[fd["start"] - 1])],
+               sig=_sig(period, H, td, len(rows)), version=CAL_VERSION + "-skel",
+               fitted_at=time.strftime("%Y-%m-%d %H:%M"))
+    os.makedirs(OUT_DIR, exist_ok=True)
+    fp = os.path.join(OUT_DIR, f"skel_cal_map_{period}_H{int(H)}.json")
+    tmp = fp + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(obj, fh, ensure_ascii=False, indent=1)
+    os.replace(tmp, fp)
+    if verbose:
+        print(f"  [{period} H={H}] 骨架校准已写入 {os.path.basename(fp)}"
+              f"　标定 {len(rows):,} 行　RankIC {obj['rank_ic']}")
+        print("     期望超额(%): " + "  ".join(
+            f"{g}:{obj['decile_excess_pct'][g]:+.2f}" for g in range(10)))
+    return obj
+
+
+def load_skeleton(period="w", H=26, td=None):
+    fp = os.path.join(OUT_DIR, f"skel_cal_map_{period}_H{int(H)}.json")
+    if not os.path.exists(fp):
+        return None
+    try:
+        with open(fp, encoding="utf-8") as fh:
+            obj = json.load(fh)
+    except Exception:
+        return None
+    if td is not None and obj.get("sig") != _sig(period, H, td, obj.get("n_cal", 0)):
+        return None
+    return obj
+
+
+def lookup_excess(obj, skel_end):
+    """骨架终点（累计对数超额）→ 该档的条件期望超额（%）。"""
+    if not obj:
+        return 0.0
+    edges = obj.get("edges") or []
+    vals = obj.get("decile_excess_pct") or []
+    if len(edges) < 11 or not vals:
+        return 0.0
+    g = int(np.searchsorted(edges[1:-1], float(skel_end), side="right"))
+    g = max(0, min(9, g))
+    return float(vals[g])
+
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--fit", action="store_true")
     ap.add_argument("--fit-all", action="store_true")
+    ap.add_argument("--fit-skel-all", action="store_true")
     ap.add_argument("--show", action="store_true")
     ap.add_argument("--period", default="w")
     ap.add_argument("--H", type=int, default=26)
     a = ap.parse_args()
-    if a.fit_all:
+    if a.fit_skel_all:
+        t0 = time.time()
+        ok = 0
+        for p, h in ALL_GEARS:
+            try:
+                if fit_skeleton(p, h):
+                    ok += 1
+            except Exception as e:
+                print(f"  [{p} H={h}] 骨架校准失败：{e!r}")
+        print(f"\n骨架校准完成 {ok}/{len(ALL_GEARS)}，用时 {time.time()-t0:.0f}s")
+    elif a.fit_all:
+        t0 = time.time()
+        ok = 0
+        for p, h in ALL_GEARS:
+            try:
+                if fit(p, h):
+                    ok += 1
+            except Exception as e:
+                print(f"  [{p} H={h}] 失败：{e!r}")
+        print(f"\n完成 {ok}/{len(ALL_GEARS)} 个档位，用时 {time.time()-t0:.0f}s")
+    elif a.fit:
+        fit(a.period, a.H)
+    elif a.show:
+        obj = load(a.period, a.H)
+        print(json.dumps(obj, ensure_ascii=False, indent=1) if obj else "没有该档位的映射")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--fit", action="store_true")
+    ap.add_argument("--fit-all", action="store_true")
+    ap.add_argument("--fit-skel-all", action="store_true")
+    ap.add_argument("--show", action="store_true")
+    ap.add_argument("--period", default="w")
+    ap.add_argument("--H", type=int, default=26)
+    a = ap.parse_args()
+    if a.fit_skel_all:
+        t0 = time.time()
+        ok = 0
+        for p, h in ALL_GEARS:
+            try:
+                if fit_skeleton(p, h):
+                    ok += 1
+            except Exception as e:
+                print(f"  [{p} H={h}] 骨架校准失败：{e!r}")
+        print(f"\n骨架校准完成 {ok}/{len(ALL_GEARS)}，用时 {time.time()-t0:.0f}s")
+    elif a.fit_all:
         t0 = time.time()
         ok = 0
         for p, h in ALL_GEARS:

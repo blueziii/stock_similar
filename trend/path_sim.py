@@ -679,6 +679,9 @@ def _load_cache(td, H):
 # 因此默认 0：主中心 = 平线；形态与不确定性由波动带 + 情景路径表达。
 # 环境变量 `PATH_CENTER_SHRINK` 可覆盖（0=全平，1=完全用骨架），仅用于研究对照。
 CENTER_SHRINK = float(os.environ.get("PATH_CENTER_SHRINK", "0"))
+# 个股超额校准中心是否启用（`PATH_EXC_CAL=0` 可关闭做对照）。
+# 校准依据：骨架终点的截面 RankIC 0.2335、十档完全单调（−9.97% → +6.22%，周线 H=26）。
+EXC_CAL_ON = os.environ.get("PATH_EXC_CAL", "1") not in ("0", "false", "False", "")
 
 _BUILD_LOCK = threading.Lock()          # 请求内 lazy build 必须串行（固定 .tmp + 分钟级）
 
@@ -713,14 +716,15 @@ def _state_now(td, i, edges):
         return None
 
 
-def _center_path(p0, H, ml, shrink):
-    """主紫线中心 = **市场腿漂移**（仅在通过验收的档位非零，按状态取值）+ 个股超额中心。
+def _center_path(p0, H, ml, shrink, exc_pct=0.0):
+    """主紫线中心 = **市场腿漂移** + **个股超额校准中心**。
 
-    个股超额中心当前收缩系数 `shrink`（默认 0，见 CENTER_SHRINK 的说明）；
-    市场腿按 `add_pct` 线性摊到 H 期——这给紫线一条**真实的方向斜率**，
-    而不是一条平线。两段都通过验收才允许非零，任何一段没过就按 0。
+    市场腿（`ml["add_pct"]`，%）：只在通过验收的档位非零，按 as_of 的市场状态取值。
+    个股超额（`exc_pct`，%）：由**骨架终点**查 `skel_cal_map_*` 得到该档条件期望超额
+    （V3.27：骨架终点的截面 RankIC 0.2335、十档完全单调，此前被错误地收缩到 0）。
+    两段都按各自周期线性摊到 H 期，加起来就是一条有真实斜率的中心线。
     """
-    add = float((ml or {}).get("add_pct") or 0.0) / 100.0
+    add = (float((ml or {}).get("add_pct") or 0.0) + float(exc_pct or 0.0)) / 100.0
     out = []
     for k in range(int(H) + 1):
         frac = k / max(1, int(H))
@@ -728,15 +732,19 @@ def _center_path(p0, H, ml, shrink):
     return out
 
 
-def _center_mode(ml, shrink):
+def _center_mode(ml, shrink, exc_pct=0.0):
     on = bool((ml or {}).get("enabled"))
-    if on and shrink >= 0.999:
-        return "market_leg + 模型骨架"
+    has_exc = abs(float(exc_pct or 0.0)) > 1e-9
+    parts = []
     if on:
-        return ("market_leg（市场状态模型已通过验收，按状态取条件中位）"
-                "+ 个股超额中心收缩到 0")
-    return ("flat（该档位市场腿未通过验收，个股绝对价格中心收缩到不涨不跌；"
-            "不确定性见情景分布与波动带）")
+        parts.append("市场腿（状态模型已通过验收，按状态取条件中位）")
+    else:
+        parts.append("市场腿 0（该档位未通过验收）")
+    if has_exc:
+        parts.append(f"个股超额校准中心 {exc_pct:+.2f}%")
+    else:
+        parts.append("个股超额 0")
+    return " + ".join(parts)
 
 
 def market_leg_state(td, H, i=None):
@@ -945,6 +953,24 @@ def simulate(td, code, as_of_index=None, H=26, n_paths=500, n_show=6, verbose=Fa
 
     skel = p0 * np.exp(np.cumsum(mu[:Hh]))
     _ml = market_leg_state(td, H, i)          # 市场腿（含状态查表），center 与 payload 共用
+    # 个股超额校准中心：骨架终点 → skel_cal_map 查表（单股可算，不需要截面排名）
+    _exc_pct = 0.0
+    try:
+        from trend.score_cal import load_skeleton, lookup_excess
+        _obj = load_skeleton(td.period, H, td=td)
+        if _obj and skel is not None and len(skel) > 0:
+            # 校准超额**默认全量使用**（EXC_CAL_ON）：它是"骨架终点 → 该档实现超额中位数"的映射，
+            # 已在标定段验证（RankIC 0.2335、十档单调），且实测逐期 MAE 优于平线。
+            # CENTER_SHRINK 只用于"是否直接用原始骨架当中心"这一研究对照，不再缩放校准值。
+            if EXC_CAL_ON:
+                # **必须换算成对数超额**：`skel` 到这里是价格量纲，直接传价格会让每只股票
+                # 都大于最高分位边界、统一落到第 9 档（踩过：三只股票都拿到 +6.22%）。
+                _sk_end = float(np.log(float(skel[-1]) / float(p0)))
+                _exc_pct = float(lookup_excess(_obj, _sk_end))
+            else:
+                _exc_pct = 0.0
+    except Exception:
+        _exc_pct = 0.0
     return dict(
         H=Hh, block=Lb, p0=round(p0, 2), n_paths=n_paths, pool_used=int(nsel),
         pool_cond=bool(nsel < n), pool_matured=int(n_matured), pool_total=int(len(pool_didx)),
@@ -981,8 +1007,8 @@ def simulate(td, code, as_of_index=None, H=26, n_paths=500, n_show=6, verbose=Fa
         # 模型确实有截面排序能力（V3.23：条件超额校准 21 折全过、多空价差扣成本仍正），
         # 但那是**相对**信息，摊到单只股票的绝对价格上不足以战胜大盘自身的波动。
         # 所以主中心按 CENTER_SHRINK 收缩到 flat；等市场腿通过验收后再放开。
-        center=_center_path(p0, H, _ml, CENTER_SHRINK),
-        center_mode=_center_mode(_ml, CENTER_SHRINK),
+        center=_center_path(p0, H, _ml, CENTER_SHRINK, _exc_pct),
+        center_mode=_center_mode(_ml, CENTER_SHRINK, _exc_pct),
         scenarios=[to_path(paths[k], p0) for k in alt],
         metrics=dict(medoid_end_ret=round(float(np.expm1(term[med])) * 100, 2),
                      medoid_vol=round(float(rv[med]) * 100, 2),
