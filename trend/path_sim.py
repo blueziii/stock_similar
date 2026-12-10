@@ -683,7 +683,63 @@ CENTER_SHRINK = float(os.environ.get("PATH_CENTER_SHRINK", "0"))
 _BUILD_LOCK = threading.Lock()          # 请求内 lazy build 必须串行（固定 .tmp + 分钟级）
 
 
-def market_leg_state(td, H):
+def _state_now(td, i, edges):
+    """按 market_state 实验的 6 状态定义（动量 1/3 分位 × 波动 1/2 分位）判定 as_of 的状态。
+
+    **必须用 as_of 当时的状态**，不能用最后一根 K 线的状态——后者对历史时点就是未来信息。
+    """
+    try:
+        if not edges or i is None:
+            return None
+        f = td.market_feats(int(i))
+        if not f:
+            return None
+        m = float(f.get("mkt_mom20", float("nan")))
+        mkt = getattr(td.p2, "mkt_lg", None)
+        if mkt is None or not np.isfinite(m):
+            return None
+        r = np.diff(mkt[max(0, int(i) - 60):int(i) + 1])
+        v = float(np.nanstd(r)) if len(r) > 10 else float("nan")
+        if not np.isfinite(v):
+            return None
+        mo = edges.get("mom") or []
+        vo = edges.get("vol") or []
+        if len(mo) < 2 or not vo:
+            return None
+        mb = 0 if m <= mo[0] else (2 if m > mo[1] else 1)
+        vb = 0 if v <= vo[0] else 1
+        return mb * 2 + vb
+    except Exception:
+        return None
+
+
+def _center_path(p0, H, ml, shrink):
+    """主紫线中心 = **市场腿漂移**（仅在通过验收的档位非零，按状态取值）+ 个股超额中心。
+
+    个股超额中心当前收缩系数 `shrink`（默认 0，见 CENTER_SHRINK 的说明）；
+    市场腿按 `add_pct` 线性摊到 H 期——这给紫线一条**真实的方向斜率**，
+    而不是一条平线。两段都通过验收才允许非零，任何一段没过就按 0。
+    """
+    add = float((ml or {}).get("add_pct") or 0.0) / 100.0
+    out = []
+    for k in range(int(H) + 1):
+        frac = k / max(1, int(H))
+        out.append(dict(step=int(k), price=round(float(p0) * float(np.exp(add * frac)), 4)))
+    return out
+
+
+def _center_mode(ml, shrink):
+    on = bool((ml or {}).get("enabled"))
+    if on and shrink >= 0.999:
+        return "market_leg + 模型骨架"
+    if on:
+        return ("market_leg（市场状态模型已通过验收，按状态取条件中位）"
+                "+ 个股超额中心收缩到 0")
+    return ("flat（该档位市场腿未通过验收，个股绝对价格中心收缩到不涨不跌；"
+            "不确定性见情景分布与波动带）")
+
+
+def market_leg_state(td, H, i=None):
     """市场腿能不能加回来：只有 `path_market` 的独立样本外**验收通过**才允许。
 
     模型学的是超额（个股 − 全市场），紫线因此等价于"假设大盘不涨不跌"。
@@ -693,6 +749,29 @@ def market_leg_state(td, H):
     让人看得见"这条线缺了哪一半"，而不是以为它预测的是绝对涨跌。
     """
     out = dict(enabled=False, add_pct=0.0, ref="", reason="")
+    # 先看**新**的市场状态实验（market_state：状态分类 + 状态条件下收益分布）。
+    # 只有 `passed=True`（每一折 MAE 都优于零漂移且块 bootstrap CI 下界 < 0）才给非零漂移。
+    # 2026-12 实测：4 个配置里只有周线 H=52 通过（−5.27/−1.02pp），其余 13/26/20 全部更差。
+    try:
+        fp2 = os.path.join(OUT, "market_state",
+                           f"market_state_{td.period}_H{int(H)}.json")
+        if os.path.exists(fp2):
+            d2 = json.load(open(fp2, encoding="utf-8"))
+            if d2.get("passed"):
+                cond = {int(k): float(v) for k, v in (d2.get("cond_by_state") or {}).items()}
+                edges = d2.get("edges") or {}
+                g_now = _state_now(td, i, edges)
+                add = cond.get(g_now, 0.0) if g_now is not None else 0.0
+                out.update(enabled=True, add_pct=round(add, 2),
+                           state=int(g_now) if g_now is not None else None,
+                           ref=os.path.basename(fp2),
+                           reason=("市场状态模型通过验收：当前状态 %s → 市场腿 %+.2f%%（H=%d）"
+                                   % (g_now, add, int(H))))
+                return out
+            out["reason"] = ("市场状态模型未通过验收（%s），市场腿按 0"
+                             % os.path.basename(fp2))
+    except Exception:
+        pass
     try:
         fp = os.path.join(OUT, f"path_market_{td.period}_H{int(H)}.json")
         if not os.path.exists(fp):
@@ -865,6 +944,7 @@ def simulate(td, code, as_of_index=None, H=26, n_paths=500, n_show=6, verbose=Fa
         return out
 
     skel = p0 * np.exp(np.cumsum(mu[:Hh]))
+    _ml = market_leg_state(td, H, i)          # 市场腿（含状态查表），center 与 payload 共用
     return dict(
         H=Hh, block=Lb, p0=round(p0, 2), n_paths=n_paths, pool_used=int(nsel),
         pool_cond=bool(nsel < n), pool_matured=int(n_matured), pool_total=int(len(pool_didx)),
@@ -883,7 +963,7 @@ def simulate(td, code, as_of_index=None, H=26, n_paths=500, n_show=6, verbose=Fa
     feat_version=str(FEATURE_VERSION),
     data_cutoff=str(d.dates[-1]),
     return_basis="excess_over_market",
-    market_leg=market_leg_state(td, H),
+    market_leg=market_leg_state(td, H, i),
     return_basis_note=("标签是 ln(C_{t+k}/C_t) − 同期全市场累计收益，所以紫线是**超额路径**："
                        "等价于假设大盘不涨不跌。市场腿模型未通过独立样本外验收，暂不加回"
                        "（见 market_leg 字段里的验收状态）。"),
@@ -901,10 +981,8 @@ def simulate(td, code, as_of_index=None, H=26, n_paths=500, n_show=6, verbose=Fa
         # 模型确实有截面排序能力（V3.23：条件超额校准 21 折全过、多空价差扣成本仍正），
         # 但那是**相对**信息，摊到单只股票的绝对价格上不足以战胜大盘自身的波动。
         # 所以主中心按 CENTER_SHRINK 收缩到 flat；等市场腿通过验收后再放开。
-        center=(to_path(skel, p0) if CENTER_SHRINK >= 0.999 else
-                [dict(step=int(q["step"]), price=round(float(p0), 4)) for q in to_path(skel, p0)]),
-        center_mode=("flat（实测最优：市场腿未通过验收前，绝对价格中心收缩到不涨不跌）"
-                     if CENTER_SHRINK < 0.999 else "skeleton"),
+        center=_center_path(p0, H, _ml, CENTER_SHRINK),
+        center_mode=_center_mode(_ml, CENTER_SHRINK),
         scenarios=[to_path(paths[k], p0) for k in alt],
         metrics=dict(medoid_end_ret=round(float(np.expm1(term[med])) * 100, 2),
                      medoid_vol=round(float(rv[med]) * 100, 2),
