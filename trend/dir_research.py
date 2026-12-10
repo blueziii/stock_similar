@@ -331,9 +331,22 @@ def run(period="w", H=13, folds=2, stride=4, only=None, seed=0, save=True, verbo
         print(f"       额外特征 {list(extra.keys())}")
 
     Xrank = rank_transform(X, didx)
+    # 资金面（龙虎榜，T+1 口径；融资融券数据未抓全，先不并入）
+    Xcap = None
+    try:
+        from trend.capital_feats import capital_features
+        Mcap, cnames = capital_features(td, didx, jidx, verbose=verbose)
+        Xcap = Mcap[:, :6]                       # bb_n30/90, net30/90, ratio30, gap
+        if verbose:
+            print(f"       资金面特征 {cnames[:6]}", flush=True)
+    except Exception as e:
+        if verbose:
+            print(f"       资金面特征不可用：{e!r}", flush=True)
     FSETS = {
         "F42": X,
         "F42r": Xrank,
+        "F42b": (rank_transform(np.hstack([X, Xcap]).astype(np.float32), didx)
+                 if Xcap is not None else Xrank),
         "F42plus": np.hstack([X, np.stack([extra[k] for k in sorted(extra)], axis=1)
                               .astype(np.float32)]) if extra else X,
     }
