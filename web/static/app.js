@@ -622,11 +622,18 @@ let SCENIDX = 0;
 // 图、图例、说明文字共用这一份路径清单（以前图只画 3 条、标签却按 6 条循环）
 function scenPaths(tp) {
   if (!tp || !tp.sim) return [];
-  // 主路径**一律**是今天的重预测（sim.medoid）。
-  // 昨天的路径已从图上移除（只留在接口里供评估），所以这里只有主路径 + 备选情景。
-  const med = Array.isArray(tp.sim.medoid) ? tp.sim.medoid : [];
-  if (med.length < 2) return [];          // 没有主路径就别返回半成品，否则下游取 [0].price 会抛错
-  return [{ name: '代表性情景', arr: med }]
+  // 主路径 = **条件中心**（sim.center）。V3.25 起后端给出 center：
+  // 实测三种候选（medoid 8.64pt / 骨架 8.18 / 校准 8.04 / 零漂移 7.99，逐期 MAE 周线 H=26）
+  // 说明 medoid 里的随机残差是纯噪声，而"市场腿=0"的架构下最优中心就是平的。
+  // 老缓存没有 center 时回退到 medoid，避免接口降级把图带崩。
+  const main = Array.isArray(tp.sim.center) && tp.sim.center.length > 1
+    ? tp.sim.center
+    : (Array.isArray(tp.sim.medoid) ? tp.sim.medoid : []);
+  const mainName = (Array.isArray(tp.sim.center) && tp.sim.center.length > 1)
+    ? '条件中心'
+    : '代表性情景';
+  if (main.length < 2) return [];         // 没有主路径就别返回半成品，否则下游取 [0].price 会抛错
+  return [{ name: mainName, arr: main }]
     .concat((tp.sim.scenarios || []).slice(0, 3)
       .filter(sc => Array.isArray(sc) && sc.length > 1)
       .map((sc, i) => ({ name: '可能 ' + (i + 1), arr: sc })));

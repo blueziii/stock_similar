@@ -674,6 +674,12 @@ def _load_cache(td, H):
         return None
 
 
+# 主紫线中心向 flat 的收缩系数。实测（scripts/eval_purple_center.py，周线 H=26，标定段搜 λ
+# 再在测试段验：λ=0.4 标定最优但**测试段反而更差** 36.62 vs λ=0 的 34.85）→ 样本外最优 λ=0。
+# 因此默认 0：主中心 = 平线；形态与不确定性由波动带 + 情景路径表达。
+# 环境变量 `PATH_CENTER_SHRINK` 可覆盖（0=全平，1=完全用骨架），仅用于研究对照。
+CENTER_SHRINK = float(os.environ.get("PATH_CENTER_SHRINK", "0"))
+
 _BUILD_LOCK = threading.Lock()          # 请求内 lazy build 必须串行（固定 .tmp + 分钟级）
 
 
@@ -886,6 +892,19 @@ def simulate(td, code, as_of_index=None, H=26, n_paths=500, n_show=6, verbose=Fa
         trend=[round(float(v) * 100, 3) for v in mu],
         medoid=to_path(paths[med], p0),
         trend_path=to_path(skel, p0),
+        # **主紫线中心**（V3.25）。三种候选的实测（scripts/eval_purple_center.py，周线 H=26）：
+        #   medoid 逐期 MAE 8.64pt（含随机残差＝纯噪声）
+        #   骨架   8.18pt
+        #   校准后 8.04pt
+        #   零漂移 7.99pt  ← 最好
+        # 也就是：在当前"市场腿=0"的架构下，个股绝对价格路径的**最优中心就是平的**。
+        # 模型确实有截面排序能力（V3.23：条件超额校准 21 折全过、多空价差扣成本仍正），
+        # 但那是**相对**信息，摊到单只股票的绝对价格上不足以战胜大盘自身的波动。
+        # 所以主中心按 CENTER_SHRINK 收缩到 flat；等市场腿通过验收后再放开。
+        center=(to_path(skel, p0) if CENTER_SHRINK >= 0.999 else
+                [dict(step=int(q["step"]), price=round(float(p0), 4)) for q in to_path(skel, p0)]),
+        center_mode=("flat（实测最优：市场腿未通过验收前，绝对价格中心收缩到不涨不跌）"
+                     if CENTER_SHRINK < 0.999 else "skeleton"),
         scenarios=[to_path(paths[k], p0) for k in alt],
         metrics=dict(medoid_end_ret=round(float(np.expm1(term[med])) * 100, 2),
                      medoid_vol=round(float(rv[med]) * 100, 2),
