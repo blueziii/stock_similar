@@ -151,6 +151,11 @@ def main(period="w", H=26, code=None, verbose=True):
     fold_len = max(8, n_uidx // 4)
     ps.FIXED_FOLD_LEN = dict(ps.FIXED_FOLD_LEN)
     ps.FIXED_FOLD_LEN[period] = fold_len
+    # 折数也要钉住：`nb` 是由 `len(uidx)//fold_len - 1` 现算的，截断后 uidx 变短 →
+    # nb 变少 → 最后一折的右端被数据末端裁掉（V3.10 为使缓存不随数据长度变化而刻意如此），
+    # 于是两张折几何天然不同，比出来的差异并不是未来信息。这里把 nb 固定成完整样本的值。
+    nb_pin = max(2, int(n_uidx // fold_len) - 1)
+    os.environ["SIM_FOLD_NB"] = str(nb_pin)
 
     if verbose:
         print(f"[因果重建] {period} H={H}: T={T}，折锚点 = fixed，折长 = {fold_len} 期"
@@ -177,7 +182,15 @@ def main(period="w", H=26, code=None, verbose=True):
                 return 2
             f0 = blocks[0]
             i_star = int((int(f0["start"]) + int(f0["end"])) // 2)
-            T1 = int(f0["end"]) + H + 10
+            # 截断点要保证"截断后第一折的几何不变"。第一折的右端 = 第三个切点，
+            # 也就是第二折的右端；所以截到"第二折右端 + H + 10"就够，且必须 ≥ 它。
+            # （原来固定用 f0.end + H + 10：数据一长、nb 一多，截断后连第二折都不存在，
+            #   第一折的右端被末端裁掉 → 两张折几何不同 → 误报泄漏。）
+            if len(blocks) >= 2:
+                T1 = int(blocks[1]["end"]) + H + 10
+            else:
+                T1 = int(f0["end"]) + H + 10
+            T1 = min(T1, T - 1)
             code_use = code or _pick(td)
             sim = simulate(td, code_use, as_of_index=i_star, H=H)
             if not sim:

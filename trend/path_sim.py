@@ -82,7 +82,7 @@ SIM_MAX_BIN = 64
 # v3.6：模拟随机种子不再掺缓存签名（数据一更新，同一历史时点的 500 条抽样会整批换掉）
 # v3.7：折锚点默认改成 fixed（见 SIM_FOLD_ANCHOR），并且 `cache_ok` 强制校验
 #       `bias_scope == "per_asof"` —— 光靠版本号，忘 bump 一次就会让旧口径的缓存混进来。
-SIM_VERSION = "sim-v3.7-2026-12"
+SIM_VERSION = "sim-v3.11-2026-12"
 # 折数 N_BLOCKS 定义在 path_predict（分类器折要用同一份），这里从那里导入
 # 筛选后残差池的最小行数；不足就明确"当时没有足够成熟样本"
 MIN_POOL = 500
@@ -95,7 +95,7 @@ PANEL_MIN_HIST = {"d": 40, "w": 40, "m": 24}
 # 取值必须让每个周期都切得出 ≥2 个样本外折（否则 build 会报"没有可用的样本外折"）：
 #   日线 stride=10 → 约 192 个时点，64 → 2 折；周线 stride=3 → 约 135 个，40 → 2 折；
 #   月线 stride=1 → 96 个，24 → 3 折。
-FIXED_FOLD_LEN = {"d": 64, "w": 40, "m": 24}
+FIXED_FOLD_LEN = {"d": 20, "w": 40, "m": 24}
 
 
 def _anchor_mode():
@@ -357,6 +357,14 @@ def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True,
     if _anchor == "fixed":
         _L = int(FIXED_FOLD_LEN.get(period, 40))
         nb = max(1, int(len(uidx) // _L) - 1)
+        # `SIM_FOLD_NB`：只给"截断未来再重建"的因果复现测试用。
+        # 那个测试要比较"同一历史时点在两份重建里的紫线是否完全一致"，而截断会让折数变少、
+        # 最后一折的右端被数据末端裁掉（那是 V3.10 为了让缓存不随数据长度变化而刻意做的），
+        # 于是两张折几何本来就不一样，测的就不是泄漏了。
+        # 这里允许把折数也钉住，让两次重建的折几何**完全相同**（生产不设这个环境变量）。
+        _nb_env = os.environ.get("SIM_FOLD_NB")
+        if _nb_env:
+            nb = max(1, int(_nb_env))
         cuts = [uidx[i * _L:min((i + 1) * _L, len(uidx))] for i in range(nb + 1)]
         cuts = [c if c.size else np.array([uidx[-1]], dtype=uidx.dtype) for c in cuts]
     else:
@@ -381,6 +389,22 @@ def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True,
                          first_date=str(d.dates[min(lo, d.T - 1)]),
                          last_date=str(d.dates[min(hi - 1, d.T - 1)]),
                          n_dates=int(cuts[b].size)))
+    if segs and segs[-1]["end"] < d.T - 1 and os.environ.get("SIM_TAIL_FOLD", "1") != "0":
+        # ---- 补一条"尾折"：起点锚定、终点到数据末端 ----
+        # 原来最后一折的右端写死成 `uidx[pos + L]`，末端会留一截"既不在任何折里、
+        # 也还没到最终模型生效点"的空档：日线 605 根、周线 4 根。落在空档里的 as_of
+        # 拿不到任何模型，`GET /api/trend/replay?period=d&back=13` 直接报
+        # "这一档还没有可用的因果模型"（V3.31 查出的生产缺口）。
+        #
+        # 修法**不是**把最后一折拉长（那会让它的起点随数据漂移，破坏"历史时点所属的折
+        # 永远不变"），而是**追加**一折：起点 = 原最后一折的终点（绝对锚定，不随数据变），
+        # 终点 = 数据末端。它同样只用 `didx + H <= 折起点` 的数据训练，所以是因果的；
+        # 随数据增长的只是这一折的**长度**，而落在它里面的 as_of 本来就是"最近"的时点。
+        lo = int(segs[-1]["end"])
+        segs.append(dict(idx=int(segs[-1]["idx"]) + 1, start=lo, end=int(d.T),
+                         first_date=str(d.dates[min(lo, d.T - 1)]),
+                         last_date=str(d.dates[d.T - 1]),
+                         n_dates=int(np.count_nonzero((uidx >= lo) & (uidx < d.T)))))
     if verbose:
         print(f"[sim] {period} H={H} stride={stride} 折数 {nb}："
               f"初始训练段 didx<{segs[0]['start']}；样本外 "
@@ -402,8 +426,19 @@ def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True,
         pool = (didx >= sg["start"]) & (didx < sg["end"]) & (didx + H < d.T)
         pool_idx = np.where(pool)[0]
         if pool_idx.size < 500:
+            # 残差不够的折（典型是"尾折"：它比 H 还短，凑不出一个成熟窗口）**不能整折丢掉**：
+            # 残差是给形状用的，而 `simulate()` 还需要**模型**才能出线。整折丢掉的话，
+            # 落在这一折里的 as_of 依然拿不到模型 → 回放继续报"没有可用的因果模型"。
+            # 所以这里保留模型、不贡献残差（残差池里反正还有前面几折的成熟样本）。
+            reg, booster = _train_nodes(X, Y, tr_m, H, seed, n_jobs, verbose,
+                                        tag=f"折{sg['idx']} ")
+            if reg:
+                block_models.append(dict(idx=sg["idx"], start=sg["start"], end=sg["end"],
+                                         first_date=sg["first_date"], last_date=sg["last_date"],
+                                         n_train=int(tr_idx.size), n_pool=0, reg=reg))
             if verbose:
-                print(f"  折 {sg['idx']}：样本外行数只有 {pool_idx.size}，跳过", flush=True)
+                print(f"  折 {sg['idx']} {sg['first_date']} ~ {sg['last_date']}："
+                      f"样本外行数只有 {pool_idx.size}，只留模型、不留残差", flush=True)
             continue
         if pool_idx.size > _per_seg_cap(max_pool_rows):
             # **不能随机抽**：`rng.choice` 抽掉哪些行，取决于"池子有多大"，
@@ -1071,3 +1106,8 @@ if __name__ == "__main__":
     ap.add_argument("--n-blocks", type=int, default=None)
     a = ap.parse_args()
     build(a.period, a.H, a.stride, n_blocks=a.n_blocks)
+
+
+
+
+

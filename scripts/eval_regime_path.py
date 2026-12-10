@@ -588,7 +588,7 @@ def main():
     allres = []
     for (p, h, st) in cfgs:
         r = run_config(p, h, stride=st, n_test=a.n, n_cal=a.ncal, folds_used=folds_used,
-                       aligned=(a.aligned or p == "d"))
+                       aligned=a.aligned)
         if r:
             allres.append(r)
             print_report(r)
