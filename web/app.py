@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 """动态相似形态网站后端 v2（日/周/月，模板可在 K 线图上自选）。"""
-import os, sys, gc, re, math, time, subprocess, threading
+import os, sys, gc, re, math, time, json, subprocess, threading
 from functools import lru_cache
 from flask import Flask, jsonify, request, make_response, send_from_directory
 from flask.json.provider import DefaultJSONProvider
 from engine import Engine, UNIT, PRESETS, DEFAULT_W, TMPL_LEN, MAIN_H
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
 app = Flask(__name__, static_folder=os.path.join(HERE, "static"), static_url_path="")
 
 
@@ -625,6 +626,43 @@ def trend_path():
         return jsonify({"error": str(e)}), 400
     except Exception as e:
         return jsonify({"error": "路径预测失败：%s" % e}), 500
+
+
+@app.get("/api/trend/strength")
+def trend_strength():
+    """同行业强弱分位（周线）：量价 + 基本面 + 事件的横截面模型打分。
+
+    口径（见 prediction_v2/reports/fundamentals-2026-12-10.md 的 V3.39~V3.42）：
+      · 标签 = 同日截面未来 H 期收益最强 30%；purged 3 折样本外验收；
+      · 十分位标定**必须**用样本外（`scripts/build_strength.py` 里的 OOS 折），
+        用训练段自评会把多空差虚高 3~4 倍；
+      · 实测：十分位单调 0.930/0.948/0.941（H=13/26/52），多空 +8.0/+12.5/+16.9%，
+        只做多（最强 10% − 全市场）+2.55/+4.25/+5.47%，p 全部 0.0000。
+      · **这不是目标价**：它只说"同行业里谁更强"，不说"价格会到多少"。
+    """
+    period = request.args.get("period", "w")
+    code = (request.args.get("code") or "").strip()
+    fp = os.path.join(ROOT, "data", "trend", "strength", period + ".json")
+    if not os.path.exists(fp):
+        return jsonify({"error": "该周期还没有强弱快照（先跑 scripts/build_strength.py）",
+                        "period": period}), 404
+    try:
+        j = json.load(open(fp, encoding="utf-8"))
+    except Exception as e:                                # noqa: BLE001
+        return jsonify({"error": "强弱快照读取失败：%s" % str(e)[:80]}), 500
+    hs = j.get("horizons") or {}
+    out = dict(period=period, built_at=j.get("built_at"),
+               calibration="样本外 purged 3 折", horizons={})
+    for H, v in hs.items():
+        out["horizons"][H] = dict(as_of=v.get("as_of"), deciles=v.get("deciles"),
+                                  mkt_mean_pct=v.get("mkt_mean_pct"),
+                                  calibration=v.get("calibration"))
+        if code:
+            out["horizons"][H]["self"] = (v.get("stocks") or {}).get(code)
+    if code:
+        out["code"] = code
+        out["found"] = any(out["horizons"][H].get("self") for H in out["horizons"])
+    return jsonify(out)
 
 
 @app.get("/api/trend/band")

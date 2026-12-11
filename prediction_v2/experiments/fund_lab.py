@@ -106,7 +106,8 @@ def asof_row(fd, as_of, lag_days_idx=None):
     return k
 
 
-def build(period="w", H=26, lag=1, stride=3):
+def build(period="w", H=26, lag=1, stride=3, include_last=False):
+    """include_last=True 时保留"还没有未来收益"的最新时点（用于给今天打分）。"""
     td = TrendData(period)
     d = td.d
     P = load_or_build_panel(td, H, stride, 80, verbose=False, require_label=False)
@@ -120,7 +121,7 @@ def build(period="w", H=26, lag=1, stride=3):
     rows = []
     for n in range(len(didx)):
         i, j = int(didx[n]), int(jidx[n])
-        if i + H >= d.T:
+        if i + H >= d.T and not include_last:
             continue
         code = str(d.codes[j])
         fd = fund.get(code)
@@ -135,9 +136,9 @@ def build(period="w", H=26, lag=1, stride=3):
         p = float(np.exp(d.Lg[i, j]))
         if not np.isfinite(p) or p <= 0:
             continue
-        fwd = float(d.Lg[i + H, j] - d.Lg[i, j])
-        if not np.isfinite(fwd):
-            continue
+        fwd = float(d.Lg[i + H, j] - d.Lg[i, j]) if i + H < d.T else np.nan
+        if include_last and i + H >= d.T:
+            fwd = np.nan
         r = dict(i=i, j=j, fwd=fwd, ind=int(k_of[j]), code=code)
         eps = fd["eps"][k]
         bps = fd["bps"][k]
@@ -153,6 +154,44 @@ def build(period="w", H=26, lag=1, stride=3):
             r[f] = float(v) if np.isfinite(v) else np.nan
         r["_xp"] = Xp[n]
         rows.append(r)
+    # 最新一根 K 线：单独取一份小面板（panel 支持 start/end），没有未来收益也要能打分
+    if include_last:
+        try:
+            P2 = td.panel(H=H, stride=1, min_hist=d.T - 1, require_label=False,
+                          start=d.T - 1, end=d.T - 1)
+            X2 = P2["X"]
+            codes2 = list(P2["codes"])
+            as_of = dates[max(0, d.T - 1 - lag)]
+            for n2, code in enumerate(codes2):
+                fd = fund.get(str(code))
+                if not fd:
+                    continue
+                k = asof_row(fd, as_of)
+                if k is None:
+                    continue
+                j2 = int(d.idx.get(code, -1))
+                if j2 < 0:
+                    continue
+                p = float(np.exp(d.Lg[d.T - 1, j2]))
+                if not np.isfinite(p) or p <= 0:
+                    continue
+                r = dict(i=int(d.T - 1), j=j2, fwd=np.nan, ind=int(k_of[j2]), code=str(code))
+                eps = fd["eps"][k]
+                bps = fd["bps"][k]
+                r["ep"] = (_annualize_eps(fd["rd"][k], eps) / p) if np.isfinite(eps) else np.nan
+                r["bm"] = (bps / p) if np.isfinite(bps) and p > 0 else np.nan
+                rnd, rev = fd["rnd"][k], fd["rev"][k]
+                r["rnd_ratio"] = (rnd / rev) if (np.isfinite(rnd) and np.isfinite(rev)
+                                                 and rev > 0) else np.nan
+                for f in FUND_FIELDS:
+                    if f in ("ep", "bm", "rnd_ratio"):
+                        continue
+                    v = fd[f][k]
+                    r[f] = float(v) if np.isfinite(v) else np.nan
+                r["_xp"] = X2[n2]
+                rows.append(r)
+        except Exception as e:                        # noqa: BLE001
+            print("  最新时点特征构建失败：", str(e)[:80])
     return d, rows
 
 

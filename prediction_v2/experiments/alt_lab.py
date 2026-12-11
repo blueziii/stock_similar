@@ -73,6 +73,8 @@ def load_alt():
         if not name.endswith(".json"):
             continue
         j = json.load(open(os.path.join(ALT_DIR, name), encoding="utf-8"))
+        if "fields" not in j or "rows" not in j:      # 半截的 .part 文件跳过
+            continue
         fields = j["fields"]
         recs = []
         for row in j["rows"]:
@@ -309,6 +311,7 @@ if __name__ == "__main__":
     ap.add_argument("--lag", type=int, default=1)
     a = ap.parse_args()
     run(a.period, a.H, a.lag)
+
 
 
 

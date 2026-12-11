@@ -56,6 +56,11 @@ SPEC = {
         keep=["SECURITY_CODE", "FREE_DATE", "LIFT_MARKET_CAP", "FREE_RATIO",
               "CURRENT_FREE_SHARES", "FREE_SHARES_TYPE"]),
     # 第二批：资金行为与调研
+    "margin": dict(
+        report="RPTA_WEB_RZRQ_GGMX",
+        sort="&sortColumns=DATE&sortTypes=-1",
+        filter="&filter=" + "%28DATE%3E%3D%272024-01-01%27%29",
+        keep=["SCODE", "DATE", "RZYE", "RZRQYE", "RZMRE", "RQYL", "RZRQYECZ"]),
     "block": dict(
         report="RPT_DATA_BLOCKTRADE",
         sort="&sortColumns=TRADE_DATE&sortTypes=-1",
@@ -144,6 +149,7 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
 
 

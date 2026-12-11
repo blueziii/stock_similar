@@ -421,6 +421,8 @@ function render(d) {
         <div class="rep-sub">风险与状态</div>
         <div id="v2side" class="kpis"><div class="idle">正在算…</div></div>
         <div id="mtfbar" class="mtf"></div>
+        <div class="rep-sub" style="margin-top:16px">同行业强弱（量价+基本面+事件）</div>
+        <div id="strside" class="kpis"><div class="idle">正在算…</div></div>
       </aside>
     </div>
 
@@ -526,7 +528,7 @@ function legendHTML(t) {
     const cnm = fuse ? '紫线（形态中心）' : '中心（零漂移）';
     return `<span class="lgmode">画法：${fuse ? '紫线 + 区间' : '中心 + 区间'}</span>
       <span><i style="background:#6b3fa0"></i><b>${cnm}</b></span>
-      <span><i style="background:#c9bcd8"></i>80% 区间（σ·√k 标定）</span>${real}`;
+      <span><i style="background:#c9bcd8"></i>${(b && b.level_pct) || 80}% 区间（σ·√k 标定）</span>${real}`;
   }
   const baseNm = (() => {
     try {
@@ -645,7 +647,7 @@ function paintSimCaption() {
     const bandTxt = `（名义 ${b.level_pct || 80}%，σ=${b.sigma_pct}%，${b.horizon} 期后约 `
       + `${((last.lo / b.price - 1) * 100).toFixed(0)}% ~ +${((last.hi / b.price - 1) * 100).toFixed(0)}%）`;
     if (fuse) {
-      cap.innerHTML = `正在看：<b>紫线（校准中心 + 形态）</b>＋<b>80% 区间</b>` + bandTxt
+      cap.innerHTML = `正在看：<b>紫线（校准中心 + 形态）</b>＋<b>${b.level_pct || 80}% 区间</b>` + bandTxt
         + `　<span style="color:#b03a3a">形态幅度按 |MDD| 标定（缩放 ×${b.shape_scale || 1}）；`
         + `中心那条线不含方向信息</span>`;
     } else if (shape) {
@@ -659,8 +661,8 @@ function paintSimCaption() {
     }
     if (b.level_measured_cov_pct != null) {
       cap.innerHTML += `<div style="margin-top:3px;font-size:11.5px;color:#5b574d">`
-        + `该档位实测：名义 ${b.level_pct || 80}% 的带实际覆盖了 `
-        + `${b.level_measured_cov_pct}% 的样本外路径（窄 ${100 - Math.round((b.level_pct || 80) === 80 ? 100 : (b.level_pct === 60 ? 61 : 48))}% 就少覆盖对应比例）</div>`;
+        + `该档位实测：名义 ${b.level_pct || 80}% 的带，样本外实际覆盖了 `
+        + `${b.level_measured_cov_pct}% 的路径（名义越低带越窄、漏得越多，两者一一对应）</div>`;
     }
     if ((shape || fuse) && b.n_cand) {
       cap.innerHTML += `<div style="margin-top:3px;font-size:11.5px;color:#5b574d">`
@@ -951,6 +953,52 @@ const V2W = {w: [4, 13, 26, 52], d: [5, 20, 60, 120], m: [1, 3, 6, 12]};
 const v2f = (x, n = 1) => (x == null || isNaN(x)) ? '—' : (x > 0 ? '+' : '') + Number(x).toFixed(n);
 const v2p = (x, n = 1) => (x == null || isNaN(x)) ? '—' : Number(x).toFixed(n);   // 波动/幅度等无符号量
 let LASTV2 = null;
+// 同行业强弱分位：把"这只股票在同行里排第几、历史上同排位后来跑赢多少"摆出来。
+// 数值全部来自**样本外**十分位标定（scripts/build_strength.py），不是训练段自评。
+async function loadStrength() {
+  const box = document.getElementById('strside');
+  if (!box || !CUR) return;
+  const myCode = CUR.code, myRend = REND;
+  box.innerHTML = '<div class="idle">正在算强弱分位…</div>';
+  try {
+    const r = await fetch(`/api/trend/strength?period=w&code=${myCode}`);
+    if (!r.ok) throw new Error('no snapshot');
+    const j = await r.json();
+    if (j.error) throw new Error(j.error);
+    if (!CUR || myCode !== CUR.code) return;
+    const HS = [['13', '短 · 13 周'], ['26', '中 · 26 周'], ['52', '长 · 52 周']];
+    const rows = HS.map(([H, name]) => {
+      const v = (j.horizons || {})[H] || {};
+      const s = v.self;
+      if (!s) return `<div class="kpi"><div class="k">${name}</div><div class="v">—</div>
+        <div class="s">这只股票没有强弱打分（数据不足）</div></div>`;
+      const dec = (v.deciles || [])[s.decile - 1];
+      const mkt = v.mkt_mean_pct;
+      const lift = (dec != null && mkt != null) ? (dec - mkt) : null;
+      const col = s.decile >= 7 ? '#b03a3a' : (s.decile <= 3 ? '#1a7f4b' : '#5b574d');
+      return `<div class="kpi">
+        <div class="k">${name}</div>
+        <div class="v"><span style="color:${col}">第 ${s.decile} / 10 组</span></div>
+        <div class="s">同行业分位 <b>${s.ind_pct}</b>%（0=最弱，100=最强）·
+          全市场分位 ${s.pct}%</div>
+        <div class="s">历史上同组 ${H} 周后平均
+          <b style="color:${col}">${dec != null ? (dec > 0 ? '+' : '') + dec.toFixed(1) + '%' : '—'}</b>
+          （同期全市场 ${mkt != null ? (mkt > 0 ? '+' : '') + mkt.toFixed(1) + '%' : '—'}
+          ${lift != null ? '，超额 ' + (lift > 0 ? '+' : '') + lift.toFixed(1) + '%' : ''}）</div>
+      </div>`;
+    }).join('');
+    box.innerHTML = rows
+      + `<div class="s" style="margin-top:8px;line-height:1.5">
+           口径：量价 + 季度财务 + 事件三类特征，同日截面打分并按行业去均值；
+           十分位收益用<b>样本外</b> purged 3 折标定。实测单调性 0.93~0.95，
+           多空 +8.0/+12.5/+16.9%、只做多超额 +2.6/+4.3/+5.5%（13/26/52 周，p 全部 &lt;0.001）。
+           未扣交易成本、未剔除 ST/停牌/小市值。<b>这不是目标价</b>，只说同行里谁更强。
+           快照 ${j.built_at || ''}</div>`;
+  } catch (e) {
+    box.innerHTML = '<div class="idle">强弱分位暂不可用（快照未生成或该股数据不足）</div>';
+  }
+}
+
 async function loadV2() {
   const side = $('#v2side'), cs = $('#v2cases'), dt = $('#v2detail');
   if (!side || !OV || !CUR) return;
@@ -958,6 +1006,7 @@ async function loadV2() {
   const W = $('#v2w') ? $('#v2w').value : '';
   side.innerHTML = '<div class="idle">正在算风险估计…</div>';
   if (cs) cs.innerHTML = ''; if (dt) dt.innerHTML = '<div class="idle">加载中…</div>';
+  loadStrength();                      // 同行业强弱分位（独立接口，失败不影响风险估计）
   try {
     const i0 = OV.offset + SEL.i0, i1 = OV.offset + SEL.i1;
     const r = await fetch(`/api/v2/report?period=${myPeriod}&code=${myCode}&W=${W}&i0=${i0}&i1=${i1}`);
@@ -1387,6 +1436,7 @@ function drawMain(el, d) {
     }
   } catch (e) {}
 }
+
 
 
 
