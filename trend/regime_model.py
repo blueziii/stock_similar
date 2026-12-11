@@ -501,8 +501,11 @@ def load_regime(period="w", kind="rule", H=26, cutoff=None, k=4, cache_dir=None,
     T = d.T
     cutoff = int(cutoff if cutoff is not None else T - 1 - H)
     cache_dir = cache_dir or os.path.join(ROOT, "data", "trend", "regime")
-    fp = os.path.join(cache_dir, "%s_%s_k%d_%s_c%d_H%d_s3.pkl" % (
-        period, kind, k, REGIME_FEATURE_VERSION.replace("/", "_"), cutoff, H))
+    # 缓存名里必须带**数据规模**：数据更新后股票数会变（N 改变），而 cutoff+特征版本
+    # 可能完全没变，只按旧名读会拿到列数对不上的旧矩阵（IndexError: index N out of bounds）。
+    fp = os.path.join(cache_dir, "%s_%s_k%d_%s_c%d_H%d_n%d_t%d_s3.pkl" % (
+        period, kind, k, REGIME_FEATURE_VERSION.replace("/", "_"), cutoff, H,
+        int(d.N), int(T)))
     if os.path.exists(fp):
         try:
             import pickle
@@ -570,5 +573,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
 

@@ -27,6 +27,10 @@ ENV = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
 
 STEPS = [
     ("fetch", "抓取全量行情（新浪）", "fetch_sina_all.py", True),
+    # 新浪的日 K 收盘后经常滞后（2026-12-11 收盘后仍停在 12-10），补一步用腾讯/东财
+    # 把最新一根补齐。这步很快（约 2 分钟）且是 --fast 也要跑的，否则"更新数据"
+    # 跑完页面还是昨天的日期。
+    ("patch", "补齐最新日线（腾讯/东财兜底）", "patch_latest_from_em.py", False),
     ("cache", "重建 日/周/月 缓存", "build_cache_v2.py", False),
     ("feat", "重建特征通道（量比/振幅/KDJ/MACD）", "build_feat.py", False),
     ("market", "重建大盘状态矩阵", "build_market_state.py", False),
