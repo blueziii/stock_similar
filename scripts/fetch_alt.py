@@ -55,6 +55,23 @@ SPEC = {
         sort="&sortColumns=FREE_DATE&sortTypes=-1",
         keep=["SECURITY_CODE", "FREE_DATE", "LIFT_MARKET_CAP", "FREE_RATIO",
               "CURRENT_FREE_SHARES", "FREE_SHARES_TYPE"]),
+    # 第二批：资金行为与调研
+    "block": dict(
+        report="RPT_DATA_BLOCKTRADE",
+        sort="&sortColumns=TRADE_DATE&sortTypes=-1",
+        filter="&filter=" + "%28TRADE_DATE%3E%3D%272019-01-01%27%29",
+        keep=["SECURITY_CODE", "TRADE_DATE", "DEAL_PRICE", "PREMIUM_RATIO",
+              "DEAL_VOLUME", "DEAL_AMT"]),
+    "lhb": dict(
+        report="RPT_ORGANIZATION_TRADE_DETAILS",
+        sort="&sortColumns=TRADE_DATE&sortTypes=-1",
+        keep=["SECURITY_CODE", "TRADE_DATE", "BUY_AMT", "SELL_AMT", "NET_BUY_AMT",
+              "ACCUM_AMOUNT", "RATIO", "TURNOVERRATE", "FREECAP"]),
+    "survey": dict(
+        report="RPT_ORG_SURVEYNEW",
+        sort="&sortColumns=NOTICE_DATE&sortTypes=-1",
+        keep=["SECURITY_CODE", "NOTICE_DATE", "RECEIVE_START_DATE",
+              "RECEIVE_OBJECT_TYPE", "RECEIVE_WAY"]),
 }
 
 
@@ -88,8 +105,8 @@ def fetch(name):
             rows, page, pages = [], 1, None
     t0 = time.time()
     while True:
-        u = ("%sreportName=%s&columns=ALL&pageSize=500&pageNumber=%d&source=WEB&client=WEB%s"
-             % (BASE, sp["report"], page, sp["sort"]))
+        u = ("%sreportName=%s&columns=ALL&pageSize=500&pageNumber=%d&source=WEB&client=WEB%s%s"
+             % (BASE, sp["report"], page, sp["sort"], sp.get("filter", "")))
         j = _get(u)
         res = (j.get("result") or {})
         if pages is None:
@@ -127,4 +144,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
 

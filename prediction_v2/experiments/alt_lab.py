@@ -49,7 +49,10 @@ ALT_DIR = os.path.join(ROOT, "data", "alt")
 ALT_FIELDS = ["pre_days", "pre_type", "pre_mid",
               "exp_days", "exp_np_yoy", "exp_rev_yoy",
               "ins_net_180", "ins_cnt_180", "ins_last_dir",
-              "ulk_days", "ulk_ratio"]
+              "ulk_days", "ulk_ratio",
+              "lhb_net_20", "lhb_net_60", "lhb_cnt_60",
+              "svy_cnt_90", "svy_days",
+              "blk_prem_60", "blk_amt_60", "blk_cnt_60"]
 
 PRE_TYPE = {"预增": 2.0, "扭亏": 2.0, "略增": 1.0, "续盈": 1.0, "不确定": 0.0,
             "略减": -1.0, "预减": -2.0, "首亏": -2.0, "续亏": -2.0, "减亏": 0.5}
@@ -97,6 +100,9 @@ def build_alt(d, rows, alt, fund):
     exp = index_by_code(alt.get("express", []), "NOTICE_DATE")
     ins = index_by_code(alt.get("insider", []), "NOTICE_DATE")
     ulk = index_by_code(alt.get("unlock", []), "FREE_DATE")
+    lhb = index_by_code(alt.get("lhb", []), "TRADE_DATE")
+    blk = index_by_code(alt.get("block", []), "TRADE_DATE")
+    svy = index_by_code(alt.get("survey", []), "NOTICE_DATE")
     dates = list(d.dates)
     pos = {dt: k for k, dt in enumerate(dates)}
     n_days = len(dates)
@@ -165,6 +171,53 @@ def build_alt(d, rows, alt, fund):
             mcap = (p * shares[code]) if (code in shares and np.isfinite(p)) else np.nan
             if np.isfinite(cap) and np.isfinite(mcap) and mcap > 0:
                 feats[n, 10] = cap / mcap
+        # 龙虎榜机构席位（过去 20 / 60 个交易日）
+        lst = lhb.get(code) or []
+        mcap = (p * shares[code]) if (code in shares and np.isfinite(p)) else np.nan
+        for span, c_net, c_cnt in ((20, 11, None), (60, 12, 13)):
+            lo2 = max(0, i - span)
+            win = [(dt, x) for dt, x in lst if as_of >= dt >= dates[lo2]]
+            if not win:
+                continue
+            net = 0.0
+            ok_any = False
+            for dt, x in win:
+                v = _num(x.get("NET_BUY_AMT"))
+                if not np.isfinite(v):
+                    continue
+                ok_any = True
+                net += v
+            if ok_any and np.isfinite(mcap) and mcap > 0:
+                feats[n, c_net] = net / mcap
+            if c_cnt is not None:
+                feats[n, c_cnt] = float(len(win))
+        # 机构调研（过去 90 个交易日）
+        lst = svy.get(code) or []
+        lo3 = max(0, i - 90)
+        win = [(dt, x) for dt, x in lst if as_of >= dt >= dates[lo3]]
+        if win:
+            feats[n, 14] = float(len(win))
+            feats[n, 15] = min(250.0, i - pos.get(win[-1][0], i))
+        # 大宗交易（过去 60 个交易日）：折价率、成交额/市值、次数
+        lst = blk.get(code) or []
+        lo4 = max(0, i - 60)
+        win = [(dt, x) for dt, x in lst if as_of >= dt >= dates[lo4]]
+        if win:
+            prem, amt, cnt = [], 0.0, 0
+            mcap = (p * shares[code]) if (code in shares and np.isfinite(p)) else np.nan
+            for dt, x in win:
+                cnt += 1
+                pv = _num(x.get("PREMIUM_RATIO"))
+                if np.isfinite(pv):
+                    prem.append(pv)
+                av = _num(x.get("DEAL_AMT"))
+                if np.isfinite(av):
+                    amt += av
+            if prem:
+                feats[n, 16] = float(np.mean(prem))
+            if np.isfinite(mcap) and mcap > 0:
+                feats[n, 17] = amt / mcap
+            feats[n, 18] = float(cnt)
     return feats
 
 
@@ -256,6 +309,9 @@ if __name__ == "__main__":
     ap.add_argument("--lag", type=int, default=1)
     a = ap.parse_args()
     run(a.period, a.H, a.lag)
+
+
+
 
 
 
