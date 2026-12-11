@@ -250,6 +250,13 @@ svg{display:block;width:100%;height:auto}
 }
 .rp-main{min-width:0}
 .rp-side{border-left:1px solid var(--rule);padding-left:calc(22px * var(--k));min-width:0}
+/* 宽屏时右栏吸顶：图表很长，滚到下半页时"风险/强弱"结论不会滚丢 */
+@media(min-width:1121px){
+  .rp-side{position:sticky;top:calc(14px * var(--k));max-height:calc(100vh - 28px);overflow:auto;
+    scrollbar-width:thin}
+  .rp-side::-webkit-scrollbar{width:4px}
+  .rp-side::-webkit-scrollbar-thumb{background:var(--rule);border-radius:2px}
+}
 @media(max-width:1120px){
   .rp-grid{grid-template-columns:1fr}
   .rp-side{border-left:0;border-top:1px solid var(--rule);padding-left:0;padding-top:14px}
@@ -307,6 +314,34 @@ svg{display:block;width:100%;height:auto}
 .mtfcard .bar{grid-column:1/-1;position:relative;height:2px;background:var(--rule-2);margin-top:5px}
 .mtfcard .bar i{position:absolute;top:0;left:0;height:2px;background:var(--ink)}
 .mtfv{font-size:calc(11px * var(--k));color:var(--mute);line-height:1.65;margin:9px 0 0}
+
+/* 同行业强弱：图表下方的横向三列（填掉左栏空白，不再挤右栏） */
+.strband{margin-top:calc(16px * var(--k));border-top:1px solid var(--rule);
+  padding-top:calc(11px * var(--k))}
+.sgrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:calc(20px * var(--k));
+  margin-top:calc(9px * var(--k))}
+.scard{padding:calc(9px * var(--k)) calc(12px * var(--k)) calc(10px * var(--k));
+  border:1px solid var(--rule-2);border-radius:2px;background:#fdfbf6}
+.scard .h{font-size:calc(10.5px * var(--k));color:var(--mute-2);letter-spacing:.1em}
+.scard .top{display:flex;align-items:baseline;justify-content:space-between;gap:8px;
+  margin-top:calc(4px * var(--k))}
+.scard .g{font-family:var(--mono);font-size:calc(15px * var(--k));color:var(--ink)}
+.scard .x{font-family:var(--mono);font-size:calc(15px * var(--k));font-weight:700}
+.scard .x.pos{color:var(--up)}
+.scard .x.neg{color:var(--down)}
+.scard .bar{position:relative;height:4px;background:var(--rule-2);border-radius:2px;
+  margin-top:calc(7px * var(--k))}
+.scard .bar b{position:absolute;left:0;top:0;bottom:0;background:var(--ink);opacity:.18;border-radius:2px}
+/* 位置圆点：低分位（2%、5%）时也能看清，不会像填充条那样只剩一个小黑边 */
+.scard .bar i{position:absolute;top:50%;width:7px;height:7px;border-radius:50%;background:var(--ink);
+  transform:translate(-50%,-50%)}
+.scard .n{font-size:calc(10.5px * var(--k));color:var(--mute-2);line-height:1.6;
+  margin-top:calc(5px * var(--k))}
+@media(max-width:760px){.sgrid{grid-template-columns:1fr}}
+
+.sdet{margin-top:calc(6px * var(--k));font-size:calc(10.5px * var(--k));color:var(--mute-2);line-height:1.7}
+.sdet>summary{cursor:pointer;color:var(--mute);font-size:calc(10.5px * var(--k));outline:none}
+.sdet[open]>summary{margin-bottom:4px}
 
 /* ============================ 折叠区 ============================ */
 .folds{margin-top:calc(24px * var(--k));border-top:1.5px solid var(--ink)}
@@ -439,3 +474,5 @@ svg{display:block;width:100%;height:auto}
   .card{border:0;padding:0}
   .app{padding:0;max-width:none}
 }
+
+

@@ -416,13 +416,15 @@ function render(d) {
       <div class="rp-main">
         <div id="chart1"></div>
         <div class="legend" id="legend">${legendHTML(t)}</div>
+        <div class="strband">
+          <div class="rep-sub">同行业强弱 · 量价+财务+事件</div>
+          <div id="strside"><div class="idle">正在算强弱分位…</div></div>
+        </div>
       </div>
       <aside class="rp-side">
         <div class="rep-sub">风险与状态</div>
         <div id="v2side" class="kpis"><div class="idle">正在算…</div></div>
         <div id="mtfbar" class="mtf"></div>
-        <div class="rep-sub" style="margin-top:16px">同行业强弱（量价+基本面+事件）</div>
-        <div id="strside" class="kpis"><div class="idle">正在算…</div></div>
       </aside>
     </div>
 
@@ -967,33 +969,39 @@ async function loadStrength() {
     if (j.error) throw new Error(j.error);
     if (!CUR || myCode !== CUR.code) return;
     const HS = [['13', '短 · 13 周'], ['26', '中 · 26 周'], ['52', '长 · 52 周']];
-    const rows = HS.map(([H, name]) => {
+    const card = (H, name) => {
       const v = (j.horizons || {})[H] || {};
       const s = v.self;
-      if (!s) return `<div class="kpi"><div class="k">${name}</div><div class="v">—</div>
-        <div class="s">这只股票没有强弱打分（数据不足）</div></div>`;
+      if (!s) {
+        return `<div class="scard"><div class="h">${name}</div>
+          <div class="top"><span class="g">—</span><span class="x">—</span></div>
+          <div class="bar"></div><div class="n">这只股票没有强弱打分</div></div>`;
+      }
       const dec = (v.deciles || [])[s.decile - 1];
       const mkt = v.mkt_mean_pct;
       const lift = (dec != null && mkt != null) ? (dec - mkt) : null;
-      const col = s.decile >= 7 ? '#b03a3a' : (s.decile <= 3 ? '#1a7f4b' : '#5b574d');
-      return `<div class="kpi">
-        <div class="k">${name}</div>
-        <div class="v"><span style="color:${col}">第 ${s.decile} / 10 组</span></div>
-        <div class="s">同行业分位 <b>${s.ind_pct}</b>%（0=最弱，100=最强）·
-          全市场分位 ${s.pct}%</div>
-        <div class="s">历史上同组 ${H} 周后平均
-          <b style="color:${col}">${dec != null ? (dec > 0 ? '+' : '') + dec.toFixed(1) + '%' : '—'}</b>
-          （同期全市场 ${mkt != null ? (mkt > 0 ? '+' : '') + mkt.toFixed(1) + '%' : '—'}
-          ${lift != null ? '，超额 ' + (lift > 0 ? '+' : '') + lift.toFixed(1) + '%' : ''}）</div>
+      const cls = lift == null ? '' : (lift > 0 ? ' pos' : ' neg');
+      const w = Math.max(2, Math.min(100, s.ind_pct));
+      return `<div class="scard">
+        <div class="h">${name}</div>
+        <div class="top"><span class="g">${s.decile}/10</span>
+          <span class="x${cls}">${lift == null ? '—'
+            : (lift > 0 ? '+' : '') + lift.toFixed(1) + '%'}</span></div>
+        <div class="bar"><b style="width:${w}%"></b><i style="left:${w}%"></i></div>
+        <div class="n">同行业分位 ${s.ind_pct}%（0 最弱 →100 最强）<br>
+          该组历史 ${dec != null ? (dec > 0 ? '+' : '') + dec.toFixed(1) + '%' : '—'}
+          ／市场 ${mkt != null ? (mkt > 0 ? '+' : '') + mkt.toFixed(1) + '%' : '—'}</div>
       </div>`;
-    }).join('');
-    box.innerHTML = rows
-      + `<div class="s" style="margin-top:8px;line-height:1.5">
-           口径：量价 + 季度财务 + 事件三类特征，同日截面打分并按行业去均值；
-           十分位收益用<b>样本外</b> purged 3 折标定。实测单调性 0.93~0.95，
-           多空 +8.0/+12.5/+16.9%、只做多超额 +2.6/+4.3/+5.5%（13/26/52 周，p 全部 &lt;0.001）。
-           未扣交易成本、未剔除 ST/停牌/小市值。<b>这不是目标价</b>，只说同行里谁更强。
-           快照 ${j.built_at || ''}</div>`;
+    };
+    box.innerHTML = `<div class="sgrid">${HS.map(([H, n]) => card(H, n)).join('')}</div>
+      <details class="sdet"><summary>怎么读 / 边界</summary>
+        组＝当日同行业截面十分位（10 最强）；分位条越长越强；超额＝该组历史平均 − 同期全市场。<br>
+        模型＝量价 + 季度财务 + 事件，同日截面打分并按行业去均值；十分位收益用
+        <b>样本外</b> purged 3 折标定。实测单调性 0.93~0.95，多空 +8.0 / +12.5 / +16.9%，
+        只做多超额 +2.6 / +4.3 / +5.5%（13/26/52 周，p 全部 &lt; 0.001）。<br>
+        未扣交易成本、未剔除 ST/停牌/小市值。<b>这不是目标价</b>，只说同行里谁更强。
+        快照 ${j.built_at || ''}。
+      </details>`;
   } catch (e) {
     box.innerHTML = '<div class="idle">强弱分位暂不可用（快照未生成或该股数据不足）</div>';
   }
@@ -1436,6 +1444,8 @@ function drawMain(el, d) {
     }
   } catch (e) {}
 }
+
+
 
 
 
