@@ -160,7 +160,13 @@ def shape_band(td, code, H=26, as_of_index=None, mode="shape", level=0.8):
             return dict(available=False, reason="紫线路径长度不足")
         lc = np.log(pc[1:] / p0)
         shp = np.log(pa[1:] / p0) - lc
-        shp = shp - shp.mean()
+        # 去漂移必须对**增量**做，再重新累加；直接对累积形态减均值等于把整条线整体平移，
+        # 会让第 1 期就凭空跳一截（实测每只股票偏 +2%~+10% 或 −9% 不等），
+        # 看起来像"紫线的起点被抬起来了"，末端也会被抬高同样的幅度。
+        # （`forecast_D4` 就是这么写的，所以那边的评估数字不受影响。）
+        inc = np.diff(np.concatenate([[0.0], shp]))
+        inc = inc - inc.mean()
+        shp = np.cumsum(inc)
         target = float(obj["kmdd"]) * sig * np.sqrt(H)
         best, bs = np.inf, 0.0
         for sc in np.linspace(0.1, 3.0, 30):

@@ -682,7 +682,7 @@ function paintSimCaption() {
       const sName = (si > 0 && sp[si]) ? sp[si].name : '紫线（校准中心 + 形态）';
       cap.innerHTML = `正在看：<b>${sName}</b>＋<b>${b.level_pct || 80}% 区间</b>` + bandTxt
         + (si > 0
-          ? `　<span style="color:#b03a3a">紫线与区间都跟着「${sName}」走；灰色虚线是融合基准中心（不动，作参照）</span>`
+          ? `　<span style="color:#b03a3a">紫线与区间都跟着「${sName}」走；淡色细线是另外几种可能</span>`
           : `　<span style="color:#b03a3a">形态幅度按 |MDD| 标定（缩放 ×${b.shape_scale || 1}）；`
             + `中心那条线不含方向信息</span>`);
     } else if (shape) {
@@ -1297,13 +1297,8 @@ function drawMain(el, d) {
       s += `<path d="${dp}" fill="none" stroke="#8d6bb0" stroke-width="1.1" stroke-dasharray="4 3"
         opacity=".85" pointer-events="none"/>`;
     });
-    // 基准中心（融合结果）：切到情景后降级为淡虚线，留在原处作参照
-    if (scenSel > 0 && hasMid) {
-      let db = `M ${X(BD[0].step)} ${Y(BD[0].mid)}`;
-      for (let i = 1; i < BD.length; i++) db += ` L ${X(BD[i].step)} ${Y(BD[i].mid)}`;
-      s += `<path d="${db}" fill="none" stroke="#8a7f9d" stroke-width="1.1"
-        stroke-dasharray="3 4" opacity=".55" pointer-events="none"/>`;
-    }
+    // 不再画"融合基准中心"的参照虚线：用户反馈那就是"多出来的那条线"。
+    // 需要对比时，看淡色的其他情景即可。
     // 紫线 = 当前所选路径（默认融合中心，切情景后就是那条情景）
     let dm = `M ${X(BD[0].step)} ${Y(MID[0])}`;
     for (let i = 1; i < BD.length; i++) dm += ` L ${X(BD[i].step)} ${Y(MID[i])}`;

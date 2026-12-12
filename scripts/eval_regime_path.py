@@ -369,7 +369,12 @@ def run_config(period="w", H=26, stride=3, n_test=120, n_cal=70, folds_used=("la
                             if "A" in preds and kmdd is not None:
                                 la = np.log(np.asarray(preds["A"], dtype=float)[1:] / p0)
                                 shp = la - lc
-                                shp = shp - shp.mean()
+                                # 去漂移对**增量**做再累加（与 band_shape / forecast_D4 一致）。
+                                # 直接对累积形态减均值会把整条线整体平移，第 1 期就凭空跳一截，
+                                # V3.36 那版 F1 数字就是用错的口径算的，需重跑。
+                                inc = np.diff(np.concatenate([[0.0], shp]))
+                                inc = inc - inc.mean()
+                                shp = np.cumsum(inc)
                                 tgt = kmdd * float(sig[i, j]) * np.sqrt(H)
                                 best, bs = np.inf, 0.0
                                 for sc in np.linspace(0.1, 3.0, 30):
