@@ -584,13 +584,18 @@ async function ensureBand(silent) {
   const i1 = OV.offset + SEL.i1, H = REND.horizon;
   let j = null;
   try {
-    // 默认画法 = **D4 口径**（`mode=shape`：零漂移水平 + 状态检索形态，幅度按 |MDD| 标定）。
-    // 为什么不再用 `mode=fuse`：V3.49 按修复后的正确口径重测四档位 × 三折，融合版
-    // 在四个档位全都比现有紫线更差（+0.53~+1.72pt），而 D4 是形态类里最不差的
-    // （峰位/谷位/回撤误差优势也最大）。取不到再退零漂移带（`mode=shape` 不可用时接口会给 error）。
+    // 页面口径 = **F1 融合**（`mode=fuse`：校准中心水平 + 现有紫线的形态，幅度按 |MDD| 重新标定）。
+    // 说明：V3.49 的严格样本外重测显示 F1 在四个档位都比 A（现有紫线）更差、也比 D4 差，
+    // 但用户明确选择页面显示 F1，所以这里以 fuse 为主口径；取不到退 D4（`mode=shape`），
+    // 再取不到退零漂移带。数值上的好坏见 README 版本表 V3.49 / V3.50.3。
     const r = await fetch(`/api/trend/band?period=${myPeriod}&code=${myCode}` +
-                          `&horizon=${H}&as_of_index=${i1}&mode=shape&level=0.6`);
+                          `&horizon=${H}&as_of_index=${i1}&mode=fuse&level=0.6`);
     if (r.ok) { j = await r.json(); if (j && j.error) j = null; }
+    if (!j) {
+      const r2 = await fetch(`/api/trend/band?period=${myPeriod}&code=${myCode}` +
+                             `&horizon=${H}&as_of_index=${i1}&mode=shape&level=0.6`);
+      if (r2.ok) { j = await r2.json(); if (j && j.error) j = null; }
+    }
     if (!j) {
       const r3 = await fetch(`/api/trend/band?period=${myPeriod}&code=${myCode}` +
                              `&horizon=${H}&as_of_index=${i1}`);

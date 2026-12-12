@@ -118,10 +118,10 @@ def shape_band(td, code, H=26, as_of_index=None, mode="shape", level=0.8):
     """返回 dict(points=[{step,k,lo,mid,hi}], ...)；不可用时 available=False 并给原因。
 
     mode:
-        "shape"  中心 = 零漂移 + 标定幅度的**状态检索**形态（V3.31 D4）——**页面默认**
         "fuse"   中心 = **生产校准中心 + 现有紫线的形态**，形态幅度按 |MDD| 重新标定
-                 （V3.36 F1。**V3.49 按正确口径重测后四个档位全部比 D4 与现有紫线更差，
-                 页面已不再使用**；保留此分支只为复现那次实验）
+                 （V3.36 F1）——**页面默认**（用户选择；数值上 V3.49 的重测显示它在四个档位
+                 都比 A 与 D4 更差，见 README 版本表）
+        "shape"  中心 = 零漂移 + 标定幅度的**状态检索**形态（V3.31 D4）——页面取不到 F1 时的回退
     """
     d = td.d
     period = td.period
