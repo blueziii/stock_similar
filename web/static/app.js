@@ -458,6 +458,12 @@ function render(d) {
   const rpback = document.getElementById('rpback');
   if (rpback) rpback.onchange = () => loadReplay();
   REND = d;
+  // 紫线 / 区间 / 回放的期限 = 顶部「看未来 N 期」下拉框的档位（mainW），
+  // **不是** `d.horizon`（那是比对推演图的长度＝模板长度×1，还会被可用历史压到 ≥10）。
+  // 以前两者不一致：下拉框写「3 月」而紫线按 dz 画，长区间时 dz 被压成 10 却仍短，
+  // 用户看到的就是"预测出来的时间很短"（华利集团月线，选 2021-04 至今）。
+  REND.horizon = (V2W[PERIOD] || []).includes(d.mainW)
+    ? d.mainW : (V2W[PERIOD] || [13])[0];
   drawMain($('#chart1'), d);
   $('#v2w').onchange = () => { loadV2(); if (REND) { REND.horizon = +$('#v2w').value; delete REND.trendpath; delete REND.band; loadTrendPath(); } };
   loadV2();

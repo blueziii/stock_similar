@@ -36,7 +36,9 @@ NO_MKT = False
 HZ_STD = {"d": (5, 20, 60, 120), "w": (4, 13, 26, 52), "m": (1, 3, 6, 12)}
 # 主结论用的档位：取「排序相关最高」的那一档（validate.py 三周期实测）
 # 日线 60 天 0.642 / 月线 3 月 0.617 / 周线 26 周 0.597，都指向"约一个季度以上"
-MAIN_H = {"d": 60, "w": 26, "m": 3}
+MAIN_H = {"d": 60, "w": 26, "m": 12}
+# 主结论档位（页面「看未来 N 期」的默认值）。日线 60 / 周线 26 来自 scripts/tmpl_lab.py 的排序相关实测；
+# 月线原来写 3（三个月），但**紫线/区间并不需要"未来数据"**，3 期短到没法看——改成 12（一年）。
 # 默认模板长度：scripts/tmpl_lab.py 实测「排序相关最高」的那一档
 #   日线 120 天 0.600 / 周线 52 周 0.582 / 月线 24 月 0.567
 # 页面上默认就自动取最近这么长一段做比对，不用手动拖
@@ -333,7 +335,16 @@ class Engine:
         ws = [h for h in HZ_STD[period] if h <= max(1, avail)]
         if not ws:
             ws = [max(1, min(HZ_STD[period][0], max(1, avail)))]
-        main_w = MAIN_H[period] if MAIN_H[period] in ws else ws[-1]
+        # 主档位（页面「看未来 N 期」的默认值）**不该被"统计可用量"挤掉**：
+        # `avail = n_avail − L − 60` 是给"三折评估/主结论统计"留未来样本用的约束，
+        # 而紫线/波动带只需要**历史**。以前 main_w 落在 [1,2] 的股票（华利集团月线：
+        # 有效 69 根、选了 68 根区间 → avail<0）会被挤成 1 期，紫线只剩 1 个月。
+        # 现在：能凑出"主档位 + 20 根历史"就用主档位，否则退到它自己用得上的最大档位。
+        _valid = int(np.isfinite(d.Lg[:i1 + 1, j0]).sum())
+        _mw = MAIN_H[period]
+        if _valid < _mw + 20:
+            _mw = max(1, min(HZ_STD[period][0], _valid // 2))
+        main_w = _mw if _mw in HZ_STD[period] else ws[-1]
         # 推演图长度 = 模板长度（1 倍），受可用历史限制
         dz = max(10, int(min(L, n_avail - L - 50)))
         t = d.Lg[i0:i1 + 1, j0].astype(np.float64)
