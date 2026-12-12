@@ -39,35 +39,45 @@ def load_module(fp, name):
 
 def main(pat=""):
     from _util import Skip
+    from trend.progress import Progress, fmt_sec
     files = sorted(f for f in os.listdir(HERE)
                    if f.startswith("test_") and f.endswith(".py") and pat in f)
     if not files:
         print("没有匹配的测试文件")
         return 1
+    # 先把所有用例列出来（进度要知道总数），再一个个跑。
+    tasks = []
+    for fn in files:
+        mod = load_module(os.path.join(HERE, fn), fn[:-3])
+        for nm in sorted(x for x in dir(mod) if x.startswith("test_")):
+            f = getattr(mod, nm)
+            if callable(f):
+                tasks.append((fn, nm, f))
     n_pass = n_fail = n_skip = 0
     t_all = time.time()
     fails = []
-    for fn in files:
-        mod = load_module(os.path.join(HERE, fn), fn[:-3])
-        print(f"\n── {fn} " + "─" * max(0, 50 - len(fn)))
-        for nm in sorted(x for x in dir(mod) if x.startswith("test_")):
-            f = getattr(mod, nm)
-            if not callable(f):
-                continue
-            t0 = time.time()
-            try:
-                msg = f() or ""
-                n_pass += 1
-                print(f"  PASS {nm}  ({time.time()-t0:.1f}s)  {msg}")
-            except Skip as e:
-                n_skip += 1
-                print(f"  SKIP {nm}  {e}")
-            except Exception as e:
-                n_fail += 1
-                fails.append((fn, nm, traceback.format_exc()))
-                print(f"  FAIL {nm}  {type(e).__name__}: {e}")
+    pg = Progress(total=len(tasks), label="进度")
+    cur = None
+    for fn, nm, f in tasks:
+        if fn != cur:
+            cur = fn
+            print(f"\n── {fn} " + "─" * max(0, 50 - len(fn)))
+        t0 = time.time()
+        try:
+            msg = f() or ""
+            n_pass += 1
+            print(f"  PASS {nm}  ({time.time()-t0:.1f}s)  {msg}")
+        except Skip as e:
+            n_skip += 1
+            print(f"  SKIP {nm}  {e}")
+        except Exception as e:
+            n_fail += 1
+            fails.append((fn, nm, traceback.format_exc()))
+            print(f"  FAIL {nm}  {type(e).__name__}: {e}")
+        pg.tick()
     print("\n" + "=" * 60)
-    print(f"通过 {n_pass} / 跳过 {n_skip} / 失败 {n_fail}，合计 {time.time()-t_all:.0f}s")
+    print(f"通过 {n_pass} / 跳过 {n_skip} / 失败 {n_fail}，合计 {fmt_sec(time.time()-t_all)}")
+    pg.finish("用例跑完")
     for fn, nm, tb in fails:
         print(f"\n### {fn}::{nm}\n{tb}")
     return 0 if n_fail == 0 else 1

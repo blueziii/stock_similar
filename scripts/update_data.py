@@ -64,9 +64,9 @@ def main():
     for i, (key, name, script, _slow) in enumerate(steps, 1):
         path = os.path.join(HERE, script)
         if not os.path.exists(path):
-            print(f"[{i}/{len(steps)}] 跳过（找不到 {script}）", flush=True)
+            print(f"进度 {i}/{len(steps)} 跳过（找不到 {script}）", flush=True)
             continue
-        print(f"[{i}/{len(steps)}] {name} …", flush=True)
+        print(f"进度 {i}/{len(steps)} 开始：{name} …", flush=True)
         t0 = time.time()
         # 子脚本的输出**逐行转发**（原来 capture_output 只在结束时打印最后 3 行，
         # 抓行情那步要几十分钟，上层拿不到任何进度）。fetch_sina_all 每 200 只打印一次，

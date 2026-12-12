@@ -33,6 +33,7 @@ Holm–Bonferroni 校正。**任何"更好"的结论都必须 CI 上界 < 0（MA
 import os
 import sys
 import json
+import time
 import argparse
 import warnings
 
@@ -131,6 +132,13 @@ def metrics_vs_market(pred, act, mkt_path, p0):
 
 def zero_path(p0, H):
     return np.full(H + 1, float(p0))
+
+
+# ---------------------------------------------------------------- 进度输出
+# 统一走 `trend/progress.py`：长任务每完成一个样本打印一行 `进度 n/m`，
+# 桌面端 job-progress 插件据此画页头/任务面板的进度条。
+
+from trend.progress import Progress, fmt_sec  # noqa: E402
 
 
 # ---------------------------------------------------------------- 取样
@@ -249,7 +257,7 @@ def holm(pvals, labels):
 
 
 def run_config(period="w", H=26, stride=3, n_test=120, n_cal=70, folds_used=("last",),
-               seed=0, verbose=True, aligned=False):
+               seed=0, verbose=True, aligned=False, gprog=None):
     td = TrendData(period)
     d = td.d
     T, N = d.T, d.N
@@ -295,9 +303,17 @@ def run_config(period="w", H=26, stride=3, n_test=120, n_cal=70, folds_used=("la
                     flush=True)
 
         # ---- 状态演变的样本外成绩（用户第二步的验收） ----
+        _t = time.time()
+        if verbose:
+            print("  阶段①：状态演变样本外评估…", flush=True)
         trans_scores = _eval_transition(models["rule"], d, te_lo, te_hi, H, n=150, seed=seed)
+        if verbose:
+            print("  阶段① 完成，用时 %s" % fmt_sec(time.time() - _t), flush=True)
 
         # ---- 校准（只在训练段上拟合） ----
+        _t = time.time()
+        if verbose:
+            print("  阶段②：训练段校准（%d 个样本 × 2 套状态模型）…" % n_cal, flush=True)
         cal_samples = pick_samples(d, max(80, cutoff - H - 200), cutoff - H, H, n_cal,
                                    seed=seed + 7)
         cals = {}
@@ -308,6 +324,7 @@ def run_config(period="w", H=26, stride=3, n_test=120, n_cal=70, folds_used=("la
                     tag, cals[tag][0], cals[tag][1], cinfo["n"]), flush=True)
         kmdd = mdd_ratio_train(pools["rule"], H, cal_samples)
         if verbose:
+            print("  阶段② 完成，用时 %s" % fmt_sec(time.time() - _t), flush=True)
             print("  幅度标定常数：|MDD|/(σ√H) 中位 = %s（训练段样本 %d）" % (
                 "n/a" if kmdd is None else "%.3f" % kmdd, len(cal_samples)), flush=True)
 
@@ -317,10 +334,17 @@ def run_config(period="w", H=26, stride=3, n_test=120, n_cal=70, folds_used=("la
         if len(samp) < 30:
             print("  测试样本不足（%d），跳过" % len(samp), flush=True)
             continue
+        if verbose:
+            print("  阶段③：取到 %d 个样本（%d 个交易日，%d 只股票），开始逐样本预测…"
+                  % (len(samp), len(set(i for i, _ in samp)), len(set(j for _, j in samp))),
+                  flush=True)
 
         # ---- 逐样本预测 ----
         rows = []
-        for (i, j) in samp:
+        _t = time.time()
+        for _n, (i, j) in enumerate(samp, 1):
+            if gprog is not None:
+                gprog.tick(extra="（本折第 %d 个）" % _n)
             code = str(d.codes[j])
             p0 = float(np.exp(d.Lg[i, j]))
             act = np.exp(np.asarray(d.Lg[i:i + H + 1, j], dtype=float))
@@ -408,8 +432,14 @@ def run_config(period="w", H=26, stride=3, n_test=120, n_cal=70, folds_used=("la
         if len(rows) < 30:
             print("  有效样本不足（%d），跳过" % len(rows), flush=True)
             continue
+        if verbose:
+            print("  阶段③ 完成，有效样本 %d，用时 %s" % (len(rows), fmt_sec(time.time() - _t)),
+                  flush=True)
 
         # ---- 汇总 ----
+        _t = time.time()
+        if verbose:
+            print("  阶段④：汇总统计（配对差 + 块 bootstrap + Holm 校正）…", flush=True)
         summ = _summarize(rows, H, stride)
         res["folds"].append(dict(cutoff=cutoff, test=(d.dates[te_lo], d.dates[te_hi - 1]),
                                  n=len(rows), summary=summ, transition=trans_scores,
@@ -674,13 +704,24 @@ def main():
     a = ap.parse_args()
     folds_used = tuple(a.folds.split(","))
     cfgs = CFG if a.all else [(a.period, a.H, 3)]
+    # 全局进度：所有档位 × 所有折 × 每个样本。桌面端 job-progress 插件读任务输出里的
+    # "进度 n/m" 画进度条，所以这里只喂一条**单调递增**的全局计数（不留局部计数抢解析）。
+    MARK = "①②③④⑤⑥⑦⑧⑨"
+    gprog = Progress(total=len(cfgs) * len(folds_used) * a.n,
+                     every=max(1, a.n // 20), label="进度")
     allres = []
-    for (p, h, st) in cfgs:
+    for _ci, (p, h, st) in enumerate(cfgs, 1):
+        print("\n########## 档位 %s（共 %d 档，第 %d 档）%s ##########"
+              % (MARK[min(_ci, 9) - 1], len(cfgs), _ci,
+                 (" 已用 %s" % fmt_sec(time.time() - gprog.t0))), flush=True)
         r = run_config(p, h, stride=st, n_test=a.n, n_cal=a.ncal, folds_used=folds_used,
-                       aligned=a.aligned)
+                       aligned=a.aligned, gprog=gprog)
         if r:
             allres.append(r)
             print_report(r)
+        print("  %s 档位完成，累计已用 %s" % (MARK[min(_ci, 9) - 1],
+                                          fmt_sec(time.time() - gprog.t0)), flush=True)
+    gprog.finish("全部档位跑完")
     if a.out is None:
         a.out = os.path.join(ROOT, "data", "trend", "regime", "eval_regime_path.json")
     os.makedirs(os.path.dirname(a.out), exist_ok=True)

@@ -148,7 +148,8 @@ def state_features(d, period="w", min_hist=None, verbose=False):
             out["dd"][t] = (lp - hi1) / np.where(v20 * np.sqrt(look) > 1e-9,
                                                  v20 * np.sqrt(look), np.nan)
         if verbose and (t - min_hist) % 50 == 0:
-            print("  feat %d/%d" % (t, T), flush=True)
+            # 百分比形式：日线 T≈1900 > 插件上限 1000，`t/T` 会被拒收。
+            print("  进度 %.0f%% feat %d/%d" % (100.0 * t / max(1, T), t, T), flush=True)
     for k in out:
         np.nan_to_num(out[k], copy=False, nan=np.nan, posinf=np.nan, neginf=np.nan)
     return out

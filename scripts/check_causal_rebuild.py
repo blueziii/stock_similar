@@ -136,6 +136,7 @@ def main(period="w", H=26, code=None, verbose=True):
     import trend.path_sim as ps
     from trend.data import TrendData
     from trend.path_sim import build, simulate
+    from trend.progress import Progress, fmt_sec
     import engine as eng_mod          # 与 trend/data.py 用的是同一个模块对象（不是 web.engine）
     from engine import Engine
 
@@ -162,6 +163,8 @@ def main(period="w", H=26, code=None, verbose=True):
               f"（由完整样本算一次，两次重建共用）")
 
     tmp = tempfile.mkdtemp(prefix="causal_")
+    # 五个阶段：准备两份数据 + 各重建一次缓存 + 比较。进度按阶段走（重建内部不打印）。
+    pg = Progress(total=5, label="进度", enabled=verbose)
     try:
         outs = {}
 
@@ -169,12 +172,14 @@ def main(period="w", H=26, code=None, verbose=True):
         # i* 必须落在**两份重建都存在的第一折**里（截断后折数变少，后面的折会消失）。
         full = os.path.join(tmp, "full")
         _prepare_dir(full, period)
+        pg.tick(extra="（准备完整数据）")
         with _Bend(full, os.path.join(tmp, "out_full")):
             E = Engine(period)
             td = TrendData(period, engine=E)
             if verbose:
                 print(f"  [full] T={td.T} 末根={td.d.dates[-1]} → 重建 path_sim …", flush=True)
             build(period, H, verbose=False)
+            pg.tick(extra="（重建完整样本缓存）")
             b_full = ps._load_cache(td, H)
             blocks = (b_full or {}).get("blocks") or []
             if not blocks:
@@ -212,12 +217,14 @@ def main(period="w", H=26, code=None, verbose=True):
         # ---- 第二步：截断数据、重建、在同一 i* 上比较 ----
         trunc = os.path.join(tmp, "trunc")
         _prepare_dir(trunc, period, T1)
+        pg.tick(extra="（准备截断数据）")
         with _Bend(trunc, os.path.join(tmp, "out_trunc")):
             E = Engine(period)
             td = TrendData(period, engine=E)
             if verbose:
                 print(f"  [trunc] T={td.T} 末根={td.d.dates[-1]} → 重建 path_sim …", flush=True)
             build(period, H, verbose=False)
+            pg.tick(extra="（重建截断样本缓存）")
             sim = simulate(td, code_use, as_of_index=i_star, H=H)
             if not sim:
                 print(f"  [trunc] i*={i_star} 没有可用情景（模型/残差池不足）→ 无法比较")
@@ -230,6 +237,7 @@ def main(period="w", H=26, code=None, verbose=True):
         a, b = outs["full"], outs["trunc"]
         same_p = a["p"] == b["p"]
         same_t = a["t"] == b["t"]
+        pg.tick(extra="（比对完成）")
         print(f"\n  full : as_of={a['as_of']} 模型={a['model']} 池={a['pool']} 偏差={a['bias']}%")
         print(f"  trunc: as_of={b['as_of']} 模型={b['model']} 池={b['pool']} 偏差={b['bias']}%")
         print(f"\n  紫线逐点相同: {same_p}    骨架逐点相同: {same_t}")

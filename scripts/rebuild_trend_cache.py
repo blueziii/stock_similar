@@ -91,14 +91,20 @@ def main():
             return period, H, time.time() - t0, p.returncode, tail
 
         print(f"并行 {a.jobs} 进程 × {len(tasks)} 个档位", flush=True)
+        from trend.progress import Progress
+        pg = Progress(total=len(tasks), label="进度")
         with cf.ThreadPoolExecutor(max_workers=a.jobs) as ex:
             for period, H, dt, rc, tail in ex.map(lambda t: run_one(*t), tasks):
                 print(f"  {period} H={H:<4} {dt:6.0f}s rc={rc} " + " | ".join(tail), flush=True)
+                pg.tick(extra=f"（{period} H={H}）")
+        pg.finish("全部档位跑完")
         print(f"\n全部完成，合计 {time.time()-t_all:.0f}s", flush=True)
         return
 
     from engine import Engine
     from trend.data import TrendData
+    from trend.progress import Progress, fmt_sec
+    pg = Progress(total=len(tasks), label="进度")
     E = Engine("w")                         # 三个周期共用一个 Engine，省一半内存
     for period, H in tasks:
         td = TrendData(period, engine=E)
@@ -131,7 +137,9 @@ def main():
                 print(f"  band z 就绪：{z['fitted_rows']:,} 行，标定到 {z['fitted_to']}",
                       flush=True)
         print(f"  本档位共 {time.time()-t0:.0f}s", flush=True)
+        pg.tick(extra=f"（{period} H={H}）")
     prune_stale(tasks, want)
+    pg.finish("全部档位跑完")
     print(f"\n全部完成，合计 {time.time()-t_all:.0f}s", flush=True)
 
 

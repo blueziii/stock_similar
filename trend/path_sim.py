@@ -62,6 +62,7 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
 from trend.data import TrendData, FEATURE_ORDER, FEATURE_VERSION  # noqa: E402
+from trend.progress import Progress  # noqa: E402
 from trend.path_model import make_regressor  # noqa: E402
 from trend.path_predict import (load_or_build_panel, data_sig, events_sig,  # noqa: E402
                                 PANEL_H, N_BLOCKS)
@@ -82,7 +83,10 @@ SIM_MAX_BIN = 64
 # v3.6：模拟随机种子不再掺缓存签名（数据一更新，同一历史时点的 500 条抽样会整批换掉）
 # v3.7：折锚点默认改成 fixed（见 SIM_FOLD_ANCHOR），并且 `cache_ok` 强制校验
 #       `bias_scope == "per_asof"` —— 光靠版本号，忘 bump 一次就会让旧口径的缓存混进来。
-SIM_VERSION = "sim-v3.11-2026-12"
+# v3.12（V3.50）：**块长按折选择**（`block_by_fold`）。原来块长由整池残差（含 as_of 之后
+#       那些折的行）的 AC 选出，截掉未来行情后池子变短 → 块长可能变 → 随机种子跟着变 →
+#       同一个历史时点的 500 条抽样整批换掉（"池/偏差/模型全同、只有形状不同"）。
+SIM_VERSION = "sim-v3.12-2026-12"
 # 折数 N_BLOCKS 定义在 path_predict（分类器折要用同一份），这里从那里导入
 # 筛选后残差池的最小行数；不足就明确"当时没有足够成熟样本"
 MIN_POOL = 500
@@ -204,7 +208,7 @@ def cache_ok(b, td, H=None):
         return False, "签名无法比对（%r）" % (e,)
     if not ok_sig:
         return False, "签名不一致（行情/事件/特征/参数/版本变过）"
-    for k in ("reg", "eps", "pool_didx", "vol", "pmom", "blocks"):
+    for k in ("reg", "eps", "pool_didx", "vol", "pmom", "blocks", "block_by_fold"):
         if k not in b:
             return False, "缺少字段 %s" % k
     if list(b.get("features") or []) != list(FEATURE_ORDER):
@@ -412,6 +416,8 @@ def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True,
 
     rng = np.random.default_rng(seed)
     eps_parts, didx_parts, rows_parts, block_models = [], [], [], []
+    # 逐折进度（桌面端插件读 `进度 n/m`；折数 ≤ 10，不会刷屏）
+    _pg = Progress(total=len(segs), label="进度", enabled=verbose)
     for sg in segs:
         tr = (didx + H <= sg["start"])
         tr_idx = np.where(tr)[0]
@@ -439,6 +445,7 @@ def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True,
             if verbose:
                 print(f"  折 {sg['idx']} {sg['first_date']} ~ {sg['last_date']}："
                       f"样本外行数只有 {pool_idx.size}，只留模型、不留残差", flush=True)
+            _pg.tick(extra=f"（折 {sg['idx']}）")
             continue
         if pool_idx.size > _per_seg_cap(max_pool_rows):
             # **不能随机抽**：`rng.choice` 抽掉哪些行，取决于"池子有多大"，
@@ -456,10 +463,11 @@ def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True,
                                  first_date=sg["first_date"], last_date=sg["last_date"],
                                  n_train=int(tr_idx.size), n_pool=int(pool_idx.size),
                                  reg=reg))
-        eps_parts.append((pool_idx, cum))
+        eps_parts.append((int(sg["idx"]), pool_idx, cum))
         if verbose:
             print(f"  折 {sg['idx']} {sg['first_date']} ~ {sg['last_date']}："
                   f"训练 {tr_idx.size:,} 行 → 样本外 {pool_idx.size:,} 行", flush=True)
+        _pg.tick(extra=f"（折 {sg['idx']}）")
 
     if not eps_parts:
         raise RuntimeError("没有可用的样本外折，无法构造残差池")
@@ -468,7 +476,7 @@ def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True,
               f"用时 {time.time()-t0:.0f}s", flush=True)
 
     # ---- 残差：实际单期超额收益 − 该折模型预测的单期增量 ----
-    pool_idx_all = np.concatenate([p[0] for p in eps_parts])
+    pool_idx_all = np.concatenate([p[1] for p in eps_parts])
     i_all = didx[pool_idx_all]
     j_all = jidx[pool_idx_all]
     Hs = H
@@ -486,7 +494,7 @@ def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True,
     act = cum_all - prev                                     # 单期超额收益
     mu = np.zeros_like(cum_all)
     off = 0
-    for (pidx, cum_b) in eps_parts:
+    for (_fidx, pidx, cum_b) in eps_parts:
         n_b = pidx.size
         prev_b = np.zeros_like(cum_b)
         prev_b[:, 1:] = cum_b[:, :-1]
@@ -532,8 +540,33 @@ def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True,
 
     # 块长选择只看残差的自相关结构（去均值不改变 AC），用原始残差即可
     choice = _choose_block(eps_raw, BLOCKS, seed=seed)
+    # ---- V3.50：块长必须**按折**选，只用该折自己的残差 ----
+    # 为什么：块长决定了 `simulate()` 里的随机种子（种子串里含 block），所以块长一变，
+    # 同一个历史时点的 500 条抽样整批换掉、medoid 形状跟着变。而原来这个块长是用
+    # **整池残差**（含 as_of 之后那些折的行）的 AC 选出来的 —— 截掉未来行情后池子变短，
+    # AC 变了 → 块长可能变 → 紫线形状变了。这正是 V3.32 记录的
+    # "骨架/模型/池行数/偏差全同、只有形状不同"（`scripts/check_causal_rebuild.py` FAIL）。
+    # 改成每折各选一次后，第 k 折的块长只由第 k 折的残差（绝对锚定的那段）决定，
+    # 与数据末端无关；实盘（用最终模型）取**最后一个有残差的折**的块长。
+    block_by_fold = {}
+    _off = 0
+    for (_fidx, pidx, _cum) in eps_parts:
+        n_b = pidx.size
+        seg_eps = eps[_off:_off + n_b]
+        _off += n_b
+        seg_ok = np.isfinite(seg_eps).all(axis=1)
+        seg_eps = seg_eps[seg_ok]
+        if seg_eps.shape[0] >= 500:
+            block_by_fold[str(int(_fidx))] = int(
+                _choose_block(seg_eps.astype(np.float32), BLOCKS, seed=seed)["best"])
+    if block_by_fold:
+        block_live = int(block_by_fold[sorted(block_by_fold, key=int)[-1]])
+    else:
+        block_live = int(choice["best"])
     if verbose:
-        print(f"  块长选择：{choice['best']}（各块长的 AC 偏差见 JSON）", flush=True)
+        print(f"  块长选择：全局 {choice['best']}，按折 "
+              + " / ".join(f"折{k}:{v}" for k, v in sorted(block_by_fold.items(), key=lambda x: int(x[0])))
+              + f"，实盘用 {block_live}（各块长的 AC 偏差见 JSON）", flush=True)
 
     params = build_params(period, H, stride, nb, seed, max_train_rows, max_pool_rows)
     sig_payload = cache_payload(td, params)
@@ -555,7 +588,8 @@ def build(period="w", H=26, stride=None, seed=0, n_jobs=6, verbose=True,
                eps=eps_raw, eps_raw=eps_raw, pool_didx=pool_didx, vol=vol, pmom=pmom,
                bias_scope="per_asof",
                eps_bias_global=[float(v) for v in eps_bias_global],   # 只作诊断，不参与抽样
-               block=choice["best"], block_evidence=choice["evidence"],
+               block=block_live, block_by_fold=block_by_fold,
+               block_evidence=choice["evidence"],
                pool_span=[str(d.dates[int(pool_didx.min())]),
                           str(d.dates[int(pool_didx.max())])],
                pool_cond_note="残差全部来自 walk-forward 样本外折；使用时再按 as_of 筛成熟度",
@@ -631,6 +665,34 @@ def _choose_block(eps, blocks, seed=0, n_sim=400):
 
 
 # ---------------- 推理 ----------------
+def _block_for(b, i):
+    """as_of 时点该用哪个块长：**该折自己**选出来的那个（V3.50）。
+
+    块长参与随机种子（`code|date|period|H|SIM_VERSION|block`），所以块长一变，
+    同一个历史时点的 500 条抽样整批换掉。原来块长由整池残差（含 as_of 之后那些折）
+    的 AC 选出 → 截掉未来行情后池子变短、块长可能变、紫线形状跟着变
+    （`scripts/check_causal_rebuild.py` 的 FAIL 就是这个）。现在按折存档：
+    第 k 折的 as_of 用第 k 折的块长；实盘（最终模型）用最后一个有残差的折。
+    """
+    bb = b.get("block_by_fold") or {}
+    if not bb:
+        return int(b.get("block") or 0) or None
+    live_from = int(b.get("reg_causal_from") or 0)
+    key = None
+    if not (live_from and i >= live_from):
+        for sg in (b.get("blocks") or []):
+            if sg["start"] <= i < sg["end"]:
+                key = str(sg["idx"])
+                break
+        if key is None:
+            return int(b.get("block") or 0) or None
+        if key not in bb:                     # 该折残差太少没选过 → 用最早一折的（绝对锚定）
+            key = sorted(bb, key=int)[0]
+    if key is None:                           # 实盘
+        key = sorted(bb, key=int)[-1]
+    return int(bb[key])
+
+
 def _models_for(b, i):
     """as_of 时点该用哪套模型。返回 (reg, label) 或 (None, 原因)。
 
@@ -932,8 +994,10 @@ def simulate(td, code, as_of_index=None, H=26, n_paths=500, n_show=6, verbose=Fa
     sig_now = float(xrow[FEATURE_ORDER.index("vol_state")])
     if not np.isfinite(sig_now) or sig_now <= 0:
         sig_now = float(np.nanmedian(volpool))
-    # 块长必须 < H（旧缓存里可能是 >= H 的值，那样抽样起点恒为 0、等于没有块抽样）
-    Lb = max(1, min(int(b["block"]), int(Hh) - 1 if int(Hh) > 1 else 1))
+    # 块长必须 < H（旧缓存里可能是 >= H 的值，那样抽样起点恒为 0、等于没有块抽样）。
+    # 按折取（V3.50）：只由该折自己的残差决定，与数据末端无关。
+    Lb_raw = _block_for(b, i)
+    Lb = max(1, min(int(Lb_raw or b.get("block") or 1), int(Hh) - 1 if int(Hh) > 1 else 1))
     okrow = np.isfinite(eps).all(axis=1)
     eps = eps[okrow].astype(np.float64)
     volpool = volpool[okrow]
@@ -968,7 +1032,7 @@ def simulate(td, code, as_of_index=None, H=26, n_paths=500, n_show=6, verbose=Fa
     # 同一个历史时点的 500 条抽样就整批换掉 —— 于是"截掉未来行情、重建缓存"后，
     # 残差池明明一模一样（实测 3,955 行、偏差 4.221% 全同），紫线却完全变了。
     # 那是纯粹的不可复现，不是新信息（新数据的残差在 as_of 处根本没成熟、进不了池）。
-    seed = int(hashlib.md5(f"{code}|{d.dates[i]}|{td.period}|{Hh}|{SIM_VERSION}|{b.get('block')}|sim"
+    seed = int(hashlib.md5(f"{code}|{d.dates[i]}|{td.period}|{Hh}|{SIM_VERSION}|{Lb}|sim"
                            .encode()).hexdigest()[:8], 16)
     rng = np.random.default_rng(seed)
     paths, rets = [], []
@@ -1041,7 +1105,8 @@ def simulate(td, code, as_of_index=None, H=26, n_paths=500, n_show=6, verbose=Fa
     # 溯源：复盘某一天的紫线时，光有 path_cache 的 sig 不够（那是概率/分类那套模型），
     # 必须能确定**画这条线的** path_sim 缓存、特征版本、残差池范围、折长与种子。
     sig=str(b.get("sig") or ""), sim_version=str(b.get("version") or ""),
-    seed=int(b.get("seed") or 0), block_len=int(b.get("block") or 0),
+    seed=int(b.get("seed") or 0), block_len=int(Lb),
+    block_by_fold=dict(b.get("block_by_fold") or {}),
     pool_span=list(b.get("pool_span") or []),
     feat_version=str(FEATURE_VERSION),
     data_cutoff=str(d.dates[-1]),

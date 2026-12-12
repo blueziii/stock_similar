@@ -193,7 +193,10 @@ def main(limit=None):
             else:
                 fail.append(s)
             if i % 200 == 0:
-                print(f"{i}/{len(syms)} ok={len(out)} fail={len(fail)} "
+                # 进度标记给桌面端 job-progress 插件读；总只数 5581 > 插件上限 1000，
+                # 所以这里报**百分比**而不是 `i/5581`（插件对 total>1000 直接拒收）。
+                print(f"进度 {100.0 * i / max(1, len(syms)):.0f}% 已处理 {i} 只 / "
+                      f"共 {len(syms)} 只，ok={len(out)} fail={len(fail)} "
                       f"{time.time()-t0:.0f}s", flush=True)
                 _save_atomic(snap)
     _save_atomic(snap)
