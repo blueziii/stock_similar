@@ -58,7 +58,7 @@ from prediction_v2.experiments.model_benchmark import _folds  # noqa: E402
 CFG = [("w", 13, 3), ("w", 26, 3), ("d", 20, 10), ("d", 60, 10)]
 POOL = {"w": dict(t_stride=1, j_cap=None), "d": dict(t_stride=3, j_cap=2500),
         "m": dict(t_stride=1, j_cap=1200)}
-VARIANTS = ["A", "B", "M", "K", "F1", "C1", "C2", "D1", "D2", "D3", "D4", "D5"]
+VARIANTS = ["A", "B", "M", "K", "F1", "C1", "C2", "D1", "D2", "D3", "D4", "D5", "D6"]
 VARIANT_DESC = {
     "A": "现有紫线",
     "B": "零漂移",
@@ -72,6 +72,7 @@ VARIANT_DESC = {
     "D3": "状态+检索·纯形态（规则态）",
     "D4": "零漂移中心+形态·幅度校准（规则态）",
     "D5": "校准中心+标定形态（规则态）",
+    "D6": "零漂移+形态·上沿拓展标定(V3.52)",
 }
 
 
@@ -144,7 +145,7 @@ from trend.progress import Progress, fmt_sec  # noqa: E402
 # ---------------------------------------------------------------- 取样
 
 
-def pick_samples(d, lo, hi, H, n, seed=0, per_stock=2, need_states=None):
+def pick_samples(d, lo, hi, H, n, seed=0, per_stock=2, need_states=None, ok_mask=None):
     """在 [lo, hi) 里抽 (时点, 股票)，**按日期轮转**，每只股票最多 per_stock 个。
 
     按日期轮转很重要：一天有几千只股票，若顺序往下取，40 个样本会全落在同一天，
@@ -161,6 +162,8 @@ def pick_samples(d, lo, hi, H, n, seed=0, per_stock=2, need_states=None):
         ok = np.isfinite(Lg[i]) & np.isfinite(Lg[i + H])
         if need_states is not None:
             ok = ok & (need_states[i] >= 0)
+        if ok_mask is not None:
+            ok = ok & ok_mask[i]
         fut = np.isfinite(Lg[i + 1:i + H + 1]).all(axis=0)
         ok = ok & fut
         if ok.any():
@@ -175,6 +178,8 @@ def pick_samples(d, lo, hi, H, n, seed=0, per_stock=2, need_states=None):
         ok = np.isfinite(Lg[i]) & np.isfinite(Lg[i + H])
         if need_states is not None:
             ok = ok & (need_states[i] >= 0)
+        if ok_mask is not None:
+            ok = ok & ok_mask[i]
         ok = ok & np.isfinite(Lg[i + 1:i + H + 1]).all(axis=0)
         idx = np.flatnonzero(ok)
         if idx.size:
@@ -257,7 +262,7 @@ def holm(pvals, labels):
 
 
 def run_config(period="w", H=26, stride=3, n_test=120, n_cal=70, folds_used=("last",),
-               seed=0, verbose=True, aligned=False, gprog=None):
+               seed=0, verbose=True, aligned=False, gprog=None, d6=False, d6_subset=True):
     td = TrendData(period)
     d = td.d
     T, N = d.T, d.N
@@ -331,6 +336,32 @@ def run_config(period="w", H=26, stride=3, n_test=120, n_cal=70, folds_used=("la
         # ---- 测试样本 ----
         need = models["rule"].states
         samp = pick_samples(d, te_lo, te_hi, H, n_test, seed=seed + 11, need_states=need)
+
+        # ---- V3.52：上沿拓展模型（D6 用它代替 |MDD| 幅度标定）----
+        up_model, up_thr = None, None
+        _ok_mask = None
+        if d6:
+            from trend import upside
+            _t2 = time.time()
+            _u = upside.train_model(td, H, cutoff, seed=seed)
+            if _u:
+                up_model, up_thr = _u["model"], _u["thr_eff"]
+                if verbose:
+                    print("  阶段②b：上沿拓展模型（训练 %d 个震荡样本，ER≤%.3f），用时 %s"
+                          % (_u["n_train"], _u["thr_eff"], fmt_sec(time.time() - _t2)),
+                          flush=True)
+                if d6_subset:
+                    # 直接**从震荡事件子集里抽样**（与 V3.51 验证口径一致）：
+                    # 否则随机抽 40 个样本只有 9 个落进子集，做接入检验要跑十倍样本量。
+                    _ok_mask = upside.er_matrix(d, H) <= up_thr
+                    samp = pick_samples(d, te_lo, te_hi, H, n_test, seed=seed + 11,
+                                        need_states=need, ok_mask=_ok_mask)
+                    if verbose:
+                        print("  阶段②b：只取震荡子集样本（ER≤%.3f，占全样本约 %d%%）"
+                              % (up_thr, int(round(100 * float(np.nanmean(_ok_mask))))),
+                              flush=True)
+            elif verbose:
+                print("  阶段②b：上沿拓展模型训练失败，D6 不参与", flush=True)
         if len(samp) < 30:
             print("  测试样本不足（%d），跳过" % len(samp), flush=True)
             continue
@@ -352,6 +383,8 @@ def run_config(period="w", H=26, stride=3, n_test=120, n_cal=70, folds_used=("la
                 continue
             preds = {"B": zero_path(p0, H)}
             s_live = None
+            cand_rule = None
+            d6_meta = {}
             try:
                 from trend.path_sim import simulate
                 s_live = simulate(td, code, as_of_index=i, H=H)
@@ -377,6 +410,7 @@ def run_config(period="w", H=26, stride=3, n_test=120, n_cal=70, folds_used=("la
                     preds["D3"] = p3
                     p4, _ = forecast_D4(models[tag], pools[tag], i, j, H, kmdd, cand=cand)
                     preds["D4"] = p4
+                    cand_rule = cand
                     # D5：**有证据的水平**（生产校准中心）+ **标定幅度的形态**（D4 的零均值起伏）
                     if s_live and s_live.get("center"):
                         cen = np.array([q["price"] for q in s_live["center"]], dtype=float)[:H + 1]
@@ -408,11 +442,42 @@ def run_config(period="w", H=26, stride=3, n_test=120, n_cal=70, folds_used=("la
                                         best, bs = abs(got - tgt), float(sc)
                                 lf = lc + bs * shp
                                 preds["F1"] = p0 * np.exp(np.concatenate([[0.0], lf]))
+            # ---- D6（V3.52）：零漂移中心 + 检索形态，但**幅度改由"上沿拓展"模型给** ----
+            # D4 是把形态的 |MDD| 标到 k·σ√H；D6 是把形态的**上沿**摆到模型预测的位置：
+            #   预测 `up_hat = max_{k≤H} L[t+k] − max(L[t−K..t])`（V3.51 唯一通过预注册判据的量），
+            #   当前历史区间上沿相对现价 `hi_rel = max(L[t−K..t]) − L[t]`，
+            #   所以形态的最高点应落在 `up_hat + hi_rel`（对数），据此反解缩放系数。
+            if up_model is not None:
+                try:
+                    from trend import upside
+                    _S, _aux = upside.struct_features(d, np.array([i]), np.array([j]), H)
+                    eff_ij = float(_aux["eff"][0]) if np.isfinite(_aux["eff"][0]) else np.inf
+                    if d6_subset and eff_ij > up_thr:
+                        continue                      # 不在"震荡事件"子集里，不参与 D6 口径对比
+                    up_hat = float(upside.predict(up_model, _S)[0])
+                    hi_rel = float(_aux["hi_incl"][0]) - float(np.log(p0))
+                    inc = np.asarray(cand_rule["shape"], dtype=float)
+                    inc = inc - inc.mean()
+                    shp = np.cumsum(inc)
+                    M = float(np.max(shp))
+                    tgt_top = up_hat + hi_rel
+                    if M > 1e-9 and np.isfinite(tgt_top) and tgt_top > 0:
+                        bs = float(np.clip(tgt_top / M, 0.05, 3.0))
+                        preds["D6"] = p0 * np.exp(np.concatenate([[0.0], bs * shp]))
+                        d6_meta = dict(up_hat=round(up_hat, 4), hi_rel=round(hi_rel, 4),
+                                       scale=round(bs, 3), eff=round(eff_ij, 4))
+                except Exception:
+                    pass
             if "A" not in preds or "D4" not in preds or "M" not in preds:
                 continue
             row = dict(i=i, j=j, date=str(d.dates[i]), p0=p0,
                        mkt_vol=_mkt_vol(td, i),
                        state0=int(need[i, j]))
+            if d6_meta:
+                row["d6_up_hat"] = d6_meta.get("up_hat")
+                row["d6_hi_rel"] = d6_meta.get("hi_rel")
+                row["d6_scale"] = d6_meta.get("scale")
+                row["d6_eff"] = d6_meta.get("eff")
             for k in VARIANTS:
                 if k not in preds:
                     continue
@@ -701,6 +766,10 @@ def main():
     ap.add_argument("--aligned", action="store_true",
                     help="把测试段挪到 A（现有紫线）有因果折模型的区间（日线必须开）")
     ap.add_argument("--out", default=None)
+    ap.add_argument("--d6", action="store_true",
+                    help="加跑 D6：零漂移+检索形态，但幅度改用 V3.51 的「上沿拓展」模型标定")
+    ap.add_argument("--d6-all", action="store_true",
+                    help="D6 不只算震荡子集（默认只保留 ER≤训练段 20%% 分位的样本，与 V3.51 验证口径一致）")
     a = ap.parse_args()
     folds_used = tuple(a.folds.split(","))
     cfgs = CFG if a.all else [(a.period, a.H, 3)]
@@ -715,7 +784,8 @@ def main():
               % (MARK[min(_ci, 9) - 1], len(cfgs), _ci,
                  (" 已用 %s" % fmt_sec(time.time() - gprog.t0))), flush=True)
         r = run_config(p, h, stride=st, n_test=a.n, n_cal=a.ncal, folds_used=folds_used,
-                       aligned=a.aligned, gprog=gprog)
+                       aligned=a.aligned, gprog=gprog, d6=a.d6,
+                       d6_subset=(a.d6 and not a.d6_all))
         if r:
             allres.append(r)
             print_report(r)
