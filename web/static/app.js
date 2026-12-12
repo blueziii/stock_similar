@@ -382,9 +382,9 @@ async function analyze() {
 }
 function render(d) {
   const t = d.target, u = d.unit;
-  // 每次出新报告都要把"看图模式"复位：BANDMODE/SCENIDX 是全局的，
+  // 每次出新报告都要把"看图模式"复位：SCENIDX 是全局的，
   // 不复位就会出现"图例写着零漂移波动带、图上画的是情景路径"（因为新报告没有 band）。
-  SCENIDX = 0;
+  SCENIDX = SCEN0;
   if (!d.total) {
     $('#result').innerHTML = `<div class="err">这段形态在全市场历史里找不到足够相似的片段（可能太独特，或区间太短、太长）。换一段长度不同的区间再试。</div>`;
     return;
@@ -527,7 +527,10 @@ function legendHTML(t) {
   if (BANDMODE) {
     const b = REND && REND.band;
     const fuse = b && b.mode === 'fuse';
-    const cnm = fuse ? '紫线（形态中心）' : '中心（零漂移）';
+    const sp = scenPaths(REND && REND.trendpath);
+    const si = Math.max(0, Math.min(sp.length - 1, SCENIDX | 0));
+    const cnm = (si > 0 && sp[si]) ? `紫线＝${sp[si].name}`
+      : (fuse ? '紫线（形态中心）' : '中心（零漂移）');
     return `<span class="lgmode">画法：${fuse ? '紫线 + 区间' : '中心 + 区间'}</span>
       <span><i style="background:#6b3fa0"></i><b>${cnm}</b></span>
       <span><i style="background:#c9bcd8"></i>${(b && b.level_pct) || 80}% 区间（σ·√k 标定）</span>
@@ -568,9 +571,10 @@ function legendHTML(t) {
     ${real}`;
 }
 
-// 区间带**常显**：不再有开关。这里只负责按当前股票/周期/档位取一次数据，
-// 拿到后重画。取不到（历史时点/该档位未标定）就静默跳过——主图仍画紫线。
-async function ensureBand() {
+// 区间带**常显**：不再有开关。这里只负责按当前股票/周期/档位取一次数据。
+// silent=true 时只把数据放进 REND.band、**不自己重画**——给 loadTrendPath 用：
+// 那里要"先取区间、再一次性画"，否则会先画出单条紫线、两三秒后才跳成"紫线+区间"（闪动）。
+async function ensureBand(silent) {
   if (!REND || !OV || !CUR) return;
   if (REND.band && REND.band.as_of_index === (OV.offset + SEL.i1)
       && REND.band.horizon === REND.horizon) return;
@@ -596,6 +600,7 @@ async function ensureBand() {
   }
   if (REND !== myRend || myPeriod !== PERIOD || !j) return;
   REND.band = j;
+  if (silent) return;                        // 调用方自己会画
   drawMain(document.getElementById('chart1'), REND);
   bindScenClicks();
   refreshLegend();
@@ -618,7 +623,14 @@ function refreshLegend() {
 }
 
 // 情景切换：0 = 代表性情景（融合/medoid），1..3 = 另外 3 种可能
-let SCENIDX = 0;
+// 调试钩子：URL 带 ?scen=2 时以该情景启动（默认 0），方便核对"换一条"到底有没有换线
+const SCEN0 = (() => {
+  try {
+    const q = new URLSearchParams(location.search).get("scen");
+    return q == null ? 0 : Math.max(0, Math.min(3, +q || 0));
+  } catch (e) { return 0; }
+})();
+let SCENIDX = SCEN0;
 
 // 图、图例、说明文字共用这一份路径清单（以前图只画 3 条、标签却按 6 条循环）
 function scenPaths(tp) {
@@ -652,9 +664,14 @@ function paintSimCaption() {
     const bandTxt = `（名义 ${b.level_pct || 80}%，σ=${b.sigma_pct}%，${b.horizon} 期后约 `
       + `${((last.lo / b.price - 1) * 100).toFixed(0)}% ~ +${((last.hi / b.price - 1) * 100).toFixed(0)}%）`;
     if (fuse) {
-      cap.innerHTML = `正在看：<b>紫线（校准中心 + 形态）</b>＋<b>${b.level_pct || 80}% 区间</b>` + bandTxt
-        + `　<span style="color:#b03a3a">形态幅度按 |MDD| 标定（缩放 ×${b.shape_scale || 1}）；`
-        + `中心那条线不含方向信息</span>`;
+      const sp = scenPaths(REND && REND.trendpath);
+      const si = Math.max(0, Math.min(sp.length - 1, SCENIDX | 0));
+      const sName = (si > 0 && sp[si]) ? sp[si].name : '紫线（校准中心 + 形态）';
+      cap.innerHTML = `正在看：<b>${sName}</b>＋<b>${b.level_pct || 80}% 区间</b>` + bandTxt
+        + (si > 0
+          ? `　<span style="color:#b03a3a">紫线已换成「${sName}」；虚线是基准中心，区间按其标定</span>`
+          : `　<span style="color:#b03a3a">形态幅度按 |MDD| 标定（缩放 ×${b.shape_scale || 1}）；`
+            + `中心那条线不含方向信息</span>`);
     } else if (shape) {
       cap.innerHTML = `正在看：<b>有起伏的中心</b>（零漂移＋标定幅度的形态）＋<b>区间</b>`
         + bandTxt
@@ -749,7 +766,7 @@ async function loadTrendPath() {
   const badge = document.getElementById('tpbadge');
   if (cap) cap.innerHTML = '正在计算趋势模型路径…';
   const est = REND.unit === '天' ? '约 20~60 秒' : (REND.unit === '月' ? '约 10 秒' : '约 10~35 秒');
-  showChartLoad(`趋势模型计算中…<br><b>进入该档位会现算一次（${est}），算完就缓存，切换档位/换股秒开</b>`);
+  showChartLoad(`趋势模型与区间计算中…<br><b>进入该档位会现算一次（${est}，含区间标定），算完就缓存，切换档位/换股秒开</b>`);
   try {
     const r = await fetch(`/api/trend/path?period=${myPeriod}&code=${myCode}&horizon=${H}&as_of_index=${i1}`);
     const j = await r.json();
@@ -758,9 +775,17 @@ async function loadTrendPath() {
       hideChartLoad(); return;                  // 已经切走了，丢弃这次响应
     }
     REND.trendpath = j;
+    // 先把区间拿到，再一次性画：否则会先出现"单条紫线"，两三秒后跳成"紫线+区间"（闪动）。
+    // 初次请求区间要现算（周线约 2~3 秒），这段时间继续显示"趋势模型计算中…"的加载层。
+    await ensureBand(true);
+    if (!CUR || myCode !== CUR.code || myPeriod !== PERIOD || REND !== myRend) {
+      hideChartLoad(); return;
+    }
     hideChartLoad();
     drawMain($('#chart1'), REND);
-    ensureBand();                      // 区间带常显：紫线画完就去取，取不到不影响紫线
+    bindScenClicks();
+    refreshLegend();
+    paintSimCaption();
     if (badge) {
       const s = j.state_proba || {};
       const Vs = (j.validation || {});
@@ -1235,13 +1260,18 @@ function drawMain(el, d) {
     });
     // 中心线：画法①是一条横线（"不涨不跌"）；画法②跟着形态起伏走（点里有 mid）。
     // 用紫色与图例「紫线（形态中心）」对齐；pointer-events:none 保证不挡后面的情景线点击。
+    // 选中「可能 1/2/3」时，紫线换成那条情景（见下面情景块），这里的中心线降级为
+    // 淡虚线，表示"基准中心"仍在原处，避免两条实线打架。
+    const scenSel = (d.scenIdx | 0) || 0;
+    const centerSty = scenSel === 0 ? 'stroke="#6b3fa0" stroke-width="2.2"'
+      : 'stroke="#6b3fa0" stroke-width="1.2" stroke-dasharray="4 3" opacity=".35"';
     if (BD[0].mid != null) {
       let dm = `M ${X(BD[0].step)} ${Y(BD[0].mid)}`;
       for (let i = 1; i < BD.length; i++) dm += ` L ${X(BD[i].step)} ${Y(BD[i].mid)}`;
-      s += `<path d="${dm}" fill="none" stroke="#6b3fa0" stroke-width="2.2" pointer-events="none"/>`;
+      s += `<path d="${dm}" fill="none" ${centerSty} pointer-events="none"/>`;
     } else {
       s += `<line x1="${X(0)}" y1="${Y(p0)}" x2="${X(xmax)}" y2="${Y(p0)}"
-        stroke="#6b3fa0" stroke-width="2.2" pointer-events="none"/>`;
+        ${centerSty} pointer-events="none"/>`;
     }
     const lastB = BD[BD.length - 1];
     s += `<text x="${X(lastB.step)}" y="${Y(lastB.hi) - 7}" font-size="10.5" fill="#6b3fa0"
@@ -1352,9 +1382,10 @@ function drawMain(el, d) {
     };
     paths.forEach((p, i) => { if (i !== sel) s += line(p.arr, '#b9a8d4', 1.3, .40, i); });
     const cur = (paths[sel] || {}).arr || [];
-    // 有区间时，中心线已经是"紫线（校准中心+形态）"，主路径不再重复画一遍，
-    // 但保留透明命中线，点它依旧能切换情景。
-    const mainOp = BD ? 0 : .97;
+    // 有区间时：选中"代表性情景"(idx 0) 就**不重复描**主路径——中心线本身就是
+    // "紫线（校准中心+形态）"；选中 可能1/2/3 时把那条情景画成紫线，中心线同时降级为淡虚线
+    // （见上面 band 块）。这样"换一条"才真的会换线。
+    const mainOp = (!BD || sel !== 0) ? .97 : 0;
     // sim.medoid 缺失/降级时不要把整张图带崩（下面有一段用 cur[0].price 的绘制）
     if (cur.length > 1) {
     // 主路径先垫一层极淡的粗线，让它从网格里浮起来
@@ -1460,6 +1491,9 @@ function drawMain(el, d) {
     }
   } catch (e) {}
 }
+
+
+
 
 
 
