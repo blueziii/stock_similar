@@ -661,15 +661,28 @@ function paintSimCaption() {
     const b = REND.band, last = b.points[b.points.length - 1];
     const shape = (b.mode === 'shape');
     const fuse = (b.mode === 'fuse');
+    // 区间端点百分比要按**当前画出来的那条**算：切到 可能1/2/3 时区间整体挪到那条情景上，
+    // 所以 hi/lo 的相对幅度不变、绝对价位跟着变（与图上标注保持一致）。
+    const midRef = (last.mid != null && last.mid > 0) ? last.mid : b.price;
+    let endPx = midRef;
+    if (fuse) {
+      const sp0 = scenPaths(REND && REND.trendpath);
+      const si0 = Math.max(0, Math.min(sp0.length - 1, SCENIDX | 0));
+      const arr0 = (si0 > 0 && sp0[si0] && sp0[si0].arr) ? sp0[si0].arr : null;
+      if (arr0 && arr0.length) endPx = arr0[arr0.length - 1].price;
+    }
+    const hiRel = (last.hi / midRef) * endPx;
+    const loRel = (last.lo / midRef) * endPx;
+    const _sp = (v) => (v >= 0 ? '+' : '') + v.toFixed(0) + '%';
     const bandTxt = `（名义 ${b.level_pct || 80}%，σ=${b.sigma_pct}%，${b.horizon} 期后约 `
-      + `${((last.lo / b.price - 1) * 100).toFixed(0)}% ~ +${((last.hi / b.price - 1) * 100).toFixed(0)}%）`;
+      + `${_sp((loRel / b.price - 1) * 100)} ~ ${_sp((hiRel / b.price - 1) * 100)}）`;
     if (fuse) {
       const sp = scenPaths(REND && REND.trendpath);
       const si = Math.max(0, Math.min(sp.length - 1, SCENIDX | 0));
       const sName = (si > 0 && sp[si]) ? sp[si].name : '紫线（校准中心 + 形态）';
       cap.innerHTML = `正在看：<b>${sName}</b>＋<b>${b.level_pct || 80}% 区间</b>` + bandTxt
         + (si > 0
-          ? `　<span style="color:#b03a3a">紫线已换成「${sName}」；虚线是基准中心，区间按其标定</span>`
+          ? `　<span style="color:#b03a3a">紫线与区间都跟着「${sName}」走；灰色虚线是融合基准中心（不动，作参照）</span>`
           : `　<span style="color:#b03a3a">形态幅度按 |MDD| 标定（缩放 ×${b.shape_scale || 1}）；`
             + `中心那条线不含方向信息</span>`);
     } else if (shape) {
@@ -1246,38 +1259,61 @@ function drawMain(el, d) {
   }
   s += `<g clip-path="url(#cm)"><rect x="${X(0)}" y="${pad.t}" width="${W-pad.r-X(0)}" height="${HH-pad.t-pad.b}" fill="url(#futureHatch)"/>`;
   if (BD) {
-    // ---- 零漂移中心 + 波动带 ----
+    // ---- 中心 + 波动带 ----
+    // 带宽（z_k·σ·√k）与中心无关，所以可以整体挪到任意一条路径上：
+    //   lo = 情景价 × (lo/mid)，hi = 情景价 × (hi/mid)
+    // 这样切到「可能 1/2/3」时，区间会跟着那条情景走，而不是钉在融合中心上。
     const p0 = d.band.price;
-    let dband = `M ${X(BD[0].step)} ${Y(BD[0].hi)}`;
-    for (let i = 1; i < BD.length; i++) dband += ` L ${X(BD[i].step)} ${Y(BD[i].hi)}`;
-    for (let i = BD.length - 1; i >= 0; i--) dband += ` L ${X(BD[i].step)} ${Y(BD[i].lo)}`;
+    const scenSel = (d.scenIdx | 0) || 0;
+    const hasMid = BD[0].mid != null;
+    let LO = BD.map(q => q.lo), HI = BD.map(q => q.hi), MID = BD.map(q => (hasMid ? q.mid : p0));
+    let scenArr = null;
+    if (scenSel > 0) {
+      const sp = scenPaths(d.trendpath);
+      const arr = (sp[scenSel] || {}).arr || [];
+      if (arr.length > 1) {
+        scenArr = arr;
+        const xs = arr.map(q => q.step), ys2 = arr.map(q => q.price);
+        const at = (st) => {                       // 情景节点线性插值到区间各步
+          if (st <= xs[0]) return ys2[0];
+          if (st >= xs[xs.length - 1]) return ys2[ys2.length - 1];
+          let k = 0;
+          while (k < xs.length - 2 && xs[k + 1] < st) k++;
+          const span = (xs[k + 1] - xs[k]) || 1;
+          return ys2[k] + (ys2[k + 1] - ys2[k]) * (st - xs[k]) / span;
+        };
+        MID = BD.map(q => at(q.step));
+        LO = BD.map((q, i) => hasMid && q.mid ? MID[i] * (q.lo / q.mid) : q.lo);
+        HI = BD.map((q, i) => hasMid && q.mid ? MID[i] * (q.hi / q.mid) : q.hi);
+      }
+    }
+    let dband = `M ${X(BD[0].step)} ${Y(HI[0])}`;
+    for (let i = 1; i < BD.length; i++) dband += ` L ${X(BD[i].step)} ${Y(HI[i])}`;
+    for (let i = BD.length - 1; i >= 0; i--) dband += ` L ${X(BD[i].step)} ${Y(LO[i])}`;
     s += `<path d="${dband} Z" fill="#8d6bb0" opacity=".13" pointer-events="none"/>`;
-    ['hi', 'lo'].forEach(kk => {
-      let dp = `M ${X(BD[0].step)} ${Y(BD[0][kk])}`;
-      for (let i = 1; i < BD.length; i++) dp += ` L ${X(BD[i].step)} ${Y(BD[i][kk])}`;
+    [['hi', HI], ['lo', LO]].forEach(([kk, AR]) => {
+      let dp = `M ${X(BD[0].step)} ${Y(AR[0])}`;
+      for (let i = 1; i < BD.length; i++) dp += ` L ${X(BD[i].step)} ${Y(AR[i])}`;
       s += `<path d="${dp}" fill="none" stroke="#8d6bb0" stroke-width="1.1" stroke-dasharray="4 3"
         opacity=".85" pointer-events="none"/>`;
     });
-    // 中心线：画法①是一条横线（"不涨不跌"）；画法②跟着形态起伏走（点里有 mid）。
-    // 用紫色与图例「紫线（形态中心）」对齐；pointer-events:none 保证不挡后面的情景线点击。
-    // 选中「可能 1/2/3」时，紫线换成那条情景（见下面情景块），这里的中心线降级为
-    // 淡虚线，表示"基准中心"仍在原处，避免两条实线打架。
-    const scenSel = (d.scenIdx | 0) || 0;
-    const centerSty = scenSel === 0 ? 'stroke="#6b3fa0" stroke-width="2.2"'
-      : 'stroke="#6b3fa0" stroke-width="1.2" stroke-dasharray="4 3" opacity=".35"';
-    if (BD[0].mid != null) {
-      let dm = `M ${X(BD[0].step)} ${Y(BD[0].mid)}`;
-      for (let i = 1; i < BD.length; i++) dm += ` L ${X(BD[i].step)} ${Y(BD[i].mid)}`;
-      s += `<path d="${dm}" fill="none" ${centerSty} pointer-events="none"/>`;
-    } else {
-      s += `<line x1="${X(0)}" y1="${Y(p0)}" x2="${X(xmax)}" y2="${Y(p0)}"
-        ${centerSty} pointer-events="none"/>`;
+    // 基准中心（融合结果）：切到情景后降级为淡虚线，留在原处作参照
+    if (scenSel > 0 && hasMid) {
+      let db = `M ${X(BD[0].step)} ${Y(BD[0].mid)}`;
+      for (let i = 1; i < BD.length; i++) db += ` L ${X(BD[i].step)} ${Y(BD[i].mid)}`;
+      s += `<path d="${db}" fill="none" stroke="#8a7f9d" stroke-width="1.1"
+        stroke-dasharray="3 4" opacity=".55" pointer-events="none"/>`;
     }
+    // 紫线 = 当前所选路径（默认融合中心，切情景后就是那条情景）
+    let dm = `M ${X(BD[0].step)} ${Y(MID[0])}`;
+    for (let i = 1; i < BD.length; i++) dm += ` L ${X(BD[i].step)} ${Y(MID[i])}`;
+    s += `<path d="${dm}" fill="none" stroke="#6b3fa0" stroke-width="2.2" pointer-events="none"/>`;
     const lastB = BD[BD.length - 1];
-    s += `<text x="${X(lastB.step)}" y="${Y(lastB.hi) - 7}" font-size="10.5" fill="#6b3fa0"
-      text-anchor="end" pointer-events="none">+${((lastB.hi / p0 - 1) * 100).toFixed(0)}%</text>`
+    const hiEnd = HI[HI.length - 1], loEnd = LO[LO.length - 1];
+    s += `<text x="${X(lastB.step)}" y="${Y(hiEnd) - 7}" font-size="10.5" fill="#6b3fa0"
+      text-anchor="end" pointer-events="none">${((hiEnd / p0 - 1) * 100) >= 0 ? "+" : ""}${((hiEnd / p0 - 1) * 100).toFixed(0)}%</text>`
       + `<text x="${X(lastB.step)}" y="${Y(lastB.lo) + 14}" font-size="10.5" fill="#6b3fa0"
-      text-anchor="end" pointer-events="none">${((lastB.lo / p0 - 1) * 100).toFixed(0)}%</text>`;
+      text-anchor="end" pointer-events="none">${((loEnd / p0 - 1) * 100) >= 0 ? "+" : ""}${((loEnd / p0 - 1) * 100).toFixed(0)}%</text>`;
     s += `<circle cx="${X(0)}" cy="${Y(p0)}" r="3" fill="#6b3fa0" pointer-events="none"/>`;
   }
   s += candles(bars, i => X(xmin+i), Y, Math.max(1.5, step*.66));
@@ -1382,10 +1418,8 @@ function drawMain(el, d) {
     };
     paths.forEach((p, i) => { if (i !== sel) s += line(p.arr, '#b9a8d4', 1.3, .40, i); });
     const cur = (paths[sel] || {}).arr || [];
-    // 有区间时：选中"代表性情景"(idx 0) 就**不重复描**主路径——中心线本身就是
-    // "紫线（校准中心+形态）"；选中 可能1/2/3 时把那条情景画成紫线，中心线同时降级为淡虚线
-    // （见上面 band 块）。这样"换一条"才真的会换线。
-    const mainOp = (!BD || sel !== 0) ? .97 : 0;
+    // 有区间时，紫线与区间都由 band 块负责（MID 已跟着所选情景走），这里不再重复描主路径。
+    const mainOp = BD ? 0 : .97;
     // sim.medoid 缺失/降级时不要把整张图带崩（下面有一段用 cur[0].price 的绘制）
     if (cur.length > 1) {
     // 主路径先垫一层极淡的粗线，让它从网格里浮起来
@@ -1491,6 +1525,9 @@ function drawMain(el, d) {
     }
   } catch (e) {}
 }
+
+
+
 
 
 
