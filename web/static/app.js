@@ -527,11 +527,13 @@ function legendHTML(t) {
   if (BANDMODE) {
     const b = REND && REND.band;
     const fuse = b && b.mode === 'fuse';
+    const shape = b && b.mode === 'shape';
     const sp = scenPaths(REND && REND.trendpath);
     const si = Math.max(0, Math.min(sp.length - 1, SCENIDX | 0));
     const cnm = (si > 0 && sp[si]) ? `紫线＝${sp[si].name}`
-      : (fuse ? '紫线（形态中心）' : '中心（零漂移）');
-    return `<span class="lgmode">画法：${fuse ? '紫线 + 区间' : '中心 + 区间'}</span>
+      : (fuse ? '紫线（形态中心）'
+        : (shape ? '紫线（形态中心·D4）' : '中心（零漂移）'));
+    return `<span class="lgmode">画法：${(fuse || shape) ? '紫线 + 区间' : '中心 + 区间'}</span>
       <span><i style="background:#6b3fa0"></i><b>${cnm}</b></span>
       <span><i style="background:#c9bcd8"></i>${(b && b.level_pct) || 80}% 区间（σ·√k 标定）</span>
       <span class="lgwrap"><i style="background:#cbbfe0"></i>其他可能${
@@ -582,14 +584,13 @@ async function ensureBand(silent) {
   const i1 = OV.offset + SEL.i1, H = REND.horizon;
   let j = null;
   try {
+    // 默认画法 = **D4 口径**（`mode=shape`：零漂移水平 + 状态检索形态，幅度按 |MDD| 标定）。
+    // 为什么不再用 `mode=fuse`：V3.49 按修复后的正确口径重测四档位 × 三折，融合版
+    // 在四个档位全都比现有紫线更差（+0.53~+1.72pt），而 D4 是形态类里最不差的
+    // （峰位/谷位/回撤误差优势也最大）。取不到再退零漂移带（`mode=shape` 不可用时接口会给 error）。
     const r = await fetch(`/api/trend/band?period=${myPeriod}&code=${myCode}` +
-                          `&horizon=${H}&as_of_index=${i1}&mode=fuse&level=0.6`);
+                          `&horizon=${H}&as_of_index=${i1}&mode=shape&level=0.6`);
     if (r.ok) { j = await r.json(); if (j && j.error) j = null; }
-    if (!j) {
-      const r2 = await fetch(`/api/trend/band?period=${myPeriod}&code=${myCode}` +
-                             `&horizon=${H}&as_of_index=${i1}&mode=shape&level=0.6`);
-      if (r2.ok) { j = await r2.json(); if (j && j.error) j = null; }
-    }
     if (!j) {
       const r3 = await fetch(`/api/trend/band?period=${myPeriod}&code=${myCode}` +
                              `&horizon=${H}&as_of_index=${i1}`);
@@ -665,7 +666,7 @@ function paintSimCaption() {
     // 所以 hi/lo 的相对幅度不变、绝对价位跟着变（与图上标注保持一致）。
     const midRef = (last.mid != null && last.mid > 0) ? last.mid : b.price;
     let endPx = midRef;
-    if (fuse) {
+    if (fuse || shape) {          // 两种画法的带都会跟着所选情景整体平移（V3.47 的规则）
       const sp0 = scenPaths(REND && REND.trendpath);
       const si0 = Math.max(0, Math.min(sp0.length - 1, SCENIDX | 0));
       const arr0 = (si0 > 0 && sp0[si0] && sp0[si0].arr) ? sp0[si0].arr : null;
@@ -686,9 +687,15 @@ function paintSimCaption() {
           : `　<span style="color:#b03a3a">形态幅度按 |MDD| 标定（缩放 ×${b.shape_scale || 1}）；`
             + `中心那条线不含方向信息</span>`);
     } else if (shape) {
-      cap.innerHTML = `正在看：<b>有起伏的中心</b>（零漂移＋标定幅度的形态）＋<b>区间</b>`
+      // D4 口径（V3.49 结论后成为页面默认）：水平仍是零漂移，起伏来自"状态序列最像的历史片段"，
+      // 幅度按 |MDD|≈k·σ·√H 反解标定。四档位 × 三折重测里，它在形态类方法中误差最小。
+      const spS = scenPaths(REND && REND.trendpath);
+      const siS = Math.max(0, Math.min(spS.length - 1, SCENIDX | 0));
+      cap.innerHTML = `正在看：<b>形态中心（D4：零漂移＋状态检索形态）</b>＋<b>区间</b>`
         + bandTxt
-        + `　<span style="color:#b03a3a">中心那条线不含方向信息；区间只回答"能晃多宽、最坏跌多深"</span>`;
+        + (siS > 0
+          ? `　<span style="color:#b03a3a">紫线与区间都跟着「${spS[siS].name}」走；中心那条线不含方向信息</span>`
+          : `　<span style="color:#b03a3a">中心那条线不含方向信息；区间只回答"能晃多宽、最坏跌多深"</span>`);
     } else {
       cap.innerHTML = `正在看：<b>零漂移中心</b>（假设不涨不跌，${b.price}）＋<b>波动范围</b>`
         + bandTxt
