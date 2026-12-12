@@ -530,7 +530,10 @@ function legendHTML(t) {
     const cnm = fuse ? '紫线（形态中心）' : '中心（零漂移）';
     return `<span class="lgmode">画法：${fuse ? '紫线 + 区间' : '中心 + 区间'}</span>
       <span><i style="background:#6b3fa0"></i><b>${cnm}</b></span>
-      <span><i style="background:#c9bcd8"></i>${(b && b.level_pct) || 80}% 区间（σ·√k 标定）</span>${real}`;
+      <span><i style="background:#c9bcd8"></i>${(b && b.level_pct) || 80}% 区间（σ·√k 标定）</span>
+      <span class="lgwrap"><i style="background:#cbbfe0"></i>其他可能${
+        [1, 2, 3].map(i => `<button type="button" class="scenchip${SCENIDX === i ? ' on' : ''}" data-scen="${i}">可能 ${i}</button>`).join('')
+      }<button type="button" class="lgbtn" id="lgscenToggle">换一条 ↻</button></span>${real}`;
   }
   const baseNm = (() => {
     try {
@@ -1223,27 +1226,29 @@ function drawMain(el, d) {
     let dband = `M ${X(BD[0].step)} ${Y(BD[0].hi)}`;
     for (let i = 1; i < BD.length; i++) dband += ` L ${X(BD[i].step)} ${Y(BD[i].hi)}`;
     for (let i = BD.length - 1; i >= 0; i--) dband += ` L ${X(BD[i].step)} ${Y(BD[i].lo)}`;
-    s += `<path d="${dband} Z" fill="#8d6bb0" opacity=".13"/>`;
+    s += `<path d="${dband} Z" fill="#8d6bb0" opacity=".13" pointer-events="none"/>`;
     ['hi', 'lo'].forEach(kk => {
       let dp = `M ${X(BD[0].step)} ${Y(BD[0][kk])}`;
       for (let i = 1; i < BD.length; i++) dp += ` L ${X(BD[i].step)} ${Y(BD[i][kk])}`;
-      s += `<path d="${dp}" fill="none" stroke="#8d6bb0" stroke-width="1.1" stroke-dasharray="4 3" opacity=".85"/>`;
+      s += `<path d="${dp}" fill="none" stroke="#8d6bb0" stroke-width="1.1" stroke-dasharray="4 3"
+        opacity=".85" pointer-events="none"/>`;
     });
-    // 中心线：画法①是一条横线（"不涨不跌"）；画法②跟着形态起伏走（点里有 mid）
+    // 中心线：画法①是一条横线（"不涨不跌"）；画法②跟着形态起伏走（点里有 mid）。
+    // 用紫色与图例「紫线（形态中心）」对齐；pointer-events:none 保证不挡后面的情景线点击。
     if (BD[0].mid != null) {
       let dm = `M ${X(BD[0].step)} ${Y(BD[0].mid)}`;
       for (let i = 1; i < BD.length; i++) dm += ` L ${X(BD[i].step)} ${Y(BD[i].mid)}`;
-      s += `<path d="${dm}" fill="none" stroke="#4a463c" stroke-width="2"/>`;
+      s += `<path d="${dm}" fill="none" stroke="#6b3fa0" stroke-width="2.2" pointer-events="none"/>`;
     } else {
       s += `<line x1="${X(0)}" y1="${Y(p0)}" x2="${X(xmax)}" y2="${Y(p0)}"
-        stroke="#4a463c" stroke-width="2"/>`;
+        stroke="#6b3fa0" stroke-width="2.2" pointer-events="none"/>`;
     }
     const lastB = BD[BD.length - 1];
     s += `<text x="${X(lastB.step)}" y="${Y(lastB.hi) - 7}" font-size="10.5" fill="#6b3fa0"
-      text-anchor="end">+${((lastB.hi / p0 - 1) * 100).toFixed(0)}%</text>`
+      text-anchor="end" pointer-events="none">+${((lastB.hi / p0 - 1) * 100).toFixed(0)}%</text>`
       + `<text x="${X(lastB.step)}" y="${Y(lastB.lo) + 14}" font-size="10.5" fill="#6b3fa0"
-      text-anchor="end">${((lastB.lo / p0 - 1) * 100).toFixed(0)}%</text>`;
-    s += `<circle cx="${X(0)}" cy="${Y(p0)}" r="3" fill="#4a463c"/>`;
+      text-anchor="end" pointer-events="none">${((lastB.lo / p0 - 1) * 100).toFixed(0)}%</text>`;
+    s += `<circle cx="${X(0)}" cy="${Y(p0)}" r="3" fill="#6b3fa0" pointer-events="none"/>`;
   }
   s += candles(bars, i => X(xmin+i), Y, Math.max(1.5, step*.66));
   // 「市场偏强 / 偏弱」条件情景已删除（2026-12）：
@@ -1324,31 +1329,42 @@ function drawMain(el, d) {
     });
   }
   s += gapMarks(bars, i => X(xmin + i), Y, d.unit);
-  if (SIM && !BD) {
+  if (SIM) {
     const paths = scenPaths(d.trendpath);
     // 「昨天的路径」已按用户要求从图上移除（2026-12）：
     // 它和主路径（今天的重预测）经常差 40% 以上，画在一起既占视觉空间又容易被误读成
     // "坐标没对齐"。数据仍由 /api/trend/path 的 roll 字段提供，供评估脚本使用
     // （roll.final_role = "evaluation_only"），只是不再出图。
     const sel = Math.max(0, Math.min(paths.length - 1, d.scenIdx | 0));
+    // 每条情景都配一条**透明的粗命中线**（stroke-width 16）：细线上的 1px 命中区
+    // 以前几乎点不到，尤其被区间的半透明填充压住时。可见线本身 pointer-events:none，
+    // 点击全部落在粗命中线上。
     const line = (arr, col, w, op, idx) => {
       if (!arr || arr.length < 2) return '';
       let dd = `M ${X(arr[0].step)} ${Y(arr[0].price)}`;
       for (let i = 1; i < arr.length; i++) dd += ` L ${X(arr[i].step)} ${Y(arr[i].price)}`;
-      return `<path data-scen="${idx}" d="${dd}" fill="none" stroke="${col}" stroke-width="${w}"
-        opacity="${op}" style="cursor:pointer"/>`;
+      const vis = (op > 0.01)
+        ? `<path d="${dd}" fill="none" stroke="${col}" stroke-width="${w}" opacity="${op}"
+             pointer-events="none"/>` : '';
+      const hit = `<path data-scen="${idx}" d="${dd}" fill="none" stroke="transparent"
+        stroke-width="16" stroke-linecap="round" pointer-events="stroke" style="cursor:pointer"/>`;
+      return vis + hit;
     };
-    paths.forEach((p, i) => { if (i !== sel) s += line(p.arr, '#cbbfe0', 1, .26, i); });
+    paths.forEach((p, i) => { if (i !== sel) s += line(p.arr, '#b9a8d4', 1.3, .40, i); });
     const cur = (paths[sel] || {}).arr || [];
+    // 有区间时，中心线已经是"紫线（校准中心+形态）"，主路径不再重复画一遍，
+    // 但保留透明命中线，点它依旧能切换情景。
+    const mainOp = BD ? 0 : .97;
     // sim.medoid 缺失/降级时不要把整张图带崩（下面有一段用 cur[0].price 的绘制）
     if (cur.length > 1) {
     // 主路径先垫一层极淡的粗线，让它从网格里浮起来
-    if (cur && cur.length > 1) {
+    if (cur && cur.length > 1 && !BD) {
       let dg = `M ${X(cur[0].step)} ${Y(cur[0].price)}`;
       for (let i = 1; i < cur.length; i++) dg += ` L ${X(cur[i].step)} ${Y(cur[i].price)}`;
-      s += `<path d="${dg}" fill="none" stroke="#6b3fa0" stroke-width="9" opacity=".07"/>`;
+      s += `<path d="${dg}" fill="none" stroke="#6b3fa0" stroke-width="9" opacity=".07"
+        pointer-events="none"/>`;
     }
-    s += line(cur, '#6b3fa0', 2.6, .97, sel);
+    s += line(cur, '#6b3fa0', 2.6, mainOp, sel);
     // 悬停说明：把当前趋势阶段与结构原因带进每个节点
     const ST = (d.trendpath && d.trendpath.stage) || null;
     const why = ST ? `当时判断：${ST.label}｜高点${ST.hh ? '抬高' : (ST.lh ? '降低' : '—')}·`
@@ -1444,6 +1460,7 @@ function drawMain(el, d) {
     }
   } catch (e) {}
 }
+
 
 
 
