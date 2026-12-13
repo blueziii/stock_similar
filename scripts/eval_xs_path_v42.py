@@ -53,6 +53,7 @@ from prediction_v2.experiments.model_benchmark import _folds  # noqa: E402
 from trend.validate import fit_predict  # noqa: E402
 
 CFG = [("w", 26, 3), ("d", 20, 10)]
+VARIANTS = ("raw", "ind", "neut")
 ANCHORS = [1, 2, 3, 5, 8, 13, 20, 26]
 NDEC = 10
 K_SHRINK = 500.0
@@ -156,9 +157,15 @@ def _deciles(pr):
     return np.clip(np.where(np.isfinite(pr), dec, -1), -1, NDEC - 1).astype(np.int8)
 
 
-def _neutral_signal(pr, didx, ind, sz):
-    """行业 + 市值中性化：先去行业均值，再在当日截面回归掉市值分位，取残差并重排。"""
+def _neutral_signal(pr, didx, ind, sz, mode="ind_sz"):
+    """行业 + 市值中性化：先去行业均值，再在当日截面回归掉市值分位，取残差并重排。
+
+    `mode`：`ind` 只做行业、`sz` 只做市值、`ind_sz` 两者都做（默认）。
+    分开做是为了回答"增量到底来自行业暴露还是市值暴露"（V4.2-P3）。
+    """
     out = pr.copy()
+    if mode not in ("ind", "ind_sz"):
+        return _ranks_by_date(out, didx)
     # 1) 去行业均值（当日 × 行业）
     key = didx.astype(np.int64) * 1000 + (ind + 1)
     ok = np.isfinite(pr)
@@ -171,6 +178,8 @@ def _neutral_signal(pr, didx, ind, sz):
         seg = vv[grp]
         resid[grp] = seg - np.nanmean(seg) if seg.size >= 3 else seg - np.nanmean(seg)
     out[ok] = resid
+    if mode == "ind":
+        return _ranks_by_date(out, didx)
     # 2) 当日截面回归掉市值分位
     sz_pr = _ranks_by_date(sz, didx)
     ok2 = np.isfinite(out) & np.isfinite(sz_pr)
@@ -231,7 +240,7 @@ def _holm(pvals):
 
 
 # ---------------------------------------------------------------- 单档实验
-def run_config(period, H, stride, variants=("raw", "neut"), seed=0, verbose=True, pg=None):
+def run_config(period, H, stride, variants=VARIANTS, seed=0, verbose=True, pg=None):
     td = TrendData(period)
     d = td.d
     T = int(d.T)
@@ -274,13 +283,14 @@ def run_config(period, H, stride, variants=("raw", "neut"), seed=0, verbose=True
         f = dict(idx=int(fd["idx"]), n_tr=int(tr.sum()), n_cal=int(cal.sum()), n_te=int(te.sum()),
                  test=(str(d.dates[int(fd["start"])]), str(d.dates[int(fd["end"]) - 1])), var={})
         for var in variants:
-            if var == "neut" and size is None:
+            if var in ("neut", "ind") and size is None:
                 continue
             if var == "raw":
                 d_cal, d_te = _deciles(pr_cal), _deciles(pr_te)
             else:
-                n_cal_pr = _neutral_signal(pr_cal, didx[cal], ind_row[cal], sz_row[cal])
-                n_te_pr = _neutral_signal(pr_te, didx[te], ind_row[te], sz_row[te])
+                _mode = "ind" if var == "ind" else "ind_sz"
+                n_cal_pr = _neutral_signal(pr_cal, didx[cal], ind_row[cal], sz_row[cal], _mode)
+                n_te_pr = _neutral_signal(pr_te, didx[te], ind_row[te], sz_row[te], _mode)
                 d_cal, d_te = _deciles(n_cal_pr), _deciles(n_te_pr)
 
             per_k, pred_path, act_path = {}, [], []
