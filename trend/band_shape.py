@@ -205,6 +205,17 @@ def shape_band(td, code, H=26, as_of_index=None, mode="shape", level=0.8):
     sig = float(obj["sig"][i, j])
     if not np.isfinite(sig) or sig <= 0:
         return dict(available=False, reason="波动估计无效")
+    # 按波动状态的 σ 调整（V5.0：d60 低波状态带宽偏窄，三折同向；折1+2 拟合、折3 留出验证）
+    vol_s = 1.0
+    try:
+        from trend.path_band import vol_scale_for
+        vol_s = float(np.atleast_1d(vol_scale_for(td, H, i, [j]))[0])
+        if np.isfinite(vol_s) and abs(vol_s - 1.0) > 1e-9:
+            sig = sig * vol_s
+        else:
+            vol_s = 1.0
+    except Exception:  # noqa: BLE001  取不到就按 1.0，绝不让带子算错
+        vol_s = 1.0
 
     meta = {}
     if mode == "fuse":
@@ -266,6 +277,7 @@ def shape_band(td, code, H=26, as_of_index=None, mode="shape", level=0.8):
                 measured_cov_pct=z.get("measured_cov_pct"),
                 coverage_note=_cov_note(period, H, z.get("measured_cov_pct")),
                 cov_scale=z.get("cov_scale"),
+                cov_vol_scale=round(float(vol_s), 4),
                 band_version=z.get("version"),
                 points=pts, note=note + "；带=σ·√k 标定，标称 80%", **meta)
 

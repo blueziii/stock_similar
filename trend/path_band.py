@@ -422,7 +422,49 @@ def try_z(period, H, td=None, stride=None):
             z["cov_scale"] = float(cs)
     except (TypeError, ValueError):
         pass
+    # 按"波动状态"的 σ 放大系数（V5.0 条件覆盖率修正，目前只有 d60 配了）
+    vs = obj.get("cov_scale_vol")
+    if vs:
+        if not isinstance(z, dict) or "cov_scale" not in z:
+            z = dict(z)
+        z["cov_scale_vol"] = vs
     return z
+
+
+def vol_scale_for(td, H, i, js=None):
+    """按**该股当时的短周期波动状态**给出 σ 放大系数（只对标定文件里配了 `cov_scale_vol` 的档位生效）。
+
+    为什么需要（V5.0 条件覆盖率实测）：d 60 这一档在**低波动状态**下覆盖率只有
+    79.0% / 68.9% / 76.7%（三折），高波动状态 87.6% / 83.5% / 84.3%。
+    原因是 EWMA σ 只看历史，而波动是均值回归的——低波之后常跟扩张，σ 系统性低估幅度。
+    系数在 `scripts/solve_vol_scale.py` 里用**折 1+2 拟合、折 3 留出验证**
+    （低波 73.8→79.9、中 79.5→80.4、高 85.7→80.2；留出折跨度 7.3pt→4.0pt）。
+
+    返回标量（`js` 给单只股票）或与 `js` 等长的数组。
+    """
+    z = try_z(td.period, H, td=td)
+    vs = (z or {}).get("cov_scale_vol")
+    if not vs:
+        return 1.0
+    brk = [float(b) for b in (vs.get("breaks") or [])]
+    sc = [float(s) for s in (vs.get("scales") or [])]
+    if not sc or len(sc) != len(brk) + 1:
+        return 1.0
+    d = td.d
+    lo = max(0, int(i) - 4)
+    seg = np.asarray(d.Lg[lo:int(i) + 1, :], dtype=np.float64)
+    if seg.shape[0] < 3:
+        return 1.0 if js is None else np.ones(len(np.atleast_1d(js)))
+    r = np.diff(seg, axis=0)
+    rv5 = np.nanstd(r, axis=0)
+    g = np.zeros(rv5.shape, dtype=np.int8)
+    for b in brk:
+        g = g + (rv5 > b).astype(np.int8)
+    out = np.asarray([sc[int(x)] for x in g], dtype=np.float64)
+    out = np.where(np.isfinite(rv5), out, 1.0)
+    if js is None:
+        return 1.0
+    return out[np.asarray(js)]
 
 
 def z_for(td, H, as_of_index, stride=None):
@@ -530,6 +572,10 @@ def ewma_band(td, code, H=60, as_of_index=None):
     zv = z_for(td, H, i)
     if zv is None:
         return None
+    # 按波动状态的 σ 调整（只有配了 cov_scale_vol 的档位才不为 1）
+    vs_scale = float(vol_scale_for(td, H, i, [j])[0]) if zv.get("cov_scale_vol") else 1.0
+    if np.isfinite(sigma) and abs(vs_scale - 1.0) > 1e-9:
+        sigma = sigma * vs_scale
     zz = {(int(q["k"])): (float(q["z_lo"]), float(q["z_hi"])) for q in zv["z"]}
     pts = []
     for k in range(1, H + 1):
@@ -549,6 +595,8 @@ def ewma_band(td, code, H=60, as_of_index=None):
                 nominal_cov=80,
                 measured_cov_pct=_verify_cov(td, H)[0],
                 coverage_note=_verify_cov(td, H)[1],
+                cov_scale=zv.get("cov_scale", 1.0),
+                cov_vol_scale=round(float(vs_scale), 4),
                 calibrated_at=time.strftime("%Y-%m-%d %H:%M"),
                 basis="path_band:EwmaBand", points=pts,
                 note=("中心是零漂移（不预测涨跌）；上下界是该股自身 EWMA 波动放大到 k 期的 "

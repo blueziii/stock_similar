@@ -35,7 +35,7 @@ warnings.filterwarnings("ignore")
 
 from trend.data import TrendData  # noqa: E402
 from trend.path_predict import load_or_build_panel, PANEL_H  # noqa: E402
-from trend.path_band import ewma_vol, z_for  # noqa: E402
+from trend.path_band import ewma_vol, z_for, vol_scale_for  # noqa: E402
 from trend.upside import struct_features  # noqa: E402
 from trend.progress import Progress, fmt_sec  # noqa: E402
 from prediction_v2.experiments.model_benchmark import _folds  # noqa: E402
@@ -128,7 +128,9 @@ def measure(period, H, seed=0, verbose=True):
                 lo, hi = zl.get(k), zh.get(k)
                 if lo is None or hi is None or not (np.isfinite(lo) and np.isfinite(hi)):
                     continue
-                u = (Lg[i + k, jidx[sel]] - base) / (sig[i, jidx[sel]] * np.sqrt(k))
+                # σ 也要乘上"波动状态"调整（与生产出带一致，否则测的不是同一条带）
+                vs = np.atleast_1d(vol_scale_for(td, H, int(i), jidx[sel]))
+                u = (Lg[i + k, jidx[sel]] - base) / (sig[i, jidx[sel]] * vs * np.sqrt(k))
                 ok = np.isfinite(u)
                 hit = ok & (u >= lo) & (u <= hi)
                 add(("all", 0), hit.sum(), ok.sum())
