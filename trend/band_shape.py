@@ -66,6 +66,16 @@ def _level_ratio(period, H, level):
     return float(ratio), (float(np.mean(covs)) if covs else None)
 
 
+def _cov_note(period, H, cov):
+    """给页面的实测覆盖率说明（C 方案：不把"名义 80%"当成"80% 可靠"）。"""
+    if cov is None:
+        return ("该档位还没有样本外覆盖率实测（跑 `scripts/measure_band_coverage.py` 补上），"
+                "名义 80% 只是标称值，不能当可靠性")
+    dev = float(cov) - 80.0
+    tail = "（已按实测差额放大带宽，见 cov_scale）" if abs(dev) < 3.0 and period == "m" else ""
+    return "该档位样本外实测覆盖率 %.1f%%（名义 80%%，偏差 %+.1fpt）%s" % (float(cov), dev, tail)
+
+
 def _z_arrays(period, H, level=0.8):
     """取该档位的 production_z（z_lo/z_hi 按 k），带磁盘缓存。"""
     key = (period, H)
@@ -82,9 +92,23 @@ def _z_arrays(period, H, level=0.8):
     ks = np.array([q["k"] for q in zz], dtype=float)
     zlo = np.array([q["z_lo"] for q in zz], dtype=float)
     zhi = np.array([q["z_hi"] for q in zz], dtype=float)
+    # 带宽放大系数（A 方案：覆盖率优先）。只有月线带这个系数——实测 76.9/74.8/73.7/70.1/65.3%
+    # 全部低于名义 80%（月线只有 96 个时点、标定样本太少），系数 s(H)=1.099+0.0198·H 由
+    # m_1/3/6/12 拟合、m_24 留出验证（65.3%→80.9%）。日线/周线不做放大（实测 ±2.1pt 内）。
+    try:
+        cs = float(b.get("cov_scale") or 1.0)
+    except (TypeError, ValueError):
+        cs = 1.0
+    if abs(cs - 1.0) > 1e-9:
+        zlo = zlo * cs
+        zhi = zhi * cs
+    # 实测覆盖率：`scripts/measure_band_coverage.py` 写在 verdict.mean_cov_C
+    cov = (b.get("verdict") or {}).get("mean_cov_C")
+    if cov is None:
+        cov = pz.get("measured_cov_pct")
     out = dict(ks=ks, zlo=zlo, zhi=zhi,
-               measured_cov_pct=pz.get("measured_cov_pct"),
-               version=pz.get("version"))
+               measured_cov_pct=(float(cov) if cov is not None else None),
+               cov_scale=cs, version=pz.get("version"))
     _Z_CACHE[key] = out
     return out
 
@@ -238,7 +262,10 @@ def shape_band(td, code, H=26, as_of_index=None, mode="shape", level=0.8):
                 sigma_pct=round(sig * 100, 2), k_mdd=round(float(obj["kmdd"]), 3),
                 level=float(level), level_pct=int(round(level * 100)),
                 level_measured_cov_pct=(round(meas_cov, 1) if meas_cov is not None else None),
+                nominal_cov=80,
                 measured_cov_pct=z.get("measured_cov_pct"),
+                coverage_note=_cov_note(period, H, z.get("measured_cov_pct")),
+                cov_scale=z.get("cov_scale"),
                 band_version=z.get("version"),
                 points=pts, note=note + "；带=σ·√k 标定，标称 80%", **meta)
 
@@ -250,4 +277,3 @@ def _mdd(prices):
         return 0.0
     peak = np.maximum.accumulate(p)
     return float(np.min(p / peak - 1.0))
-

@@ -413,6 +413,15 @@ def try_z(period, H, td=None, stride=None):
             return None
     except Exception:
         return None
+    # cov_scale 存在文件顶层（与 production_z 同级），要随 z 一起交给调用方，
+    # 否则 z_for 读不到 → 月线的带宽放大系数永远不生效（实测踩过这个坑）。
+    try:
+        cs = obj.get("cov_scale")
+        if cs is not None:
+            z = dict(z)
+            z["cov_scale"] = float(cs)
+    except (TypeError, ValueError):
+        pass
     return z
 
 
@@ -423,6 +432,12 @@ def z_for(td, H, as_of_index, stride=None):
     于是回看 2024 年的波动带时，边界分位数里混进了 2025、2026 才发生的波动。
     现在每版 z 只用 `i + H <= 标定截止时点` 的样本，取 `as_of_max <= as_of` 的最后一版。
     找不到合适的版本（as_of 太早、当时还凑不够成熟样本）就返回 None，**不拿全量 z 顶替**。
+
+    `cov_scale`（V5.0-S4/A）：标定文件里可以带一个带宽放大系数，用来把**实测覆盖率**
+    拉回名义值。目前只有月线需要（实测 m_1 76.9% / m_3 74.8% / m_6 73.7% / m_12 70.1% /
+    m_24 65.3%，名义 80%——月线只有 96 个时点、标定样本太少导致 z 表系统性偏窄）。
+    系数由 `scripts/solve_monthly_scale.py` 求解：m_1/3/6/12 拟合 s(H)=1.099+0.0198·H，
+    **m_24 留出验证 65.3% → 80.9%**。日线/周线实测都在 ±2.1pt 内，不需要这个系数。
     """
     z = try_z(td.period, H, td=td, stride=stride)
     if not z:
@@ -434,6 +449,18 @@ def z_for(td, H, as_of_index, stride=None):
                 best = v
         except Exception:
             continue
+    if best is None:
+        return None
+    # 带宽放大系数随 z 版本一起走（没有就是 1.0）
+    try:
+        s = float(z.get("cov_scale") or 1.0)
+    except (TypeError, ValueError):
+        s = 1.0
+    if abs(s - 1.0) > 1e-9 and best.get("z"):
+        best = dict(best)
+        best["z"] = [dict(q, z_lo=float(q["z_lo"]) * s, z_hi=float(q["z_hi"]) * s)
+                     for q in best["z"]]
+    best["cov_scale"] = s
     return best
 
 

@@ -97,11 +97,13 @@ def run(period="w", H=26, stride=3, seed=0, verbose=True, pg=None):
         g_tr = np.digitize(p_tr, cuts)
         g_te = np.digitize(p_te, cuts)
 
-        # 近窗标定用的"最近一段训练"（因果）：取训练段的最后 RECENT 个唯一时点
-        tr_dates = np.unique(didx[tr])
+        # 带宽标定可以用**测试段之前的全部历史**（含标定段，标定段只是不能用于训练模型）——
+        # 之前只用了 didx+H ≤ cal_start，周线折 1 只剩 11 个唯一时点，γ 估得极不稳。
+        tr_all = (didx + H <= fd["start"]) & base_ok
+        tr_dates = np.unique(didx[tr_all])
         kk = max(30, int(RECENT_FRAC * tr_dates.size))
         recent_dates = tr_dates[-kk:] if tr_dates.size > kk else tr_dates
-        tr_recent = tr & np.isin(didx, recent_dates)
+        tr_recent = tr_all & np.isin(didx, recent_dates)
         out = dict(idx=int(fd["idx"]), n_tr=int(tr.sum()), n_te=int(te.sum()),
                    n_recent=int(tr_recent.sum()),
                    cuts=[float(x) for x in cuts],
