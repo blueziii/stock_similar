@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """为**月线**求解带宽放大系数 s（A 方案：覆盖率优先），并用 m_24 留出验证。
+（求解/验证逻辑同 `scripts/coverage_tool.py` 的 solve/validate）
 
 背景（`scripts/measure_band_coverage.py` 实测）：
     日线/周线 全部在 ±2.1pt 内（口径没问题）；

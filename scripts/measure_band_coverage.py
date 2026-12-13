@@ -52,65 +52,34 @@ for _p, hs in (("d", (5, 20, 60, 120)), ("w", (4, 13, 26, 52)), ("m", (1, 3, 6, 
 
 
 def measure(period, H, stride=None, folds=3, seed=0, verbose=True, z_scale=1.0):
-    td = TrendData(period)
-    d = td.d
-    T = int(d.T)
-    stride = int(stride or {"d": 10, "w": 3, "m": 1}[period])
-    P = load_or_build_panel(td, PANEL_H.get(period, H), stride, 40, require_label=False)
-    didx, jidx = np.asarray(P["didx"]), np.asarray(P["jidx"])
-    sig = ewma_vol(d, None)                     # (T, N) 生产同一口径
-    Lg = np.asarray(d.Lg, dtype=np.float64)
-    rng = np.random.default_rng(seed)
+    """测该档位的样本外覆盖率（口径实现见 `scripts/coverage_tool.py`，与生产出带一致）。
 
-    per_fold = []
-    # 月线只有 96 个时点，min_hist=80 会一个折都切不出来（实测直接为空）→ 按周期给
-    # 月线 T=96：H=24 时 min_hist 要取 36 才切得出折（实测 48 会是空、24 只能切出 3 个很短的小折）
-    min_hist = max(24, int(1.5 * H)) if period == "m" else max(80, 2 * H)
-    for fd in _folds(td, H, folds=folds, stride=stride, min_hist=min_hist):
-        te = (didx >= fd["start"]) & (didx < fd["end"])
-        rows = np.flatnonzero(te)
-        rows = rows[np.isfinite(sig[didx[rows], jidx[rows]])]
-        rows = rows[didx[rows] + H <= T - 1]
-        if rows.size < 500:
-            continue
-        if rows.size > MAX_ROWS:
-            rows = rng.choice(rows, MAX_ROWS, replace=False)
-            rows.sort()
-        hits, tot = 0, 0
-        # 逐时点取"当时那一版" z（不拿全量兜底）
-        for i in np.unique(didx[rows]):
-            zv = z_for(td, H, int(i))
-            if zv is None:
-                continue
-            zl = {int(q["k"]): float(q["z_lo"]) * z_scale for q in zv["z"]}
-            zh = {int(q["k"]): float(q["z_hi"]) * z_scale for q in zv["z"]}
-            sel = rows[didx[rows] == i]
-            base = Lg[i, jidx[sel]]
-            for k in range(1, H + 1):
-                lo, hi = zl.get(k), zh.get(k)
-                if lo is None or hi is None or not (np.isfinite(lo) and np.isfinite(hi)):
-                    continue
-                # σ 乘"波动状态"调整（与生产出带一致）
-                vs = np.atleast_1d(vol_scale_for(td, H, int(i), jidx[sel]))
-                u = (Lg[i + k, jidx[sel]] - base) / (sig[i, jidx[sel]] * vs * np.sqrt(k))
-                ok = np.isfinite(u)
-                hits += int(np.sum((u[ok] >= lo) & (u[ok] <= hi)))
-                tot += int(ok.sum())
-        if tot < 2000:
-            continue
-        per_fold.append(dict(fold=int(fd["idx"]), cov=100.0 * hits / tot, n=tot,
-                             test=(str(d.dates[int(fd["start"])]), str(d.dates[int(fd["end"]) - 1]))))
-    if not per_fold:
+    `z_scale` 只用于"求解系数时试算"，会额外乘到 σ 上；正常体检传 1.0。
+    """
+    from coverage_tool import Gear, scan
+    g = Gear(period, H, stride)
+    r = scan(g, list(range(len(g.folds))), dims=(), extra=([z_scale] if z_scale != 1.0 else None),
+             dim_for_extra="vol", ng_extra=1)
+    if r["n"] < 2000:
         return None
-    cov = float(np.mean([f["cov"] for f in per_fold]))
+    # 分折明细（体检报告用；scan 只给合并值，这里按折再跑一遍轻量的）
+    per_fold = []
+    for fo in range(len(g.folds)):
+        rr = scan(g, [fo], dims=(), extra=([z_scale] if z_scale != 1.0 else None),
+                  dim_for_extra="vol", ng_extra=1)
+        if rr["n"] >= 500:
+            fd = g.folds[fo]
+            per_fold.append(dict(fold=int(fd["idx"]), cov=rr["cov_all"], n=int(rr["n"]),
+                                 test=(str(g.td.d.dates[int(fd["start"])]),
+                                       str(g.td.d.dates[int(fd["end"]) - 1]))))
+    cov = float(r["cov_all"])
     if verbose:
         print("  %s H=%-3d 实测覆盖 %.1f%%（名义 %.0f%%，偏差 %+.1fpt）三折 %s"
               % (period, H, cov, NOMINAL, cov - NOMINAL,
                  "/".join("%.1f%%" % f["cov"] for f in per_fold)), flush=True)
-    return dict(period=period, H=int(H), stride=stride, nominal=NOMINAL,
+    return dict(period=period, H=int(H), stride=g.stride, nominal=NOMINAL,
                 measured_cov=cov, dev_pt=cov - NOMINAL, per_fold=per_fold,
-                n=int(sum(f["n"] for f in per_fold)),
-                measured_at=time.strftime("%Y-%m-%d %H:%M"))
+                n=int(r["n"]), measured_at=time.strftime("%Y-%m-%d %H:%M"))
 
 
 def main():
