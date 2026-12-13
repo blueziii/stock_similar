@@ -16,6 +16,9 @@
 | **个股两融明细** | 同域 → `RPTA_WEB_RZRQ_GGMX` | 141 万页 | 已在 `scripts/fetch_capital_flow.py` 里接过一部分（2019-01~2021-10） |
 | **龙虎榜明细** | 同域 → `RPT_DAILYBILLBOARD_DETAILSNEW` | 5.4 万页 | 已证伪（V3.22：对相对强弱零帮助） |
 | **股东户数** | 同域 → `RPT_HOLDERNUMLATEST` | **只有最新快照** | 无批量历史 → 不可回测 |
+| **个股研报库（发布日 + EPS 预测 + 评级）** | `reportapi.eastmoney.com/report/list`（**直连**，`qType=0`） | 篇目 2019-01 → 今日（实测 **127,977 篇 / 96 个月**，月均 ~1,300 篇）；**但 EPS 字段不回填**：`predictThisYearEps` **2024-03 才有**（之前全 null）、`predictNextYearEps` **2025-03 才有**、`predictNextTwoYearEps` **2026-03 才有**；`rating` / `ratingChange` 2021 年起覆盖 95%+ | 这是"盈利预期修正"唯一能拿到的 PIT 来源，但**关键字段只有最近 1~2 年** → 和北向资金同一个毛病：篇目有历史、字段没有 |
+| 一致预期快照 | 同域 → `RPT_WEB_RESPREDICT` | **只有当前快照、没有日期**（覆盖家数 / 买入增持家数 / 未来 3 年 EPS / 目标价） | 和股东户数一样**不可回测** |
+| 日频估值分析 | 同域 → `RPT_VALUEANALYSIS_DET` | 单只 **274 页历史**（`PE_TTM` / `PE_LAR` / `PB_MRQ` / `PS_TTM` / `PEG_CAR` 逐日） | 有长历史，但它是**价格的衍生**（PE=价格/盈利），只能当"估值状态"，不是"预期变化" |
 | **腾讯日线（备选）** | `web.ifzq.gtimg.cn/appstock/app/fqkline/get` | 每次 640 根，按日期区间翻页 | 可用作交叉校验 |
 
 ## 二、拿不到
