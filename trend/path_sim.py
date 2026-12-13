@@ -97,9 +97,13 @@ MIN_CELL_BY_MOM = 5000
 PANEL_MIN_HIST = {"d": 40, "w": 40, "m": 24}
 # fixed 锚点时每折的**固定期数**（单位：唯一观测时点个数，绝对锚点，不随数据总量变化）。
 # 取值必须让每个周期都切得出 ≥2 个样本外折（否则 build 会报"没有可用的样本外折"）：
-#   日线 stride=10 → 约 192 个时点，64 → 2 折；周线 stride=3 → 约 135 个，40 → 2 折；
-#   月线 stride=1 → 96 个，24 → 3 折。
-FIXED_FOLD_LEN = {"d": 20, "w": 40, "m": 24}
+#   日线 stride=10 → 约 192 个时点，20 → 8 折；周线 stride=3 → 约 135 个，40 → 2 折；
+#   月线 stride=1 → 96 个，12 → 7 折。
+# 月线折长 24 → 12（V3.54）：折长必须 **≥ H** 才能让"折起点之前的标签成熟"有足够训练行，
+# H=24 的档位在 24 期折长下第一折几乎凑不出成熟行（实测 build 报"没有可用的样本外折"）；
+# 改成 12 期折长后 m_1/3/6/12/24 都能建出来，而且月线折数从 3 变 7、残差池更厚。
+# 这一改会改变月线 sim 缓存签名（`n_blocks` 进签名），所以**月线四档必须重建**。
+FIXED_FOLD_LEN = {"d": 20, "w": 40, "m": 12}
 
 
 def _anchor_mode():
@@ -149,10 +153,15 @@ def build_params(period, H, stride, n_blocks, seed, max_train_rows, max_pool_row
     以前签名只覆盖了「版本 + 行情 + 特征 + 折数 + 块长候选 + 轮数/学习率/max_bin/seed」，
     漏了**事件文件**、**stride**、**max_train_rows / max_pool_rows**。
     也就是说事件数据更新、或者改了采样上限，旧缓存会被误判为有效。
+
+    `fold_len`（V3.54 补）：`n_blocks` 是**算出来的**，而签名又是拿"缓存里存的 params"去算的，
+    所以改了 `FIXED_FOLD_LEN` 这种代码常量时旧缓存会一路通过——月线折长 24→12 就这么被判成
+    "已有效"。现在把折长本身写进 params，并在 `cache_ok` 里与当前常量**独立比对**。
     """
     return dict(period=str(period), H=int(H), stride=int(stride), n_blocks=int(n_blocks),
                 blocks=[int(x) for x in blocks], seed=int(seed),
-                max_train_rows=int(max_train_rows), max_pool_rows=int(max_pool_rows))
+                max_train_rows=int(max_train_rows), max_pool_rows=int(max_pool_rows),
+                fold_len=int(FIXED_FOLD_LEN.get(str(period), 40)))
 
 
 def cache_payload(td, params):
@@ -182,6 +191,9 @@ def cache_payload(td, params):
         # 折锚点方式也要进签名：否则从 frac 切到 fixed 之后旧缓存仍被判有效，
         # 看到的还是"边界随数据漂移"的那一版。
         "anchor=%s" % _anchor_mode(),
+        # 折长（fixed 锚点的代码常量）也要进签名：`nb` 是算出来的，
+        # 单靠 `nb` 挡不住"改了常量但缓存里存的是旧 nb"这种情况。
+        "foldL=%s" % g("fold_len"),
     ])
 
 
@@ -208,6 +220,16 @@ def cache_ok(b, td, H=None):
         return False, "签名无法比对（%r）" % (e,)
     if not ok_sig:
         return False, "签名不一致（行情/事件/特征/参数/版本变过）"
+    # 折长是**代码常量**，签名又是拿"缓存里存的 params"算的 → 必须独立比对，
+    # 否则改了 `FIXED_FOLD_LEN` 旧缓存仍被判有效（V3.54：月线折长 24→12 时踩到）。
+    if _anchor_mode() == "fixed":
+        try:
+            want_L = int(FIXED_FOLD_LEN.get(str(p.get("period")), 40))
+            if int(p.get("fold_len", -1)) != want_L:
+                return False, ("折长变了（缓存 %s → 现在 %s），需重建"
+                               % (p.get("fold_len"), want_L))
+        except (TypeError, ValueError):
+            return False, "缓存没有折长字段（旧格式），需重建"
     for k in ("reg", "eps", "pool_didx", "vol", "pmom", "blocks", "block_by_fold"):
         if k not in b:
             return False, "缺少字段 %s" % k

@@ -89,6 +89,25 @@ def _z_arrays(period, H, level=0.8):
     return out
 
 
+def _lead_fill(a):
+    """每列**开头**的 NaN 用该列第一个有效值回填（处理 EWMA 预热期）。
+
+    月线 EWMA(λ=0.99) 预热很长，前 48 期一个有效波动都没有；而 H=24 的幅度标定样本
+    必然落在 i ≤ cutoff−H = 47 这一段里 → 不回填就一个样本都算不出来、kmdd=None，
+    月线的「形态中心」永远不可用。回填只用**同一列自己**的第一个有效值，且这些时点
+    全部在训练段内，不跨 as_of，不构成未来信息。
+    """
+    out = np.array(a, dtype=float, copy=True)
+    fin = np.isfinite(out)
+    has = fin.any(axis=0)
+    first = np.argmax(fin, axis=0)
+    for j in np.flatnonzero(has):
+        k = int(first[j])
+        if k > 0:
+            out[:k, j] = out[k, j]
+    return out
+
+
 def _engine_objects(td, period, H):
     """状态模型 + 检索池 + 幅度常数（一次性构建、进程内复用）。"""
     d = td.d
@@ -99,16 +118,31 @@ def _engine_objects(td, period, H):
     cutoff = T - 1 - H
     m, _, _ = load_regime(period, "rule", H=H, cutoff=cutoff, verbose=False)
     sig = ewma_sigma(d, period)
+    # 月线：EWMA(λ=0.99) 预热很长，前 48 期没有有效波动 —— 幅度标定（kmdd）与
+    # "挑哪只股票算标定"都得用**预热回填版**，否则 H=24 的标定样本一个都凑不出。
+    sig_use = _lead_fill(sig) if period == "m" else sig
     pool = PathPool(m, d, H, sig=sig)
-    # 幅度常数用训练段尾部 120 个时点（与 eval 脚本同口径）
+    # 幅度常数用训练段尾部 120 个时点（与 eval 脚本同口径）。
+    # 起点下限**按周期给**：原来写死 80，是日线的量级；月线只有 96 根，
+    # H=12 时 `cutoff−H = 71 < 80` → 一个样本都取不到 → kmdd=None →
+    # 月线的「形态中心」永远不可用（页面只能退零漂移带）。月线改成 24 根起。
+    _min_hist = {"d": 80, "w": 60, "m": 24}.get(period, 80)
+    _step = 1 if period == "m" else 2
     idx = []
-    i = max(80, cutoff - H - 240)
+    i = max(_min_hist, cutoff - H - 240)
     while i <= cutoff - H and len(idx) < 120:
         if np.isfinite(d.Lg[i]).any():
-            j = int(np.argmax(np.isfinite(d.Lg[i]) & np.isfinite(d.Lg[min(i + H, T - 1)])))
-            idx.append((int(i), j))
-        i += 2
-    kmdd = mdd_ratio_train(pool, H, idx)
+            # 选股票时**必须同时要求波动估计有效**：只要求 `Lg[i]`/`Lg[i+H]` 有值时，
+            # 早期时点会挑到"刚上市、还没有 EWMA 波动"的股票 → kmdd 一个有效样本都凑不出
+            # （月线 H=24 就是这么全被跳掉的：24 个候选 24 个 sig 无效）。
+            ok = (np.isfinite(d.Lg[i]) & np.isfinite(d.Lg[min(i + H, T - 1)])
+                  & np.isfinite(sig_use[i]) & (sig_use[i] > 0))
+            cand = np.flatnonzero(ok)
+            if cand.size:
+                idx.append((int(i), int(cand[0])))
+        i += _step
+    kmdd = mdd_ratio_train(pool, H, idx, min_n=10 if period == "m" else 20,
+                           sig_override=sig_use if period == "m" else None)
     obj = dict(model=m, pool=pool, sig=sig, kmdd=kmdd, cutoff=cutoff)
     _CACHE[key] = obj
     return obj

@@ -122,24 +122,33 @@ def mdd_of(prices):
     return float(np.min(p / peak - 1.0))
 
 
-def mdd_ratio_train(pool, H, samples):
+def mdd_ratio_train(pool, H, samples, min_n=20, sig_override=None):
     """训练段上 |MDD| / (σ·√H) 的中位数——"幅度标定"要用到的唯一常数。
 
     这一条有实证依据（V3.20/V3.21：回撤幅度可预测、校准后 P80 覆盖 78.8~80.1%），
     而"方向"没有。所以只允许用**幅度**去定标，方向和水平一律交给校准闸门。
+
+    `min_n`：要求的最少有效样本数。日线/周线用 20；**月线只能用 10**——
+    月线总共 96 根，H=24 时"标签已成熟"的训练段只剩 20 来根，阈值 20 会让
+    `kmdd=None`，于是月线的「形态中心」永远不可用（页面只能退零漂移带）。
+
+    `sig_override`：波动矩阵的**预热回填版**（每列开头的 NaN 用该列第一个有效值补）。
+    月线 EWMA(λ=0.99) 预热很长，前 48 期一个有效 sig 都没有，H=24 的标定样本全落在
+    那段里 → 一个样本都算不出来。回填只发生在**训练段内部**（不跨 as_of），不构成泄漏。
     """
     vals = []
     Lg = pool.Lg
+    S = pool.sig if sig_override is None else sig_override
     for (i, j) in samples:
         fut = Lg[i + 1:i + 1 + H, j]
         if not np.isfinite(fut).all():
             continue
         p = np.exp(np.concatenate([[Lg[i, j]], fut]))
-        sg = float(pool.sig[i, j])
+        sg = float(S[i, j])
         if not np.isfinite(sg) or sg <= 0:
             continue
         vals.append(abs(mdd_of(p)) / (sg * np.sqrt(H)))
-    if len(vals) < 20:
+    if len(vals) < int(min_n):
         return None
     return float(np.median(vals))
 

@@ -1010,7 +1010,7 @@ async function loadTrack() {
 }
 
 // ---------- 风险与统计（EWMA + 个股自身历史 + 相似案例展示） ----------
-const V2W = {w: [4, 13, 26, 52], d: [5, 20, 60, 120], m: [1, 3, 6, 12]};
+const V2W = {w: [4, 13, 26, 52], d: [5, 20, 60, 120], m: [1, 3, 6, 12, 24]};
 const v2f = (x, n = 1) => (x == null || isNaN(x)) ? '—' : (x > 0 ? '+' : '') + Number(x).toFixed(n);
 const v2p = (x, n = 1) => (x == null || isNaN(x)) ? '—' : Number(x).toFixed(n);   // 波动/幅度等无符号量
 let LASTV2 = null;
