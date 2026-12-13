@@ -141,7 +141,7 @@ def _engine_objects(td, period, H):
         return _CACHE[key]
     cutoff = T - 1 - H
     m, _, _ = load_regime(period, "rule", H=H, cutoff=cutoff, verbose=False)
-    sig = ewma_sigma(d, period)
+    sig = ewma_sigma(d, period)          # 必须与 calibrate_z 的 ewma_vol 同口径
     # 月线：EWMA(λ=0.99) 预热很长，前 48 期没有有效波动 —— 幅度标定（kmdd）与
     # "挑哪只股票算标定"都得用**预热回填版**，否则 H=24 的标定样本一个都凑不出。
     sig_use = _lead_fill(sig) if period == "m" else sig

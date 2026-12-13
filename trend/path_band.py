@@ -122,6 +122,9 @@ def run(period="d", H=60, stride=10, ks=None, folds=3, seed=0, save=True):
     X, Y, didx, ks = P["X"], P["Y"], P["didx"], P["ks"]
     d = td.d
     # 与面板行对齐的 EWMA 波动（panel 已经给了股票列下标，不用再建一次面板）
+    # σ 口径：收盘价 EWMA（V5.2 曾试过 close×Garman-Klass 混合 σ，
+    # 实验口径下窄 2%~12%，但**生产口径实测反而宽 0.3%~6.3%**（同为 80% 覆盖），
+    # 已回退，见 docs/experiments.md 的 V5.2 章节）
     VOL = ewma_vol(d)
     vol_row = VOL[P["didx"], P["jidx"]]
     print(f"[band] {period} H={H} stride={stride}：{len(X):,} 行，k = {ks}，折数 {folds}")

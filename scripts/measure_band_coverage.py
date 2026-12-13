@@ -38,7 +38,8 @@ warnings.filterwarnings("ignore")
 import web.engine as eng  # noqa: E402
 from trend.data import TrendData  # noqa: E402
 from trend.path_predict import load_or_build_panel, PANEL_H  # noqa: E402
-from trend.path_band import ewma_vol, z_for, vol_scale_for, OUT as BAND_OUT  # noqa: E402
+from trend.path_band import z_for, vol_scale_for, OUT as BAND_OUT  # noqa: E402
+from trend.vol_blend import blend_sigma  # noqa: E402
 from trend.progress import Progress, fmt_sec  # noqa: E402
 from prediction_v2.experiments.model_benchmark import _folds  # noqa: E402
 

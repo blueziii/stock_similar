@@ -32,7 +32,8 @@ warnings.filterwarnings("ignore")
 
 from trend.data import TrendData  # noqa: E402
 from trend.path_predict import load_or_build_panel, PANEL_H  # noqa: E402
-from trend.path_band import ewma_vol, z_for, vol_scale_for  # noqa: E402
+from trend.path_band import z_for, vol_scale_for  # noqa: E402
+from trend.path_band import ewma_vol as _ewma_vol  # noqa: E402
 from trend.upside import struct_features  # noqa: E402
 from prediction_v2.experiments.model_benchmark import _folds  # noqa: E402
 
@@ -56,7 +57,7 @@ class Gear:
         self.jidx = np.asarray(P["jidx"])
         self.X = np.asarray(P["X"], dtype=np.float32)
         self.S, _ = struct_features(d, self.didx, self.jidx, self.H)
-        self.sig = ewma_vol(d, None)
+        self.sig = _ewma_vol(d, None)
         self.Lg = np.asarray(d.Lg, dtype=np.float64)
         self.folds = _folds(self.td, self.H, folds=3, stride=self.stride,
                             min_hist=max(24, int(1.5 * H)) if period == "m" else max(80, 2 * H))
@@ -130,7 +131,7 @@ def scan(gear, which_folds, dims=("vol",), extra=None, dim_for_extra="vol", ng_e
         a[1] += int(t)
 
     grp = {dm: gear.groups(dm) for dm in dims}
-    if extra is not None:
+    if extra is not None and dim_for_extra is not None:
         grp[dim_for_extra] = gear.groups(dim_for_extra)
     for fo in which_folds:
         if fo >= len(gear.folds):
@@ -151,9 +152,13 @@ def scan(gear, which_folds, dims=("vol",), extra=None, dim_for_extra="vol", ng_e
             sig = gear.sig[i, js] * np.atleast_1d(vol_scale_for(gear.td, gear.H, int(i), js))
             f = np.ones(sel.size)
             if extra is not None:
-                g = grp[dim_for_extra][sel]
-                for q in range(len(extra)):
-                    f = np.where(g == q, float(extra[q]), f)
+                if dim_for_extra is None:
+                    # 整档（全局）系数：所有行都乘同一个数
+                    f = np.full(sel.size, float(np.ravel(extra)[0]))
+                else:
+                    g = grp[dim_for_extra][sel]
+                    for q in range(len(np.ravel(extra))):
+                        f = np.where(g == q, float(np.ravel(extra)[q]), f)
             for k in range(1, gear.H + 1):
                 lo, hi = zl.get(k), zh.get(k)
                 if lo is None or hi is None or not (np.isfinite(lo) and np.isfinite(hi)):

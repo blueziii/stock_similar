@@ -36,7 +36,7 @@ warnings.filterwarnings("ignore")
 
 from trend.data import TrendData  # noqa: E402
 from trend.path_predict import load_or_build_panel, PANEL_H  # noqa: E402
-from trend.path_band import ewma_vol, z_for, vol_scale_for  # noqa: E402
+from trend.path_band import z_for, vol_scale_for, ewma_vol as _ewma_vol  # noqa: E402
 from trend.upside import struct_features  # noqa: E402
 from trend.progress import Progress, fmt_sec  # noqa: E402
 from prediction_v2.experiments.model_benchmark import _folds  # noqa: E402
@@ -71,7 +71,7 @@ def measure(period, H, seed=0, verbose=True):
     S, _ = struct_features(d, didx, jidx, H)
     XS = np.clip(np.nan_to_num(np.column_stack([X, S]), nan=0.0, posinf=0.0, neginf=0.0),
                  -1e6, 1e6)
-    sig = ewma_vol(d, None)
+    sig = _ewma_vol(d, None)
     Lg = np.asarray(d.Lg, dtype=np.float64)
     tb = build_struct(td, H, stride)
     dur = tb["dur"]
