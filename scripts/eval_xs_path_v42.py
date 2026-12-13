@@ -162,32 +162,34 @@ def _neutral_signal(pr, didx, ind, sz, mode="ind_sz"):
 
     `mode`：`ind` 只做行业、`sz` 只做市值、`ind_sz` 两者都做（默认）。
     分开做是为了回答"增量到底来自行业暴露还是市值暴露"（V4.2-P3）。
+
+    **2026-12-13 修正**：旧实现算出了 `order = argsort(key)` 却没用它——
+    `kv = key[ok]` 仍是原始顺序，于是 `np.diff(kv)` 的分组边界落在**任意行位置**上，
+    "去行业均值"实际变成了按行区间去均值；`mode="sz"` 更是直接返回原始秩（市值完全没中性化）。
+    这个 bug 让 V4.2-P0 里 `ind`/`neut` 两列数字失真（已重跑并更正，见 docs/experiments.md）。
     """
     out = pr.copy()
-    if mode not in ("ind", "ind_sz"):
-        return _ranks_by_date(out, didx)
     # 1) 去行业均值（当日 × 行业）
-    key = didx.astype(np.int64) * 1000 + (ind + 1)
-    ok = np.isfinite(pr)
-    order = np.argsort(key[ok], kind="stable")
-    kv = key[ok]
-    vv = pr[ok]
-    cuts = np.flatnonzero(np.diff(kv)) + 1
-    resid = np.empty_like(vv)
-    for grp in np.split(np.arange(vv.size), cuts):
-        seg = vv[grp]
-        resid[grp] = seg - np.nanmean(seg) if seg.size >= 3 else seg - np.nanmean(seg)
-    out[ok] = resid
-    if mode == "ind":
-        return _ranks_by_date(out, didx)
+    if mode in ("ind", "ind_sz"):
+        key = didx.astype(np.int64) * 10000 + (np.asarray(ind, dtype=np.int64) + 1)
+        ok = np.isfinite(out)
+        idx = np.flatnonzero(ok)
+        order = idx[np.argsort(key[idx], kind="stable")]      # ← 必须真的按 key 重排
+        kv = key[order]
+        cuts = np.flatnonzero(np.diff(kv)) + 1
+        for grp in np.split(np.arange(order.size), cuts):
+            rows = order[grp]
+            seg = out[rows]
+            out[rows] = seg - np.nanmean(seg)
     # 2) 当日截面回归掉市值分位
-    sz_pr = _ranks_by_date(sz, didx)
-    ok2 = np.isfinite(out) & np.isfinite(sz_pr)
-    if ok2.sum() > 100:
-        x = sz_pr[ok2] - 0.5
-        y = out[ok2]
-        b = float(np.dot(x, y) / max(1e-12, np.dot(x, x)))
-        out[ok2] = y - b * x
+    if mode in ("sz", "ind_sz"):
+        sz_pr = _ranks_by_date(sz, didx)
+        ok2 = np.isfinite(out) & np.isfinite(sz_pr)
+        if ok2.sum() > 100:
+            x = sz_pr[ok2] - 0.5
+            y = out[ok2]
+            b = float(np.dot(x, y) / max(1e-12, np.dot(x, x)))
+            out[ok2] = y - b * x
     return _ranks_by_date(out, didx)
 
 
