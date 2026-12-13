@@ -379,10 +379,20 @@ def main():
     ap.add_argument("--period", default="w")
     ap.add_argument("--H", type=int, default=26)
     ap.add_argument("--all", action="store_true")
+    ap.add_argument("--gears", default="", help="如 w13,w26,w52,d20,d60（覆盖 --all）")
     ap.add_argument("--folds", default="0,1,2")
     ap.add_argument("--out", default=None)
     a = ap.parse_args()
-    cfg = CFG if a.all else [(a.period, a.H, 3)]
+    if a.gears:
+        cfg = []
+        for tok in a.gears.split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            p, h = tok[0], int(tok[1:])
+            cfg.append((p, h, 3 if p != "d" else 10))
+    else:
+        cfg = CFG if a.all else [(a.period, a.H, 3)]
     pg = Progress(total=len(cfg) * 3, label="进度")
     t0 = time.time()
     out = []
